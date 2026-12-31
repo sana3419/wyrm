@@ -249,17 +249,21 @@ export class AgentRuntime {
         return other ? AbortSignal.any([this.lifetime.signal, other]) : this.lifetime.signal;
     }
     async review(task, stepId, signal, { name, permission = 'inherit' } = {}) {
-        const mode = this.options.policy?.mode ?? 'ask';
-        check(['inherit', 'read', 'ask', 'full'].includes(permission), '无效的子代理权限');
         check(!name || (typeof name === 'string' && name.trim().length <= 32), '名称最多 32 个字符');
-        check(permission !== 'full' || mode === 'full', '完全访问需要所属会话已开启完全访问');
-        const effective = mode === 'read' || !this.planApproved() || permission === 'read' || !this.options.child
-            ? 'read' : mode === 'full' && permission !== 'ask' ? 'full' : 'ask';
-        const child = await this.dispatch(task, stepId, signal, { name, permission: effective });
+        const child = await this.dispatch(task, stepId, signal, { name, permission });
         return '子代理「' + child.name + '」任务结果（' + child.id + '）\n' + child.log;
     }
     async dispatch(task, stepId, signal, opts = {}) {
         check(!this.closed && !this.readOnly && task.trim(), '只读、已关闭的会话或空任务');
+        // Unified permission computation for every spawn path (model tool, manual
+        // start_child, /review, workflow host.spawn): a child never exceeds its
+        // owning session, and delegation cannot bypass an unapproved plan.
+        const requested = opts.permission ?? 'inherit';
+        check(['inherit', 'read', 'ask', 'full'].includes(requested), '无效的子代理权限');
+        const mode = this.options.policy?.mode ?? 'ask';
+        check(requested !== 'full' || mode === 'full', '完全访问需要所属会话已开启完全访问');
+        const effective = mode === 'read' || !this.planApproved() || requested === 'read' || !this.options.child
+            ? 'read' : mode === 'full' && requested !== 'ask' ? 'full' : 'ask';
         const parent = {
             id: this.id,
             parentAgent: this.options.parentAgent,
@@ -274,6 +278,7 @@ export class AgentRuntime {
             signal: stop,
             controller,
             ...opts,
+            permission: effective,
         }));
         // Reserve may have queued for a while: re-read the latest plan and merge
         // only this child's step, so parallel dispatches never overwrite siblings.

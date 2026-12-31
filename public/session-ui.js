@@ -349,12 +349,17 @@ function renderMailbox(view) {
     view.peer = contacts.find((p) => unreadMail(source, p.id))?.id || contacts[0]?.id
     view.input.value = view.drafts.get(view.peer) || ''
   }
-  view.list.innerHTML = contacts.map((peer) => {
+  // Contacts are grouped by relationship; empty groups stay hidden.
+  const row = (peer) => {
     const count = unreadMail(source, peer.id)
     return '<button type="button" data-peer="' + esc(peer.id) + '" aria-pressed="' + (view.peer === peer.id) +
       '" title="' + esc(peer.title) + '"><span class="ellipsis">' + esc(peer.title) + '</span>' +
       (count ? '<b>' + count + '</b>' : '') + '<small>' + kinds[peer.kind] +
       (peer.child ? ' · ' + esc(childInfo(peer.child)) : peer.inactive ? ' · 已结束' : peer.running ? ' · 运行中' : '') + '</small></button>'
+  }
+  view.list.innerHTML = [['main', '主会话'], ['branch', '会话分支'], ['child', '子代理']].map(([kind, title]) => {
+    const items = contacts.filter((p) => p.kind === kind)
+    return items.length ? '<div class="mail-group"><small>' + title + '</small>' + items.map(row).join('') + '</div>' : ''
   }).join('') || '<p>暂无联系人</p>'
   const peer = peers.get(view.peer)
   const messages = mail.filter((m) => m.from === view.peer || m.to === view.peer)
@@ -369,9 +374,10 @@ function renderMailbox(view) {
   view.heading.textContent = peer ? peer.title + ' · ' + kinds[peer.kind] + ' · ' + peer.id.slice(0, 6) : ''
   view.heading.hidden = !peer
   view.input.hidden = view.send.hidden = !peer || !!peer.inactive
+  view.reply.hidden = !peer || !!peer.inactive || peer.kind === 'child'
   const near = view.thread.scrollHeight - view.thread.clientHeight - view.thread.scrollTop < 44
   view.thread.innerHTML = messages.map((m) => '<div class="mail-line' + (m.caption ? ' task-record' : m.from === source.id ? ' mine' : '') +
-    '"><small>' + esc(m.caption || (m.from === source.id ? '我' : peer.title)) + ' · ' + esc(new Date(m.time).toLocaleString('zh-CN', {
+    '"><small>' + esc((m.caption || (m.from === source.id ? '我' : peer.title)) + (m.requestReply ? ' · 请求回复' : '')) + ' · ' + esc(new Date(m.time).toLocaleString('zh-CN', {
       month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })) + '</small><div>' + esc(m.text) + '</div></div>').join('') ||
     '<p class="mail-empty">' + (!peer ? (source.parent ? '所属主对话当前不可用。' : '新建其他主对话、创建分支或启动子代理后，就能在这里联系。') :
       '与「' + esc(peer.title) + '」还没有消息。') + '</p>'
@@ -392,15 +398,18 @@ async function openMailbox(preferred) {
   if (owner !== id || modal.open) return
   show('会话消息', '<div class="mail-layout"><div class="mail-contacts"></div><div class="mail-body">' +
     '<strong class="mail-heading ellipsis"></strong><div class="mail-thread" role="log"></div><textarea rows="3" maxlength="8000" aria-label="消息正文" placeholder="输入消息，Ctrl + Enter 发送"></textarea>' +
-    '<div class="row"><small class="grow"></small><button class="primary">发送</button></div></div></div>', null,
+    '<div class="row"><small class="grow"></small><label class="mail-reply" title="启动对方空闲会话立即处理并回复，会消耗模型额度；普通发送只投递到收件箱"><input type="checkbox" name="requestReply">请求回复</label><button class="primary">发送</button></div></div></div>', null,
     async () => {
       if (!view.peer || view.sending || view.send.disabled || !view.input.value.trim()) return false
       view.sending = true
       view.input.disabled = view.send.disabled = true
       try {
-        await api('send_message', { id: owner, to: view.peer, text: view.input.value })
+        const result = await api('send_message', { id: owner, to: view.peer, text: view.input.value,
+          requestReply: !view.reply.hidden && view.reply.querySelector('input').checked })
         view.drafts.delete(view.peer)
         view.input.value = ''
+        if (result?.woke) toast('已唤醒「' + result.title + '」处理消息')
+        else if (result?.note) toast(result.note)
       } catch (error) {
         toast(error.message)
         void updateContacts(view)
@@ -413,7 +422,7 @@ async function openMailbox(preferred) {
     })
   const view = activeMailbox = { owner, peers, peer: preferred, drafts: new Map(), seq: 0,
     list: $('.mail-contacts'), heading: $('.mail-heading'), thread: $('.mail-thread'), input: $('.mail-body textarea'),
-    hint: $('.mail-body .row small'), send: $('.mail-body .primary') }
+    hint: $('.mail-body .row small'), send: $('.mail-body .primary'), reply: $('.mail-reply') }
   view.list.onclick = (event) => {
     const target = event.target.closest('[data-peer]')
     if (!target || view.sending) return

@@ -26,9 +26,9 @@ export function nativeTools(host) {
             async execute(_, p) { return answer(JSON.stringify(mailbox.read(host.id, p.peerId))); },
         }, {
             name: 'send_message', label: '发送会话消息', executionMode: 'sequential',
-            description: '向 list_peers 中的指定会话发送协作消息。仅在任务需要时发送，避免反复确认或转发。空闲会话下次运行时读取。',
-            parameters: Type.Object({ to: Type.String(), text: Type.String({ minLength: 1, maxLength: 8000 }) }),
-            async execute(_, p) { return answer(JSON.stringify(mailbox.send(host.id, p.to, p.text))); },
+            description: '向 list_peers 中的指定会话发送协作消息。普通发送仅投递，对方下次运行时读取。requestReply:true 会启动空闲的对方会话立即处理并回复（消耗模型额度），仅在确实需要对方答复时使用；被消息唤醒的会话禁止使用。送达不等于对方已回复。',
+            parameters: Type.Object({ to: Type.String(), text: Type.String({ minLength: 1, maxLength: 8000 }), requestReply: Type.Optional(Type.Boolean()) }),
+            async execute(_, p) { return answer(JSON.stringify(mailbox.send(host.id, p.to, p.text, { requestReply: p.requestReply }))); },
         });
     if (host.readOnly || host.options?.parentAgent)
         return tools;
