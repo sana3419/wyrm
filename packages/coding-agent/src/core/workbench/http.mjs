@@ -1686,13 +1686,23 @@ async function action(p) {
       real.archivedAt = null
       changed('session_restored', real.id)
       return { restored: true }
-    case 'purge_session':
+    case 'purge_session': {
       check(real && (real.deletedAt || p.permanent === true), '请明确确认永久删除')
       check(!jobs.has(real.id), '会话仍在运行')
+      // Deleting a main session must explicitly decide its branches' fate:
+      // promote them to independent main sessions (default) or delete them too.
+      const branches = sessions.filter((x) => x.id !== real.id && conversationRoot(x, sessions) === real.id)
+      if (p.branchHandling === 'delete') {
+        for (const b of branches) check(!jobs.has(b.id) && !runQueue.get(b.id)?.length, '分支仍在运行或排队，请先停止')
+        for (const b of branches) { releaseSessionResources(b); purgeSessionData(b) }
+      } else {
+        for (const b of branches) { delete b.parent; delete b.rootId }
+      }
       releaseSessionResources(real)
       purgeSessionData(real)
       changed('session_purged', real.id)
-      return { purged: true }
+      return { purged: true, branches: branches.length, branchHandling: p.branchHandling === 'delete' ? 'delete' : 'promote' }
+    }
     case 'empty_trash': {
       check(p.permanent === true, '请明确确认清空回收站')
       const trashed = sessions.filter((x) => x.deletedAt)
@@ -1722,6 +1732,7 @@ async function action(p) {
       real.planApproval = undefined
       real.children = []
       real.lastRun = null
+      real.runs = []
       real.failed = real.stopped = false
       real.freshBranch = false
       real.manualTitle = true

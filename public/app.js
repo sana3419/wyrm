@@ -204,6 +204,17 @@ function saveDraft() {
   draft.text = input.value
   localStorage.wyrmDraft = JSON.stringify(draft)
 }
+// Unsent drafts are stashed for recovery so "new session" can always start blank
+// without losing the previous draft's text.
+function draftStash() {
+  try { const v = JSON.parse(localStorage.wyrmDraftStash || '[]'); return Array.isArray(v) ? v : [] } catch { return [] }
+}
+function stashDraft(d) {
+  if (!d?.text?.trim()) return
+  const stash = draftStash().filter((x) => x.draftId !== d.draftId)
+  stash.unshift({ draftId: d.draftId, text: d.text, cwd: d.cwd, model: d.model, preferences: d.preferences || {}, createdAt: d.createdAt || Date.now() })
+  localStorage.wyrmDraftStash = JSON.stringify(stash.slice(0, 20))
+}
 function resetDraftFolder(cwd) {
   draft.cwd = cwd
   draft.branch = ''
@@ -213,17 +224,22 @@ function resetDraftFolder(cwd) {
   gitInfo = { current: '', local: [] }
   saveDraft()
 }
-function startDraft(cwd) {
+function startDraft(cwd, fresh = false) {
   closeMenu()
+  closeContextPopover()
   if (!draft && id) panelMemory.set(id, panelMode)
   panelMode = 'overview'
   layout.classList.remove('draftInspector')
 
   if (!draft) drafts.set(id, input.value)
   saveDraft()
-  draft = loadDraft()
+  // Explicit "new session" always starts blank; the previous unsent draft is
+  // stashed for recovery. Startup/switch restore the saved draft instead.
+  if (fresh) { stashDraft(draft); draft = newDraft() }
+  else draft = loadDraft()
   input.value = draft.text || ''
   if (cwd && cwd !== draft.cwd) resetDraftFolder(cwd)
+  saveDraft()
   id = 'draft'
   gitCwd = ''
   gitInfo = { current: '', local: [] }
@@ -2201,7 +2217,7 @@ input.onkeydown = (e) => {
 document.onkeydown = (e) => {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k' && !modal.open) {
     e.preventDefault()
-    if (data) startDraft()
+    if (data) startDraft(undefined, true)
   }
 }
 document.oninput = (e) => {
@@ -2307,8 +2323,24 @@ document.onclick = async (e) => {
       render()
       break
     case 'new':
-      startDraft()
+      startDraft(undefined, true)
       break
+    case 'restoredraft': {
+      const d = draftStash().find((x) => x.draftId === v)
+      if (!d) return toast('草稿已不存在')
+      if (!draft) startDraft(undefined, true)
+      draft.text = d.text
+      if (d.cwd) draft.cwd = d.cwd
+      if (d.model) draft.model = d.model
+      draft.preferences = d.preferences || draft.preferences
+      input.value = d.text
+      localStorage.wyrmDraftStash = JSON.stringify(draftStash().filter((x) => x.draftId !== v))
+      saveDraft()
+      render()
+      input.oninput()
+      input.focus()
+      break
+    }
     case 'fork':
       openMenu(branchChoices(id), b, 'branch-picker')
       break
@@ -2476,10 +2508,14 @@ document.onclick = async (e) => {
       const target = targetSession(v)
       const branches = target.parent ? [] : data.sessions.filter((x) => !x.deletedAt && x.id !== target.id && rootOf(x) === target.id)
       show('永久删除会话？', '<p>「' + esc(target.title) + '」及其独占记录将被永久删除，项目文件不受影响。</p>' +
-        (branches.length ? '<p>该主会话还有 ' + branches.length + ' 个会话分支（' +
-          esc(branches.slice(0, 5).map((x) => x.title).join('、')) + (branches.length > 5 ? ' 等' : '') +
-          '）。分支不会被一并删除，但会失去所属主会话，作为独立会话保留。</p>' : ''), '永久删除', async () => {
-        await api('purge_session', { id: v, permanent: true })
+        (branches.length
+          ? '<p>该主会话还有 ' + branches.length + ' 个会话分支（' +
+            esc(branches.slice(0, 5).map((x) => x.title).join('、')) + (branches.length > 5 ? ' 等' : '') + '）。</p>' +
+            '<label for="branch-fate">分支处理</label><select id="branch-fate" name="branchHandling">' +
+            '<option value="promote">将分支提升为独立主会话（保留）</option>' +
+            '<option value="delete">一并永久删除这些分支</option></select>'
+          : ''), '永久删除', async (values) => {
+        await api('purge_session', { id: v, permanent: true, branchHandling: values.branchHandling || 'promote' })
         drafts.delete(v)
         revisions.delete(v)
         panelMemory.delete(v)
@@ -2715,7 +2751,9 @@ document.onclick = async (e) => {
       break
     }
     case 'moresearch': {
+      const seq = searchSeq, q = query
       const result = await api('search_sessions', { query, cursor: searchCursor, includeArchived: showArchived })
+      if (seq !== searchSeq || q !== query || mode !== 'search') return
       searchHits.push(...result.items)
       searchCursor = result.nextCursor
       $('#matches').innerHTML = directoryRows()
@@ -3403,6 +3441,7 @@ document.onclick = async (e) => {
         { label: 'MCP 服务器', icon: 'plug-zap', action: 'mcp' },
         { label: '工作流', icon: 'workflow', action: 'flows' },
         { label: '快捷命令', icon: 'square-slash', action: 'commands' },
+        ...(draftStash().length ? [{ divider: true }, { label: '恢复未发送草稿', icon: 'history', children: draftStash().slice(0, 10).map((d) => ({ label: d.text.replace(/\s+/g, ' ').slice(0, 40), detail: new Date(d.createdAt).toLocaleDateString(), action: 'restoredraft', value: d.draftId })) }] : []),
       ], b)
       break
     case 'commands':
