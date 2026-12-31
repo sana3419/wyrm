@@ -347,6 +347,26 @@ function changed(type, id, payload) {
   scheduleSave()
   emit(type, id, payload)
 }
+// High-frequency lifecycle deltas carry only the current turn's messages plus
+// busy/executing state — never the whole session list with full history. Full
+// snapshots stay for initial connect and reconnect.
+function runStateDelta(s, from) {
+  return {
+    busy: [...jobs.keys()],
+    executing: [...jobs].filter(([, job]) => job.tools?.size || job.workflow).map(([id]) => id),
+    failed: !!s.failed,
+    stopped: !!s.stopped,
+    from,
+    messages: s.messages.slice(from),
+  }
+}
+function emitRunState(type, s, from) {
+  scheduleSave()
+  emit(type, s.id, runStateDelta(s, from ?? s.messages.length))
+}
+function emitApprovals() {
+  emit('approvals_updated', undefined, { pending: [...approvals.values()].map((x) => x.view) })
+}
 function add(s) {
   sessions.unshift(s)
   changed()
@@ -557,7 +577,7 @@ function ask(s, e, signal) {
       signal?.removeEventListener('abort', onAbort)
       approvals.delete(id)
       resolve(allowed)
-      emit()
+      emitApprovals()
     }
     if (signal?.aborted) return finish(false)
     signal?.addEventListener('abort', onAbort, { once: true })
@@ -565,7 +585,7 @@ function ask(s, e, signal) {
       view: { id, session: s.id, name: e.childName ? e.childName + ' · ' + e.toolName : e.toolName, input: JSON.stringify(e.input, null, 2).slice(0, 4000) },
       finish,
     })
-    emit()
+    emitApprovals()
   })
 }
 // Keep only a view of the core lifecycle in workspace.json. Both slash commands
@@ -750,7 +770,7 @@ async function run(s, input, delegated = false, reviewOptions = {}, woken = fals
     // Model turns capture their checkpoint on the already-open manager.
     if (input.startsWith('/') || !s.model) turnMessage.checkpoint = turnCheckpoint(s)
     touchActivity(s)
-    changed('run_started', s.id)
+    emitRunState('run_started', s, turnStart)
     const cmd = delegated ? '' : input.split(/\s+/)[0],
       arg = input.slice(cmd.length).trim()
     if (cmd === '/scan' || cmd === '/ls') {
@@ -889,7 +909,7 @@ async function run(s, input, delegated = false, reviewOptions = {}, woken = fals
       finishTopLevel(s)
       changed('session_updated', s.id, { resultRevision: s.resultRevision, activityAt: s.activityAt })
       jobs.delete(s.id)
-      changed('run_finished', s.id)
+      emitRunState('run_finished', s, turnStart)
       drainQueue(s)
     }
   }
@@ -899,8 +919,9 @@ const runQueue = new Map()
 async function startRun(s, p) {
   const controller = new AbortController()
   const job = { controller }
+  const turnStart = s.messages.length
   jobs.set(s.id, job)
-  emit('run_started', s.id)
+  emitRunState('run_started', s, turnStart)
   try {
     return await execute(s, p.workflow, p.filter || '', controller.signal, p.params || {})
   } finally {
@@ -908,7 +929,7 @@ async function startRun(s, p) {
       finishTopLevel(s)
       changed('session_updated', s.id, { resultRevision: s.resultRevision, activityAt: s.activityAt })
       jobs.delete(s.id)
-      changed('run_finished', s.id)
+      emitRunState('run_finished', s, turnStart)
       drainQueue(s)
     }
   }
@@ -921,7 +942,7 @@ function drainQueue(s) {
   void startRun(s, next).catch((e) => {
     s.failed = true
     message(s, e.message, 'error')
-    changed('run_finished', s.id)
+    emitRunState('run_finished', s, Math.max(0, s.messages.length - 1))
   })
 }
 async function execute(s, id, filter, signal, params = {}) {
@@ -1902,8 +1923,9 @@ async function action(p) {
           check(s.runs.some((r) => (r.id ?? r) === p.run), '运行不存在')
           const controller = new AbortController()
           const job = { controller }
+          const turnStart = s.messages.length
           jobs.set(s.id, job)
-          emit('run_started', s.id)
+          emitRunState('run_started', s, turnStart)
           try {
             const runtime = localRuntime(s, job)
             try {
@@ -1916,7 +1938,7 @@ async function action(p) {
               finishTopLevel(s)
               changed('session_updated', s.id, { resultRevision: s.resultRevision, activityAt: s.activityAt })
               jobs.delete(s.id)
-              changed('run_finished', s.id)
+              emitRunState('run_finished', s, turnStart)
               drainQueue(s)
             }
           }

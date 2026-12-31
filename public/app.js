@@ -1735,6 +1735,14 @@ function syncLog() {
 }
 function patch({ type, sessionId, payload: p }) {
   const target = data?.sessions.find((x) => x.id === sessionId)
+  // Global approval delta has no sessionId; handle before the per-session guard.
+  if (type === 'approvals_updated') {
+    data.pending = p.pending
+    notifyApprovals()
+    if (!browsing() && (sessionId === id || p.pending.some((x) => x.session === id))) inspector()
+    sidebar()
+    return
+  }
   if (!target || target.deletedAt) return
   if (type === 'plan_updated' || type === 'workflow_updated') {
     const isFlow = type === 'workflow_updated'
@@ -1773,6 +1781,25 @@ function patch({ type, sessionId, payload: p }) {
         } else void loadInspectorPanel()
       } else void loadInspectorPanel()
     }
+    return
+  }
+  if (type === 'run_started' || type === 'run_finished') {
+    data.busy = p.busy
+    data.executing = p.executing
+    target.failed = p.failed
+    target.stopped = p.stopped
+    // Reconcile only this turn's messages (final state incl. results/errors),
+    // never the whole history or other sessions.
+    if (Array.isArray(p.messages)) {
+      for (let i = 0; i < p.messages.length; i++) {
+        const at = p.from + i, m = p.messages[i], ex = target.messages[at]
+        if (ex?.id === m.id) Object.assign(ex, m)
+        else if (!target.messages.some((x) => x.id === m.id)) target.messages[at] = m
+      }
+      target.messages.length = p.from + p.messages.length
+    }
+    if (target === s && !browsing()) render()
+    else sidebar()
     return
   }
   if (type === 'plan_approval_updated') {
@@ -1900,6 +1927,9 @@ events.onmessage = (e) => {
       'plan_approval_updated',
       'terminal_output',
       'terminal_updated',
+      'run_started',
+      'run_finished',
+      'approvals_updated',
     ].includes(event.type) &&
     !event.payload.sessions
   ) {

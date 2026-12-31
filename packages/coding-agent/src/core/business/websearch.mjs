@@ -75,9 +75,22 @@ export function applySearchPatch(cfg, p) {
   return cfg
 }
 
+// Replaceable business boundary: any module exporting createResearchTools({config})
+// → {webSearch, webFetch} can back the built-in tools. The core agent only knows
+// the stable tool names, never a specific provider. When the configured module is
+// absent (e.g. web-research has migrated to an MCP stdio server), fail with a clear,
+// actionable message instead of a raw import crash — and never auto-install/connect.
 async function researchTools(cfg) {
-  const { createResearchTools } = await import(cfg.module)
-  return createResearchTools({ config: { searxng: cfg.searxng, tavily: cfg.tavily, brave: cfg.brave, exa: cfg.exa } })
+  let mod
+  try {
+    mod = await import(cfg.module)
+  } catch (e) {
+    throw Error('联网搜索底座未就绪：无法加载模块 ' + cfg.module + '（' + (e.code || e.message) + '）。' +
+      '请在 设置 · 联网搜索 填写导出 createResearchTools 的模块路径，或在 MCP 目录注册 WebSearch 服务后改用其工具。')
+  }
+  if (typeof mod.createResearchTools !== 'function')
+    throw Error('联网搜索底座无效：' + cfg.module + ' 未导出 createResearchTools。请改用兼容模块或注册 WebSearch MCP 服务。')
+  return mod.createResearchTools({ config: { searxng: cfg.searxng, tavily: cfg.tavily, brave: cfg.brave, exa: cfg.exa } })
 }
 
 export async function runWebSearch(home, params = {}, cfg = readSearchConfig(home)) {
