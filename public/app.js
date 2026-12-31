@@ -1,0 +1,3211 @@
+const $ = (s) => document.querySelector(s)
+const layout = $('#layout'),
+  feed = $('#feed'),
+  input = $('#input'),
+  modal = $('#modal')
+const esc = (v) =>
+  String(v ?? '').replace(
+    /[&<>"']/g,
+    (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c],
+  )
+const logo = '<img class="logo" src="/brand/wyrm.svg" alt="Wyrm" width="28" height="28" />'
+const brand =
+  '<img class="logo" src="/brand/wyrm.svg" alt="" width="35" height="35" /><span class="name">Wyrm</span>'
+const icon = (name, cl = '') => '<i data-lucide="' + name + '" class="' + cl + '"></i>'
+const btn = (a, txt, cl = '', v = '', title = '') =>
+  '<button type="button" class="' +
+  cl +
+  '" data-a="' +
+  a +
+  '" data-v="' +
+  esc(v) +
+  '" title="' +
+  esc(title) +
+  '">' +
+  txt +
+  '</button>'
+const ib = (a, i, title, v = '', cl = '') => btn(a, icon(i), 'icon ' + cl, v, title)
+const nav = (a, i, txt, v = '', active = false) =>
+  btn(a, icon(i) + esc(txt), 'nav ' + (active ? 'active' : ''), v)
+const richCache = new Map()
+const rich = (t) => {
+  const key = t || ''
+  const hit = richCache.get(key)
+  if (hit !== undefined) return hit
+  const html = DOMPurify.sanitize(marked.parse(key, { breaks: true }), {
+    FORBID_TAGS: ['button', 'input', 'form', 'style', 'svg', 'img', 'iframe'],
+    ALLOW_DATA_ATTR: false,
+    FORBID_ATTR: ['id', 'style', 'class'],
+  })
+  if (richCache.size > 256) richCache.delete(richCache.keys().next().value)
+  richCache.set(key, html)
+  return html
+}
+const label = {
+  pending: '等待',
+  in_progress: '执行中',
+  retrying: '重试中',
+  waiting_approval: '等待审批',
+  failed: '失败',
+  completed: '已完成',
+  skipped: '已跳过',
+  cancelled: '已取消',
+  interrupted: '已中断',
+}
+const symbol = {
+  pending: 'circle',
+  completed: 'check',
+  in_progress: 'loader-circle',
+  retrying: 'loader-circle',
+  waiting_approval: 'shield-alert',
+  skipped: 'minus-circle',
+  cancelled: 'circle-slash',
+  interrupted: 'circle-dashed',
+  failed: 'circle-alert',
+}
+const commands = [
+  ['/scan', '分析工作区'],
+  ['/ls', '列出项目文件'],
+  ['/read ', '读取文件'],
+  ['/plan ', '创建计划，用分号分隔步骤'],
+  ['/review', '启动只读子代理'],
+  ['/search ', '检索工作流'],
+  ['/run ', '按名称运行工作流'],
+]
+let data,
+  s,
+  id = localStorage.wyrmId || localStorage.lumaId,
+  draft = null,
+  creating = false,
+  workflow = '',
+  history = null,
+  nodeId = '',
+  online = true,
+  timer,
+  callback,
+  mode = 'chat',
+  sticky = true,
+  query = '',
+  hits = null,
+  showArchived = false,
+  searchHits = [],
+  searchCursor = null,
+  searchSeq = 0,
+  panelMode = 'overview',
+  panelMemory = new Map(),
+  filePath = '',
+  filePreview = null,
+  fileItems = null,
+  panelArtifacts = [],
+  changeSelections = new Map(),
+  terminalId = '',
+  terminalBuffer = '',
+  detailLevel = 'standard',
+  dismissedActions = new Set(),
+  gitInfo = { current: '', local: [] },
+  gitCwd = ''
+const folded = new Set(),
+  drafts = new Map()
+function toast(t) {
+  const el = modal.open ? ($('#problem') || $('#toast')) : $('#toast')
+  const other = modal.open ? $('#toast') : $('#problem')
+  if (other) other.style.display = 'none'
+  el.textContent = t
+  el.style.display = 'block'
+  clearTimeout(timer)
+  timer = setTimeout(() => (el.style.display = 'none'), 3800)
+}
+window.addEventListener('unhandledrejection', (e) => toast(e.reason.message || e.reason))
+async function api(action, extra = {}) {
+  const res = await fetch('/api', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id, action, ...extra }),
+  })
+  const obj = await res.json()
+  if (!res.ok) {
+    const reason = obj.payload?.error || obj.error
+    const error = Error(action === 'fork_at' && reason === '未知操作'
+      ? '当前运行的服务版本较旧，重启 Wyrm 后即可使用消息回退和分支。' : reason || '操作失败')
+    error.code = obj.payload?.code
+    error.revision = obj.payload?.revision
+    throw error
+  }
+  return obj.payload
+}
+function draw() {
+  localIcons(document)
+}
+function project(cwd) {
+  return data.projects.find((p) => p.cwd === cwd) || { name: String(cwd || '').split('/').filter(Boolean).pop() || '工作区', cwd }
+}
+function newDraft() {
+  return {
+    draftId: crypto.randomUUID(),
+    cwd: data.settings?.defaultCwd || s?.cwd || data.projects[0]?.cwd || '',
+    model: data.settings?.defaultModel || data.models[0]?.key || '',
+    branch: '',
+    independent: Boolean(data.settings?.defaultWorktree),
+    text: '',
+    attachments: [],
+    messages: [],
+    plan: [],
+    children: [],
+    runs: [],
+    preferences: {},
+    createdAt: Date.now(),
+  }
+}
+function loadDraft() {
+  try {
+    const value = JSON.parse(localStorage.wyrmDraft || 'null')
+    if (value?.draftId) return { ...newDraft(), ...value, messages: [], plan: [], children: [], runs: [] }
+  } catch {}
+  return newDraft()
+}
+function saveDraft() {
+  if (!draft) return
+  draft.text = input.value
+  localStorage.wyrmDraft = JSON.stringify(draft)
+}
+function resetDraftFolder(cwd) {
+  draft.cwd = cwd
+  draft.branch = ''
+  draft.createBranch = false
+  draft.independent = Boolean(data.settings?.defaultWorktree)
+  gitCwd = ''
+  gitInfo = { current: '', local: [] }
+  saveDraft()
+}
+function startDraft(cwd) {
+  closeMenu()
+  if (!draft && id) panelMemory.set(id, panelMode)
+  panelMode = 'overview'
+  layout.classList.remove('draftInspector')
+
+  if (!draft) drafts.set(id, input.value)
+  saveDraft()
+  draft = loadDraft()
+  input.value = draft.text || ''
+  if (cwd && cwd !== draft.cwd) resetDraftFolder(cwd)
+  id = 'draft'
+  gitCwd = ''
+  gitInfo = { current: '', local: [] }
+  mode = 'chat'
+  flowSession = false
+  history = null
+  terminalId = ''
+  terminalBuffer = ''
+  filePath = ''
+  filePreview = null
+  fileItems = null
+  panelArtifacts = []
+  input.style.height = ''
+  suggest()
+  closePanels()
+  render()
+  input.focus()
+}
+function current() {
+  return history?.snapshot || data.workflows.find((w) => w.id === workflow) || data.workflows[0]
+}
+function closePanels() {
+  layout.classList.remove('showLeft', 'showRight')
+}
+async function switchTo(next) {
+  if (next === 'draft' || !next) return startDraft()
+  if (!data.sessions.some((x) => x.id === next)) data = (await (await fetch('/state')).json()).payload
+  closeMenu()
+  if (draft) saveDraft()
+  else drafts.set(id, input.value)
+  draft = null
+  if (drafts.size > 100) {
+    const oldest = drafts.keys().next().value
+    drafts.delete(oldest)
+    revisions.delete(oldest)
+  }
+  panelMemory.set(id, panelMode)
+  panelMode = panelMemory.get(next) || 'overview'
+  searchHits = []
+  searchCursor = null
+  query = ''
+  hits = null
+  history = null
+  nodeId = ''
+  workflow = ''
+  gitCwd = ''
+  id = localStorage.wyrmId = next
+  mode = 'chat'
+  flowSession = false
+  terminalId = ''
+  terminalBuffer = ''
+  filePath = ''
+  filePreview = null
+  fileItems = null
+  panelArtifacts = []
+  history = null
+  sticky = true
+  input.value = drafts.get(id) || ''
+  input.style.height = ''
+  suggest()
+  modal.close()
+  closePanels()
+  render()
+}
+function sessionRow(x) {
+  const pending = data.pending.some((p) => p.session === x.id)
+  const status = data.ui?.showStatus === false ? 'idle' : pending || x.planApproval?.state === 'awaiting' ? 'waiting' : data.busy.includes(x.id) ? 'running' : x.failed ? 'failed' : (x.readRevision || 0) < (x.resultRevision || 0) ? 'unread' : 'idle'
+  const statusIcon = status === 'waiting' ? '<b class="dot attention"></b>' : status === 'running' ? '<b class="dot"></b>' : status === 'failed' ? '<b class="dot error"></b>' : status === 'unread' ? '<b class="dot unread"></b>' : ''
+  const meta = []
+  if (data.ui?.showTime && x.activityAt) meta.push(new Date(x.activityAt).toLocaleDateString())
+  if (data.ui?.showModel && x.model) meta.push(x.model.split('/').pop())
+  if (data.ui?.showBranch && x.worktree?.branch) meta.push(x.worktree.branch)
+  const main = btn(
+    'switch',
+    (x.parent ? icon('git-branch') : '') +
+      '<span class="grow ellipsis">' + esc(x.title) + '</span>' +
+      statusIcon,
+    'session ' + (x.id === id && mode === 'chat' ? 'selected' : ''),
+    x.id,
+    x.title,
+  )
+  return '<div class="session-row" data-session-id="' + esc(x.id) + '"' + ' draggable="true">' + main + ib('sessionmenu', 'ellipsis', '会话操作', x.id, 'session-menu-btn') + (meta.length ? '<small class="session-meta">' + esc(meta.join(' · ')) + '</small>' : '') + '</div>'
+}
+function sessionGroup(title, list) {
+  if (!list.length) return ''
+  return (
+    '<div class="sessionGroup"><div class="row sectionLabel"><span>' +
+    esc(title) +
+    '</span><small>' +
+    list.length +
+    '</small></div>' +
+    list.map(sessionRow).join('') +
+    '</div>'
+  )
+}
+function sidebar() {
+  renderSidebar()
+}
+function diff(m, i) {
+  let num = 0
+  const ext = fileType(m.file)
+  return (
+    '<div class="diff"><div class="diffhead"><span class="filetype" data-ext="' +
+    ext +
+    '">' +
+    ext.toUpperCase() +
+    '</span><span class="fileName ellipsis grow">' +
+    esc(m.file) +
+    '</span><span class="ok change">+' +
+    m.lines.filter((l) => l[0] === '+').length +
+    '</span><span class="error change">−' +
+    m.lines.filter((l) => l[0] === '-').length +
+    '</span>' +
+    ib('copy', 'copy', '复制修改后片段', i, 'tiny') +
+    ib('openfile', 'file-code', '在文件面板打开', m.file, 'tiny') +
+    ib('diffcomment', 'message-square', '将选中行插入评论草稿', m.file, 'tiny') +
+    ib('expand', 'maximize-2', '展开差异', i, 'tiny') +
+    '</div><div class="code">' +
+    m.lines
+      .map(
+        ([k, line]) =>
+          '<div class="' +
+          (k === '+' ? 'plus' : k === '-' ? 'minus' : '') +
+          '"><b>' +
+          (k === '-' ? num + 1 : ++num) +
+          '</b><em>' +
+          esc(k) +
+          '</em><span>' +
+          syntax(line, ext) +
+          '</span></div>',
+      )
+      .join('') +
+    '</div></div>'
+  )
+}
+function calls(tools, i) {
+  return (
+    '<details data-detail="tools' +
+    i +
+    '" class="tools"><summary>' +
+    icon('terminal') +
+    '工具调用 · ' +
+    tools.length +
+    ' 次 ' +
+    icon('chevron-right', 'arrow') +
+    '</summary>' +
+    tools
+      .map(
+        (t, k) =>
+          '<details data-detail="tool' +
+          i +
+          '-' +
+          k +
+          '" class="tool"><summary>' +
+          icon(!t.done ? 'loader-circle' : t.error ? 'circle-x' : 'circle-check', t.error ? 'error' : 'ok') +
+          '<b>' +
+          esc(t.name) +
+          '</b><span class="ellipsis grow">' +
+          esc(t.args?.path || t.args?.command) +
+          '</span>' +
+          icon('chevron-right', 'arrow') +
+          '</summary><pre class="output">' +
+          esc(JSON.stringify(t.args, null, 2) + '\n' + t.output) +
+          '</pre></details>',
+      )
+      .join('') +
+    '</details>'
+  )
+}
+// Editing stays local until send. Keep any unfinished composer text for
+// the original conversation, even if the user visits another session.
+const revisions = new Map()
+function editingTurn() {
+  return mode === 'chat' && !draft ? revisions.get(id) : undefined
+}
+async function showRewind(message) {
+  const owner = id
+  const request = { id: owner, messageId: message.id }
+  const preview = await api('rewind_preview', request)
+  if (id !== owner || modal.open || data.busy.includes(owner)) return
+  const files = preview.files
+  const conflict = files.some((file) => file.conflict)
+  const labels = { replace: '替换', restore: '恢复', delete: '删除' }
+  const disabled = files.length ? '' : ' disabled'
+  const list = files.map((file) => '<li>' + icon('file-code') +
+    '<span class="grow">' + esc(file.path) +
+    (file.conflict ? '<small>另有修改</small>' : '') + '</span><span class="rewind-action" data-kind="' +
+    esc(file.action) + '">' + labels[file.action] + '</span></li>').join('')
+  show('回退到这条消息之前？',
+    '<div class="rewind-text">' + esc(message.text) + '</div>' +
+    '<label for="restore-mode">回退范围</label><select id="restore-mode" name="mode">' +
+    '<option value="both"' + disabled + '>代码和对话</option>' +
+    '<option value="conversation"' + (conflict || !files.length ? ' selected' : '') + '>仅对话</option>' +
+    '<option value="code"' + disabled + '>仅代码</option></select>' +
+    (preview.reason ? '<p>' + esc(preview.reason) + '</p>' : '') +
+    '<div class="rewind-files"><div class="rewind-count">将更改 ' + files.length + ' 个文件</div>' +
+    '<ul>' + list + '</ul><p>仅恢复 Wyrm 编辑、写入工具记录的文件。列出的文件会被替换、恢复或删除，Git 提交和暂存区不变。</p>' +
+    (conflict ? '<label class="confirm-overwrite"><input type="checkbox" name="overwrite">我确认覆盖标记为「另有修改」的文件</label>' : '') +
+    '</div><p class="rewind-result"></p>', '回退', async (values) => {
+      if (owner !== id || !modal.open || !form.isConnected) return false
+      const scope = values.mode
+      const overwrite = values.overwrite === 'on'
+      if (scope !== 'conversation' && conflict && !overwrite) return false
+      for (const button of form.querySelectorAll('button, select, input')) button.disabled = true
+      try {
+        const result = await api('rewind', { ...request, mode: scope, token: preview.token, overwrite })
+        modal.close()
+        if (scope !== 'code') {
+          drafts.set(result.id, message.text)
+          if (owner === id) {
+            await switchTo(result.id)
+            input.oninput()
+            input.focus()
+            input.setSelectionRange(input.value.length, input.value.length)
+          }
+        } else if (owner === id) {
+          fileItems = filePreview = null
+          if (panelMode === 'changes' || panelMode === 'files') inspector()
+        }
+        toast(scope === 'conversation' ? '已回退对话，原会话已保留' :
+          '已恢复 ' + result.files + ' 个文件' + (scope === 'code' ? '，对话未改变' : '，原会话已保留'))
+      } catch (error) {
+        for (const button of form.querySelectorAll('button, select, input')) button.disabled = false
+        update()
+        toast(error.message)
+      }
+      return false
+    })
+  const form = modal.querySelector('form')
+  const select = form.querySelector('#restore-mode')
+  const consent = form.querySelector('[name="overwrite"]')
+  const update = () => {
+    const code = select.value !== 'conversation'
+    form.querySelector('.rewind-files').hidden = !code
+    form.querySelector('.rewind-result').textContent = select.value === 'code' ? '保留完整对话，不会重新发送消息。' :
+      '原会话会保留。新分支从这条消息之前开始，原文将放回输入框。'
+    form.querySelector('.submit .primary').disabled = code && conflict && !consent?.checked
+  }
+  form.onchange = update
+  update()
+  select.focus()
+}
+function beginRevision(message) {
+  if (data.busy.includes(id) || !message?.id || message.role !== 'user' || message.steering) return
+  const previous = revisions.get(id)
+  if (previous) return toast('请先取消当前编辑')
+  revisions.set(id, { messageId: message.id, previous: input.value })
+  input.value = message.text
+  render()
+  input.oninput()
+  input.focus()
+  input.setSelectionRange(input.value.length, input.value.length)
+}
+function cancelRevision() {
+  const edit = editingTurn()
+  if (!edit || edit.sending) return
+  revisions.delete(id)
+  input.value = edit.previous
+  render()
+  input.oninput()
+  input.focus()
+}
+function renderRevision() {
+  const edit = editingTurn()
+  const bar = $('#revision')
+  bar.hidden = !edit
+  if (!edit) { bar.replaceChildren(); return }
+  const target = s.messages.find((m) => m.id === edit.messageId)
+  bar.innerHTML = icon('pencil') + '<div class="grow"><b>正在编辑已发送的消息</b>' +
+    '<small>发送后创建新分支，保留原对话。文件改动不会撤销。</small></div>' +
+    btn('cancelrevision', '取消', 'outline tiny')
+  if (!target) bar.querySelector('b').textContent = '原消息已移除，请取消编辑'
+}
+function userMessage(m, i) {
+  const time = m.time ? new Date(m.time) : null
+  const age = time ? Math.floor((Date.now() - time.getTime()) / 60000) : 0
+  const stamp = time && Number.isFinite(age) ? '<time title="' + esc(time.toLocaleString()) + '">' +
+    esc(age < 1 ? '刚刚' : age < 60 ? age + ' 分钟前' : time.toLocaleString('zh-CN', {
+      month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })) + '</time>' : ''
+  const canChange = m.id && !m.steering && !data.busy.includes(id) && !editingTurn()
+  return '<div class="bubble">' + esc(m.text) + '</div><div class="user-actions">' + stamp +
+    (canChange ? ib('forkturn', 'git-fork', '从本轮回复后创建分支', i) +
+      ib('rewind', 'rotate-ccw', '回退到发送这条消息之前', i) +
+      ib('editturn', 'pencil', '编辑并重新发送', i) : '') +
+    ib('copy', 'copy', '复制消息', i) + '</div>'
+}
+function thread() {
+  if (draft) return ''
+  if (!s.messages.length)
+    return (
+      '<div class="welcome">' +
+      logo +
+      '<h2>从哪里开始？</h2><p>' +
+      esc(project(s.cwd).name) +
+      ' · ' +
+      (s.model ? '描述你要完成的任务' : '直接使用本地工具，或连接模型开始对话') +
+      '</p><div class="row">' +
+      btn('quick', icon('folder-search') + '分析项目', 'outline', '/scan') +
+      btn('plan', icon('list-checks') + '制定计划', 'outline') +
+      btn('flows', icon('workflow') + '运行工作流', 'outline') +
+      '</div></div><div id="timeline">' +
+      timeline() +
+      '</div>'
+    )
+  const turns = new Map()
+  for (const m of s.messages) if (m.role === 'user' && !m.steering) turns.set(m.turnId || m.id, m)
+  return s.messages.map((m, i) => messageView(m, i, turns.get(m.turnId || m.id))).join('') +
+    '<div id="timeline">' + timeline() + '</div>'
+}
+const currentRun = () => history || (s.lastRun?.workflowId === current()?.id ? s.lastRun : null)
+const badgeOf = (c) =>
+  c.runId
+    ? '<span class="badge">' + esc(c.runId.slice(0, 8) + (c.nodeId ? '·' + c.nodeId : '')) + '</span>'
+    : ''
+function groupBy(list, key) {
+  const m = new Map()
+  for (const x of list) {
+    const k = key(x)
+    if (k == null) continue
+    if (!m.has(k)) m.set(k, [])
+    m.get(k).push(x)
+  }
+  return m
+}
+// One pass over children builds every lookup the timeline and tree need;
+// hundreds of accumulated subagents no longer cause O(n²) rescans per render.
+function childIndexes() {
+  const ids = new Set(s.children.map((c) => c.id))
+  return {
+    byParent: groupBy(
+      s.children.filter((c) => ids.has(c.parentId)),
+      (c) => c.parentId,
+    ),
+    byStep: groupBy(s.children, (c) => c.stepId),
+    roots: s.children.filter((c) => !ids.has(c.parentId)),
+  }
+}
+// Vertical stepper mirroring the inspector: plan steps in chat mode, DAG run
+// nodes in workflow mode. Dots nest subagents, progress and artifacts.
+function timeline() {
+  const isFlow = mode === 'flows'
+  const run = isFlow ? currentRun() : null
+  const items = isFlow ? run?.nodes || current()?.nodes || [] : s.plan
+  if (!items.length) return ''
+  const idx = childIndexes()
+  const runId = run?.id || s.lastRun?.id
+  const done = items.filter((x) => x.status === 'completed').length
+  const rows = items
+    .map((item) => {
+      const status = item.status || 'pending'
+      const kids = isFlow
+        ? idx.roots.filter((c) => c.runId === runId && c.nodeId === item.id)
+        : idx.byStep.get(item.id) || []
+      const dur =
+        item.finishedAt && item.startedAt ? ((item.finishedAt - item.startedAt) / 1000).toFixed(1) + 's' : ''
+      const prog = item.progress
+      return (
+        '<div class="tl-item ' +
+        esc(status) +
+        '" data-tl="' +
+        esc(item.id) +
+        '"><button type="button" class="tl-dot" data-a="' +
+        (isFlow ? 'tlnode' : 'tlstep') +
+        '" data-v="' +
+        esc(item.id) +
+        '" title="' +
+        esc((label[status] || status) + ' · 点击在右栏定位') +
+        '">' +
+        icon(symbol[status] || 'circle') +
+        '</button><div class="tl-body"><div class="tl-title"><span class="ellipsis">' +
+        esc(item.title || item.id) +
+        '</span>' +
+        (item.attempt > 1 ? '<span class="tag">第 ' + item.attempt + ' 次尝试</span>' : '') +
+        (dur ? '<small>' + dur + '</small>' : '') +
+        '</div>' +
+        (prog
+          ? '<div class="tl-progress">' +
+            esc(prog.summary || '') +
+            (prog.total ? ' · ' + (prog.done ?? 0) + '/' + prog.total : '') +
+            '</div>'
+          : '') +
+        kids.map((c) => childDot(c, idx.byParent)).join('') +
+        (isFlow && item.artifact ? artifactCard(item.artifact, 'tl-' + item.id) : '') +
+        '</div></div>'
+      )
+    })
+    .join('')
+  return (
+    '<details open class="timeline" data-detail="timeline"><summary>' +
+    icon('list-tree') +
+    (isFlow ? '执行时间线 · ' + esc(current()?.name || '') : '执行时间线') +
+    '<span class="tag">' +
+    done +
+    ' / ' +
+    items.length +
+    '</span>' +
+    icon('chevron-right', 'arrow') +
+    '</summary><div class="tl-track">' +
+    rows +
+    '</div></details>'
+  )
+}
+function childDot(c, byParent) {
+  const descendants = byParent.get(c.id) || []
+  return (
+    '<div class="tl-child ' +
+    esc(c.status) +
+    '"><button type="button" class="tl-dotbtn" data-a="log" data-v="' +
+    esc(c.id) +
+    '">' +
+    icon(symbol[c.status] || 'bot') +
+    '<span class="ellipsis">' +
+    esc(c.title) +
+    '</span>' +
+    badgeOf(c) +
+    '<small>' +
+    esc(label[c.status] || c.status) +
+    '</small></button>' +
+    descendants.map((x) => childDot(x, byParent)).join('') +
+    '</div>'
+  )
+}
+function refreshTimeline() {
+  const box = browsing() ? $('#directoryTimeline') : $('#timeline')
+  if (!box) return
+  const open = box.querySelector('.timeline')?.open !== false
+  box.innerHTML =
+    browsing() && (mode !== 'flows' || !currentRun() || !visibleItems().length) ? '' : timeline()
+  const details = box.querySelector('.timeline')
+  if (details) details.open = open
+  localIcons(box)
+}
+function flash(el) {
+  if (!el) return
+  el.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+  el.classList.add('flash')
+  setTimeout(() => el.classList.remove('flash'), 1400)
+}
+function chapters() {
+  const result = []
+  for (let i = 0; i < (s.messages || []).length; i++) {
+    const m = s.messages[i]
+    if (m.role !== 'user') continue
+    result.push({ turnId: m.turnId || m.id, title: String(m.text || '').replace(/\s+/g, ' ').slice(0, 40), index: i })
+  }
+  return result
+}
+function chapterBar() {
+  const list = chapters()
+  if (list.length < 2) return ''
+  return (
+    '<div class="chapter-bar">' +
+    icon('list-tree') +
+    list
+      .map((c, i) => btn('chapter', String(i + 1) + '. ' + c.title, 'chapter', c.turnId, c.title))
+      .join('') +
+    '<span class="grow"></span>' +
+    btn('detail', ({ compact: '精简', standard: '标准', full: '完整' })[detailLevel], 'outline tiny') +
+    '</div>'
+  )
+}
+function turnActions(m, i) {
+  if (!m.actions?.length || dismissedActions.has(m.turnId)) return ''
+  const usage = s.messages.slice(i + 1).findLast((x) => x.usage)?.usage
+  return (
+    '<div class="turn-actions">' +
+    m.actions.map((a) => btn(a.action, a.label, 'outline tiny', a.value || '')).join('') +
+    (usage?.total != null ? '<small>tokens ' + usage.total + '</small>' : '<small>用量未知</small>') +
+    ib('dismissactions', 'x', '关闭后续动作', m.turnId, 'tiny') +
+    '</div>'
+  )
+}
+function messageView(m, i, turn) {
+  const next = s.messages[i + 1]
+  const end = !next || next.turnId !== m.turnId
+  return '<div data-message="' + i + '">' + messageBody(m, i) + (end ? turnActions(turn || m, i) : '') + '</div>'
+}
+const approvalLabel = { drafting: '草稿', awaiting: '待批准', approved: '已批准', closed: '已结束' }
+function planCard(m) {
+  return (
+    '<div class="art plan-card"><summary>' +
+    icon('list-checks') +
+    '<span class="grow">执行计划 · ' +
+    esc(approvalLabel[m.state] || m.state) +
+    '</span></summary><ol>' +
+    m.plan.map((step) => '<li>' + esc(step.title) + '</li>').join('') +
+    '</ol>' +
+    (m.state === 'awaiting'
+      ? '<div class="row">' +
+        btn('rejectplan', '拒绝', 'outline', m.approvalId) +
+        btn('approveplan', '批准并执行', 'primary', m.approvalId) +
+        '</div>'
+      : '') +
+    '</div>'
+  )
+}
+function bashBlocks(text) {
+  return [...String(text || '').matchAll(/```(?:bash|sh|shell)\n([\s\S]*?)```/g)].map((m) => m[1].trim())
+}
+function messageBody(m, i) {
+  if (m.role === 'user') return userMessage(m, i)
+  if (m.role === 'diff') return diff(m, i)
+  if (m.role === 'plan') return planCard(m)
+  const blocks = bashBlocks(m.text)
+  const start = s.messages[i - 1]?.role === 'user' || !i
+  const end = !s.messages[i + 1] || s.messages[i + 1].role === 'user'
+  return (
+    (start ? '<div class="who">' + logo + '</div>' : '') +
+    '<div class="md ' +
+    (m.role === 'error' ? 'error' : '') +
+    '">' +
+    rich(m.text) +
+    '</div>' +
+    (blocks.length
+      ? '<div class="row run-blocks">' +
+        blocks.map((command) => btn('runblock', icon('play') + '运行命令', 'outline tiny', JSON.stringify({ command, cwd: s.cwd }))).join('') +
+        '</div>'
+      : '') +
+    (m.tools?.length ? calls(m.tools, i) : '') +
+    (m.tests
+      ? '<div class="row test">' + icon('circle-check') + '全部 ' + m.tests + ' 项测试通过</div>'
+      : '') +
+    (m.artifact ? artifactCard(m.artifact, i) : '') +
+    (end
+      ? '<div class="controls">' +
+        ib('copy', 'copy', '复制回复', i) +
+        ib('fork', 'git-fork', '从当前会话创建分支') +
+        (m.role === 'error' ? btn('modelsettings', '连接模型', 'link') : '') +
+        '</div>'
+      : '')
+  )
+}
+function inspector() {
+  const oldScroll = $('.dag-scroll')
+  const plan = s.plan,
+    n = plan.filter((p) => p.status === 'completed').length
+  const effective = sessionConfig()
+  const permission = '<div class="permission-line">' + icon('shield-check') +
+    '<span class="grow">权限模式</span>' +
+    btn('permissionpick', esc(permissionNames[effective.mode] || '询问') + icon('chevron-down'), 'permission-picker', '', '切换当前会话的权限模式') + '</div>'
+  const pending = data.pending.find((x) => x.session === id)
+  $('#inspector').innerHTML =
+    '<div class="bar"><span class="grow">' +
+    esc(mode === 'chat' ? (draft ? '新会话' : '会话检查器') : mode === 'flows' ? '工作流详情' : mode === 'skills' ? '技能详情' : mode === 'search' ? '会话搜索' : '服务器详情') +
+    '</span>' +
+    ib('right', 'panel-right', '收起检查器') +
+    '</div>' +
+    (mode === 'chat' ? permission + (draft ? '' :
+      '<div class="inspector-tabs">' +
+      [['overview','概览'],['files','文件'],['changes','变更'],['artifacts','产物'],['terminal','终端']]
+        .map(([key, title]) => btn('panel', title, panelMode === key ? 'active' : '', key)).join('') + '</div>') : '') +
+    (mode === 'chat' && draft ? '<p class="draft-permission-note">' + esc(permissionDescriptions[effective.mode]) + '</p>'
+      : mode === 'chat' && panelMode !== 'overview' ? '<div class="section panel-content"></div>'
+      : mode === 'skills' || mode === 'mcp'
+      ? resourcePanel()
+      : mode === 'search'
+        ? '<div class="section"><h3>' +
+          icon('search') +
+          '本地会话搜索</h3><p class="hint">按标题、用户与助手正文做子串匹配；不检索工具参数或密钥。点击结果跳回对应消息。</p>' +
+          btn('export', icon('download') + '导出当前会话', 'outline wide') +
+          '</div>'
+        : mode === 'flows'
+        ? flowPanel()
+        : '<div class="section"><h3>' +
+          icon('list-checks') +
+          '执行计划<span class="pct">' +
+          n +
+          ' / ' +
+          plan.length +
+          '</span>' +
+          ib('plan', 'pencil', '编辑计划') +
+          '</h3>' +
+          (plan.length
+            ? '<div class="track"><span style="width:' +
+              (n / plan.length) * 100 +
+              '%"></span></div>' +
+              plan
+                .map((p, i) =>
+                  btn(
+                    'step',
+                    icon(symbol[p.status]) + '<span>' + esc(p.title) + '</span>',
+                    'step ' + p.status,
+                    i,
+                    label[p.status] + ' · 点击切换状态',
+                  ),
+                )
+                .join('')
+            : '<p class="hint">暂无计划</p>' + btn('plan', icon('plus') + '添加步骤', 'outline wide')) +
+          (s.planApproval?.state === 'awaiting'
+            ? '<div class="approval"><b>计划待批准</b><p>批准后按原权限执行；工具级审批仍然有效。</p><div class="row">' +
+              btn('rejectplan', '拒绝', 'outline', s.planApproval.approvalId) +
+              btn('approveplan', '批准并执行', 'primary', s.planApproval.approvalId) +
+              '</div></div>'
+            : '') +
+          '</div>' +
+          '<div class="section"><h3>' +
+          icon('network') +
+          '子代理<span class="tag">' +
+          s.children.length +
+          '</span><span class="grow"></span>' +
+          ib('review', 'plus', '启动只读子代理') +
+          '</h3>' +
+          (s.children.length
+            ? childTree()
+            : '<div class="empty"><svg viewBox="0 0 84 54" fill="none" stroke="#b6b2d5" stroke-width="1.6"><path d="M42 21v8M15 36v-7h54v7"/><rect x="32" y="2" width="20" height="19" rx="6" fill="#f0edff" stroke="#9f91eb"/><path d="M39 10v3m6-3v3" stroke="#9079ea" stroke-linecap="round"/><g fill="#f6f6fc"><rect x="7" y="36" width="16" height="14" rx="4"/><rect x="34" y="36" width="16" height="14" rx="4"/><rect x="61" y="36" width="16" height="14" rx="4"/></g></svg>暂无运行中的子代理</div>') +
+          '</div>')
+  if (mode !== 'flows')
+    $('#inspector')
+      .querySelectorAll('.step')
+      .forEach((el, i) => {
+        if (plan[i]) el.dataset.step = plan[i].id
+      })
+  const graph = $('.dag-scroll')
+  if (graph && oldScroll) {
+    graph.scrollLeft = oldScroll.scrollLeft
+    graph.scrollTop = oldScroll.scrollTop
+  }
+  $('#approval').innerHTML = pending
+    ? '<div class="approval">请求执行 ' +
+      esc(pending.name) +
+      '<pre class="output">' +
+      esc(pending.input) +
+      '</pre><div class="row">' +
+      btn('deny', '拒绝', 'outline', pending.id) +
+      btn('allow', '仅允许一次', 'primary', pending.id) +
+      '</div></div>'
+    : ''
+  localIcons($('#inspector'))
+  localIcons($('#approval'))
+  if (!draft && mode === 'chat' && panelMode !== 'overview') void loadInspectorPanel()
+}
+async function loadInspectorPanel() {
+  const box = $('#inspector .panel-content')
+  if (!box) return
+  if (panelMode === 'changes') return loadChanges(box)
+  box.innerHTML = '<p class="hint">加载中…</p>'
+  try {
+    if (panelMode === 'files') {
+      if (filePreview) {
+        box.innerHTML =
+          '<div class="row">' + btn('fileback', 'arrow-left', '返回目录') + '<span class="ellipsis grow">' + esc(filePreview.path) + '</span></div>' +
+          (filePreview.binary ? '<p class="hint">二进制文件 · ' + esc(filePreview.mime) + ' · ' + filePreview.size + ' bytes</p>' : '<pre class="output file-preview">' + esc(filePreview.content) + '</pre>') +
+          (filePreview.truncated ? '<p class="hint">内容已截断</p>' : '') +
+          btn('attachref', 'paperclip', '插入文件引用到草稿', filePreview.path, 'outline wide')
+      } else {
+        if (!fileItems) {
+          const result = await api('list_files', { relativePath: filePath })
+          if (!box.isConnected) return
+          fileItems = result
+        }
+        box.innerHTML = fileRows(fileItems.items, fileItems.nextCursor)
+      }
+    } else if (panelMode === 'artifacts') {
+      const result = await api('list_artifacts', {})
+      if (!box.isConnected) return
+      panelArtifacts = result.items
+      box.innerHTML = result.items.length ? result.items.map((a, i) => artifactCard(a, 'art:' + i)).join('') : '<p class="hint">当前会话没有产物</p>'
+    } else if (panelMode === 'terminal') {
+      const tabs = (data.terminals || []).filter((t) => t.sessionId === id)
+      if (!terminalId && tabs.length) terminalId = tabs[0].terminalId
+      const active = tabs.find((t) => t.terminalId === terminalId)
+      box.innerHTML =
+        '<div class="terminal-bar">' +
+        btn('terminalnew', icon('plus') + '新终端', 'outline tiny') +
+        tabs.map((t) => btn('terminalselect', t.terminalId.slice(0, 4), terminalId === t.terminalId ? 'active' : '', t.terminalId)).join('') +
+        (terminalId ? ib('terminalclose', 'x', '关闭终端', terminalId, 'tiny') : '') +
+        '</div>' +
+        (active && active.cwd !== s.cwd ? '<p class="hint">终端仍在旧目录：' + esc(active.cwd) + '。可新建终端进入当前目录。</p>' : '') +
+        (terminalId
+          ? '<pre class="terminal-output" data-terminal="' + esc(terminalId) + '">' + esc(terminalBuffer) + '</pre>' +
+            '<div class="terminal-keys">' +
+            ['Ctrl+C', 'Ctrl+D', 'Tab', '↑', '↓'].map((key) => btn('terminalkey', key, 'outline tiny', key)).join('') +
+            '</div>' +
+            '<div class="terminal-input"><span>$</span><input id="terminalInput" autocomplete="off" spellcheck="false" placeholder="输入命令，Enter 执行"></div>'
+          : '<p class="hint">打开一个交互终端。终端由你直接控制，模型不会自动读取输出。</p>')
+      const input = $('#terminalInput')
+      if (input) {
+        input.onkeydown = (e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault()
+            void sendTerminal(input.value)
+            input.value = ''
+          }
+        }
+        if (!document.activeElement || document.activeElement === document.body) input.focus()
+        const pre = box.querySelector('.terminal-output')
+        if (pre)
+          requestAnimationFrame(() => {
+            const cols = Math.max(40, Math.floor(pre.clientWidth / 8))
+            const rows = Math.max(10, Math.floor(pre.clientHeight / 18))
+            void api('terminal_resize', { terminalId, cols, rows }).catch(() => {})
+          })
+      }
+    }
+    localIcons(box)
+  } catch (e) {
+    box.innerHTML = '<p class="error">' + esc(e.message) + '</p>'
+  }
+}
+async function sendTerminal(data) {
+  if (!terminalId) terminalId = (await api('terminal_open', {})).terminalId
+  await api('terminal_input', { terminalId, data: data + '\n' })
+}
+function terminalPatch(p) {
+  if (p.terminalId !== terminalId) return
+  terminalBuffer = (terminalBuffer + p.data).slice(-200000)
+  const pre = $('[data-terminal="' + p.terminalId + '"]')
+  if (pre) {
+    pre.textContent = terminalBuffer
+    pre.scrollTop = pre.scrollHeight
+  }
+}
+function fileRows(items, nextCursor) {
+  return (
+    '<div class="file-list">' +
+    (filePath ? '<div class="row">' + btn('fileback', 'arrow-left', '返回上级') + '<span class="ellipsis grow">' + esc(filePath) + '</span></div>' : '') +
+    items.map((item) => btn('fileopen', icon(item.kind === 'directory' ? 'folder' : 'file') + '<span class="ellipsis grow">' + esc(item.name) + '</span>' + (item.size != null ? '<small>' + item.size + '</small>' : ''), 'file-row', item.path)).join('') +
+    (nextCursor ? btn('filemore', '加载更多', 'outline wide', nextCursor) : '') +
+    '</div>'
+  )
+}
+function childTree() {
+  const idx = childIndexes()
+  const render = (c, depth) =>
+    '<div class="childrow" style="--depth:' +
+    depth +
+    '">' +
+    btn(
+      'log',
+      icon('bot') +
+        '<span class="ellipsis grow">' +
+        esc(c.title) +
+        '</span>' +
+        badgeOf(c) +
+        (c.usage?.total ? '<small class="usage">' + c.usage.total + ' tok</small>' : '') +
+        '<small>' +
+        esc(label[c.status] || c.status) +
+        '</small>',
+      'child ' + c.status,
+      c.id,
+    ) +
+    (c.status === 'in_progress' ? ib('stop', 'square', '停止子代理', c.id, 'tiny') : '') +
+    '</div>' +
+    (idx.byParent.get(c.id) || []).map((x) => render(x, depth + 1)).join('')
+  // Group roots by run so months of history stay navigable.
+  let html = ''
+  for (const [rid, roots] of groupBy(idx.roots, (c) => c.runId || '')) {
+    if (rid) {
+      const meta = s.runs.find((r) => (r.id ?? r) === rid)
+      const title = typeof meta === 'object' && meta.title ? meta.title : '运行 ' + rid.slice(0, 8)
+      html +=
+        '<div class="childgroup">' +
+        icon('workflow') +
+        '<span class="ellipsis grow">' +
+        esc(title) +
+        '</span><small>' +
+        roots.length +
+        '</small></div>'
+    }
+    html += roots.map((c) => render(c, 0)).join('')
+  }
+  return html
+}
+function flowPanel() {
+  const w = current(),
+    r = currentRun()
+  if (!w || (browsing() && !visibleItems().length)) return '<div class="section hint">没有匹配的工作流</div>'
+  const nodes = r?.nodes || w.nodes
+  const selected = nodes.find((x) => x.id === nodeId)
+  return (
+    '<div class="section flow-detail"><h3>' +
+    icon('workflow') +
+    esc(w.name) +
+    '<span class="grow"></span>' +
+    ib('derive', 'copy-plus', '派生工作流') +
+    '</h3><p class="hint">' +
+    esc(w.description) +
+    '</p>' +
+    topology(nodes, w.edges, nodeId) +
+    (selected
+      ? '<p class="node-info">' +
+        esc(selected.title || selected.id) +
+        ' · ' +
+        esc(label[selected.status || 'pending']) +
+        '</p>' +
+        (selected.artifact
+          ? artifactCard(selected.artifact, 'node')
+          : '<pre class="output">' + esc(selected.output || JSON.stringify(selected, null, 2)) + '</pre>')
+      : '') +
+    '<p class="flow-buttons">' +
+    btn('run', icon('play') + '运行工作流', 'primary wide') +
+    (browsing()
+      ? btn('flow-session', icon('messages-square') + '在会话中打开', 'outline wide flow-open')
+      : btn('flows', icon('list') + '工作流目录', 'outline wide flow-open')) +
+    (history && history.status !== 'completed'
+      ? btn('resume', icon('rotate-cw') + '继续运行（从已完成节点续跑）', 'outline wide', history.id)
+      : '') +
+    '</p></div><div class="section"><h3>' +
+    icon('history') +
+    '运行历史</h3>' +
+    (s.runs.length ? '' : '<p class="hint">当前会话还没有运行记录</p>') +
+    s.runs
+      .map((x) => {
+        const run = typeof x === 'string' ? { id: x } : x
+        const title = run.title || '运行 ' + run.id.slice(0, 8)
+        const date = run.time
+          ? new Date(run.time).toLocaleString('zh-CN', {
+              month: 'numeric',
+              day: 'numeric',
+              hour: '2-digit',
+              minute: '2-digit',
+            })
+          : ''
+        return btn(
+          'history',
+          icon('file-clock') +
+            '<span class="ellipsis grow">' +
+            esc(title) +
+            '</span>' +
+            (date ? '<small>' + esc(date) + '</small>' : ''),
+          'nav runlist ' + (run.id === history?.id ? 'active' : ''),
+          run.id,
+          title,
+        )
+      })
+      .join('') +
+    '</div>'
+  )
+}
+const directories = {
+  search: {
+    title: '搜索会话',
+    icon: 'search',
+    add: '',
+    action: '',
+    search: '搜索会话标题、用户与助手消息',
+    empty: '输入关键词搜索历史会话',
+    hint: '本地子串检索，不发送到外部服务。',
+  },
+  skills: {
+    title: '技能',
+    icon: 'blocks',
+    add: '添加技能',
+    action: 'addskill',
+    search: '搜索技能名称、描述或命令',
+    empty: '还没有技能',
+    hint: '添加常用指令，之后可以在会话中通过 /skill:名称 调用。',
+  },
+  mcp: {
+    title: 'MCP 服务器',
+    icon: 'plug-zap',
+    add: '添加服务器',
+    action: 'addmcp',
+    search: '搜索服务器名称、协议或地址',
+    empty: '还没有 MCP 服务器',
+    hint: '添加可信的 MCP 服务，让模型在会话中调用它提供的工具。',
+  },
+  flows: {
+    title: '工作流',
+    icon: 'workflow',
+    add: '新建工作流',
+    action: 'flowedit',
+    search: '搜索工作流名称、标签或节点',
+    empty: '还没有工作流',
+    hint: '创建一个可重复运行的工作流。',
+  },
+}
+let flowSession = false
+const browsing = () => mode !== 'chat' && !flowSession
+const selection = { skills: '', mcp: '' }
+const directory = $('#directory')
+function catalogItems() {
+  if (mode === 'search') return []
+  if (mode === 'flows') return data.workflows
+  const skills = mode === 'skills'
+  if (data.catalog?.[mode])
+    return data.catalog[mode].map((item) => {
+      const command = '/skill:' + item.name
+      const status = !item.enabled ? '已禁用' : item.transport ? '已注册' : '配置异常'
+      return {
+        ...item,
+        id: item.name,
+        description: skills
+          ? item.description && item.description !== item.name
+            ? item.description
+            : command
+          : [status, item.transport, item.origin].filter(Boolean).join(' · '),
+      }
+    })
+  return (skills ? data.skills : data.servers).map((name) => ({
+    id: name,
+    name,
+    description: skills ? '/skill:' + name : '已注册 · MCP 服务器',
+  }))
+}
+function visibleItems() {
+  if (mode === 'search') return searchHits
+  if (mode === 'flows') return hits ?? data.workflows
+  const q = query.trim().toLowerCase()
+  return catalogItems().filter((x) =>
+    (x.name + ' ' + x.description + (mode === 'skills' ? ' /skill:' + x.name : '')).toLowerCase().includes(q),
+  )
+}
+function selectedResource() {
+  const items = visibleItems()
+  return items.find((x) => x.id === selection[mode]) || items[0]
+}
+function directoryRows() {
+  const spec = directories[mode],
+    items = visibleItems()
+  if (mode === 'search') {
+    if (!items.length) {
+      return (
+        '<div class="catalog-empty"><div class="catalog-symbol">' +
+        icon(query.trim() ? 'search-x' : 'search') +
+        '</div><h2>' +
+        (query.trim() ? '没有匹配结果' : spec.empty) +
+        '</h2><p>' +
+        spec.hint +
+        '</p></div>'
+      )
+    }
+    return (
+      '<div class="search-results">' +
+      items
+        .map(
+          (item) =>
+            '<button type="button" class="catalog-item" data-a="searchresult" data-v="' +
+            esc(item.sessionId + ':' + item.messageId) +
+            '"><span class="catalog-symbol">' +
+            icon('message-square') +
+            '</span><span class="catalog-text"><strong>' +
+            esc(item.title) +
+            '</strong><span>' +
+            esc(item.snippet) +
+            '</span><small>' +
+            esc(item.project) +
+            '</small></span>' +
+            icon('chevron-right') +
+            '</button>',
+        )
+        .join('') +
+      (searchCursor ? btn('moresearch', '加载更多', 'outline wide') : '') +
+      '</div>'
+    )
+  }
+  if (!items.length) {
+    const searching = !!query.trim()
+    return (
+      '<div class="catalog-empty"><div class="catalog-symbol">' +
+      icon(searching ? 'search-x' : spec.icon) +
+      '</div><h2>' +
+      (searching ? '没有匹配结果' : spec.empty) +
+      '</h2><p>' +
+      (searching ? '换个关键词，或清空搜索查看全部。' : spec.hint) +
+      '</p>' +
+      (searching
+        ? btn('clearquery', '清空搜索', 'outline')
+        : btn(spec.action, icon('plus') + spec.add, 'primary')) +
+      '</div>'
+    )
+  }
+  const selected = mode === 'flows' ? current()?.id : selectedResource()?.id
+  return items
+    .map((item) => {
+      const active = item.id === selected
+      const tags = Array.isArray(item.tags)
+        ? item.tags.map((tag) => '<span>' + esc(tag) + '</span>').join('')
+        : ''
+      const details =
+        mode === 'flows'
+          ? '<span class="catalog-tags"><small>' + item.nodes.length + ' 个节点</small>' + tags + '</span>'
+          : ''
+      return (
+        '<button type="button" class="catalog-item" data-a="pick" data-v="' +
+        esc(item.id) +
+        '" aria-pressed="' +
+        active +
+        '">' +
+        '<span class="catalog-symbol">' +
+        icon(spec.icon) +
+        '</span><span class="catalog-text"><strong>' +
+        esc(item.name) +
+        '</strong>' +
+        (item.description ? '<span>' + esc(item.description) + '</span>' : '') +
+        details +
+        '</span>' +
+        icon('chevron-right') +
+        '</button>'
+      )
+    })
+    .join('')
+}
+function renderDirectory() {
+  const spec = directories[mode]
+  const total = catalogItems().length
+  const fresh = directory.dataset.mode !== mode || !directory.querySelector('#query')
+  const left = ib(
+    'left',
+    'panel-left',
+    '显示导航',
+    '',
+    layout.classList.contains('leftOff') ? '' : 'mobileOnly',
+  )
+  $('#top').innerHTML =
+    left +
+    ib('chat', 'arrow-left', '返回会话') +
+    '<h1 class="ellipsis">' +
+    spec.title +
+    '</h1><span class="tag">' +
+    total +
+    '</span><span class="grow"></span>' +
+    (spec.action && total ? btn(spec.action, icon('plus') + spec.add, 'primary catalog-add') : '') +
+    (total
+      ? ib('right', 'panel-right', '显示详情', '', layout.classList.contains('rightOff') ? '' : 'mobileOnly')
+      : '')
+  if (fresh) {
+    directory.dataset.mode = mode
+    directory.innerHTML =
+      '<div class="catalog-body"><div class="catalog-tools"><label class="catalog-search">' +
+      icon('search') +
+      '<input id="query" type="search" autocomplete="off" aria-label="' +
+      spec.search +
+      '" placeholder="' +
+      spec.search +
+      '" value="' +
+      esc(query) +
+      '"></label>' +
+      ib('catalog-refresh', 'refresh-cw', '刷新目录') +
+      '</div><div id="matches" aria-live="polite"></div><div id="directoryTimeline"></div></div>'
+    directory.scrollTop = 0
+  }
+  if ($('#query').value !== query) $('#query').value = query
+  $('#matches').innerHTML = directoryRows()
+  layout.classList.toggle('emptyCatalog', !total)
+  refreshTimeline()
+}
+function resourcePanel() {
+  const item = selectedResource()
+  if (!item) return '<div class="section hint">没有可显示的条目</div>'
+  const skill = mode === 'skills'
+  const folder = item.filePath || data.home + (skill ? '/skills' : '/extensions')
+  return (
+    '<div class="section resource-panel"><h3>' +
+    icon(directories[mode].icon) +
+    esc(item.name) +
+    '</h3>' +
+    (skill
+      ? '<p class="hint">将技能命令插入当前会话，补充任务后发送。</p><pre class="output">' +
+        esc('/skill:' + item.name) +
+        '</pre>' +
+        btn('use-skill', icon('message-square-plus') + '在会话中使用', 'primary wide', item.name) +
+        btn('editskill', icon('pencil') + '编辑技能', 'outline wide', item.name)
+      : '<p class="hint">' +
+        esc(item.description) +
+        '</p>' +
+        (item.status ? '<p class="hint">连接状态 · ' + esc({ registered: '已注册', available: '可用', failed: '失败', connecting: '连接中' }[item.status] || item.status) + '</p>' : '') +
+        btn('testmcp', icon('plug-zap') + '测试连接', 'outline wide', item.name) +
+        (item.exposure
+          ? '<p class="hint">工具加载方式 · ' +
+            esc(
+              { direct: '直接加载', deferred: '按需加载', codemode: '代码调用', hidden: '隐藏' }[
+                item.exposure
+              ] || item.exposure,
+            ) +
+            '</p>'
+          : '') +
+        '<p class="hint">注册信息不代表当前连接状态。</p>' +
+        btn('chat', icon('messages-square') + '返回会话', 'outline wide')) +
+    '</div><div class="section resource-panel"><h3>' +
+    icon('folder') +
+    (item.filePath ? '技能文件' : skill ? '技能目录' : '扩展目录') +
+    '</h3>' +
+    '<p class="hint">' +
+    esc(folder) +
+    '</p>' +
+    btn('copy-directory', icon('copy') + '复制路径', 'outline', folder) +
+    '</div>'
+  )
+}
+function openDirectory(next) {
+  mode = next
+  flowSession = false
+  history = null
+  nodeId = ''
+  query = ''
+  hits = null
+  searchHits = []
+  searchCursor = null
+  closePanels()
+  layout.classList.remove('rightOff')
+  directory.scrollTop = 0
+  render()
+}
+function openFlowSession() {
+  mode = 'flows'
+  flowSession = true
+  sticky = true
+  closePanels()
+  render()
+}
+async function filterDirectory(value) {
+  const section = mode
+  query = value
+  if (section === 'flows') {
+    const items = value.trim() ? await api('search', { query: value }) : null
+    if (!browsing() || mode !== section || value !== query) return
+    hits = items
+    if (items?.length && !items.some((w) => w.id === current()?.id)) {
+      workflow = items[0].id
+      history = null
+      nodeId = ''
+    }
+  } else if (section === 'search') {
+    const seq = ++searchSeq
+    if (!value.trim()) {
+      searchHits = []
+      searchCursor = null
+    } else {
+      const result = await api('search_sessions', { query: value, includeArchived: showArchived })
+      if (seq !== searchSeq || mode !== 'search' || value !== query) return
+      searchHits = result.items
+      searchCursor = result.nextCursor
+    }
+  }
+  $('#matches').innerHTML = directoryRows()
+  inspector()
+  refreshTimeline()
+  draw()
+}
+function maybeMarkRead() {
+  if (!data || !s || draft || browsing() || !document.hasFocus()) return
+  const revision = s.resultRevision || 0
+  if ((s.readRevision || 0) >= revision) return
+  const seen = id
+  requestAnimationFrame(() => {
+    if (id === seen && !browsing() && document.hasFocus())
+      api('mark_read', { id: seen, throughRevision: revision }).catch(() => {})
+  })
+}
+window.addEventListener('focus', maybeMarkRead)
+async function loadGitInfo() {
+  if (!s || gitCwd === s.cwd) return
+  const cwd = gitCwd = s.cwd
+  gitInfo = { current: '', local: [] }
+  try {
+    const info = await api('git_branches', { cwd })
+    if (gitCwd !== cwd || s?.cwd !== cwd) return
+    gitInfo = info
+    if (draft && !info.current && !draft.branch) draft.independent = false
+    if (!browsing()) renderWorkspace()
+  } catch {}
+}
+const permissionNames = { ask: '询问', read: '只读', plan: '先批准计划' }
+const permissionDescriptions = {
+  ask: '按权限规则确认写入和命令执行。',
+  read: '仅查看和分析，不修改项目文件。',
+  plan: '先审阅计划，批准后再执行。'
+}
+const effortNames = { off: '关闭', minimal: '极低', low: '低', medium: '中', high: '高', xhigh: '超高', max: '最高' }
+function modelChoice() {
+  const model = data.models.find((m) => m.key === s.model)
+  const levels = model?.efforts || []
+  const preference = s.preferences?.thinkingLevel ?? (draft ? data.workspacePreferences?.[s.cwd]?.thinkingLevel : undefined)
+  const effort = [preference, data.settings?.defaultThinking].find((level) => levels.includes(level))
+  return { model, levels, effort }
+}
+function modelControl() {
+  const { model, levels, effort } = modelChoice()
+  return '<span class="ellipsis">' + esc(model?.label || '未选择模型') + '</span>' +
+    (levels.length > 1 ? '<span class="effort-value">思考 · ' + esc(effortNames[effort] || effort || '默认') + '</span>' : '') +
+    icon('chevron-down')
+}
+function refreshModelControl() {
+  const control = $('#actions .model-btn')
+  if (!control) return
+  control.innerHTML = modelControl()
+  localIcons(control)
+}
+function renderWorkspace() {
+  const branch = draft?.branch || gitInfo.current || s.worktree?.branch
+  const git = gitInfo.current || s.worktree?.branch || draft?.branch
+  $('#context').innerHTML =
+    btn('workspacepick', icon('folder') + '<span class="ellipsis">' + esc(project(s.cwd).name) + '</span>' + icon('chevron-down'), 'toolbar-btn', '', s.cwd) +
+    (git ? btn('branchpick', icon('git-branch') + '<span class="ellipsis">' + esc((draft?.independent ? '独立 · ' : '') + branch) + '</span>' + icon('chevron-down'), 'toolbar-btn', '', branch) : '')
+  localIcons($('#context'))
+}
+function render() {
+  if (!data) return
+  cancelAnimationFrame(flushFrame)
+  flushFrame = 0
+  dirty.clear()
+  s = draft || data.sessions.find((x) => x.id === id && !x.deletedAt) || data.sessions.find((x) => !x.deletedAt && !x.archivedAt) || null
+  if (!s) {
+    startDraft()
+    return
+  }
+  if (!draft && s.archivedAt && !showArchived) {
+    const next = sidebarSorted(data.sessions.filter((x) => !x.archivedAt && !x.deletedAt))[0]
+    if (next) {
+      id = localStorage.wyrmId = next.id
+      s = next
+    } else {
+      startDraft()
+      return
+    }
+  }
+  id = draft ? 'draft' : s.id
+  const approval = draft ? null : s.planApproval
+  if (approval?.state === 'awaiting' && !s.messages.some((m) => m.role === 'plan' && m.approvalId === approval.approvalId))
+    s.messages.push({ id: crypto.randomUUID(), role: 'plan', approvalId: approval.approvalId, plan: structuredClone(s.plan), state: 'awaiting', revision: approval.revision })
+  const busy = data.busy.includes(id)
+  layout.classList.toggle('draft-view', !!draft && mode === 'chat')
+  sidebar()
+  directory.hidden = !browsing()
+  feed.hidden = browsing()
+  layout.classList.toggle('browsing', browsing())
+  if (browsing()) {
+    renderDirectory()
+    inspector()
+    draw()
+    return
+  }
+  layout.classList.remove('emptyCatalog')
+  $('#top').innerHTML = draft ?
+    ib('left', 'panel-left', '显示导航', '', layout.classList.contains('leftOff') ? '' : 'mobileOnly') +
+    '<span class="grow"></span>' + btn('right', icon('panel-right') + '权限', 'draft-right ' + (layout.classList.contains('draftInspector') && !layout.classList.contains('rightOff') ? 'mobileOnly' : ''), '', '打开右栏切换权限模式') :
+    ib('left', 'panel-left', '显示导航', '', layout.classList.contains('leftOff') ? '' : 'mobileOnly') +
+    (flowSession ? btn('flows', icon('arrow-left') + '工作流目录', 'outline tiny') : '') +
+    '<span class="crumb">' +
+    icon('folder') +
+    esc(project(s.cwd).name) +
+    '<i>/</i></span><h1 class="ellipsis">' +
+    esc(draft ? '新会话' : s.title) +
+    '</h1><span class="grow"></span>' +
+    (flowSession ? ib('chat', 'messages-square', '返回会话') : draft ? '' : ib('fork', 'git-branch-plus', '创建分支')) +
+    (draft ? '' : ib('more', 'ellipsis', '会话选项')) +
+    ib('right', 'panel-right', '显示检查器', '', layout.classList.contains('rightOff') ? '' : 'mobileOnly')
+  const open = [...feed.querySelectorAll('details[open][data-detail]')].map((x) => x.dataset.detail)
+  const offset = feed.scrollTop,
+    near = feed.scrollHeight - feed.clientHeight - offset < 55
+  $('#messages').innerHTML = thread()
+  $('#chapters').innerHTML = draft ? '' : chapterBar()
+  renderRevision()
+  feed.dataset.detail = detailLevel
+  updateActivity()
+  for (const key of open) {
+    const el = feed.querySelector('[data-detail="' + key + '"]')
+    if (el) el.open = true
+  }
+  feed.scrollTop = sticky || near ? feed.scrollHeight : offset
+  sticky = false
+  inspector()
+  $('#actions').innerHTML =
+    ib('plus', 'plus', '添加与快捷操作') + '<span class="grow"></span>' +
+    btn('models', modelControl(), 'toolbar-btn model-btn', '', '选择模型与思考强度') +
+    (busy
+      ? btn('steer', '插入指令', 'outline') +
+        (data.queues?.find((q) => q.sessionId === id)?.count
+          ? btn('queue', icon('list-clock') + '队列 ' + data.queues.find((q) => q.sessionId === id).count, 'outline tiny')
+          : '') +
+        ib('stop', 'square', '停止运行')
+      : btn('send', icon('arrow-up'), 'send primary', '', '发送'))
+  if (gitCwd !== s.cwd) gitInfo = { current: '', local: [] }
+  renderWorkspace()
+  $('#send-hint').textContent = localStorage.wyrmSendKey === 'ctrl-enter' ? 'Ctrl + Enter 发送' : 'Enter 发送　Shift + Enter 换行'
+  input.placeholder = busy
+    ? '输入要插入的新指令…'
+    : draft ? '描述你想完成的任务…' : mode === 'flows'
+      ? '描述工作流，或输入 /run 工作流名称…'
+      : '发送消息，输入 / 查看命令…'
+  draw()
+  loadGitInfo()
+  maybeMarkRead()
+}
+// Keep one moving copy of the W. Move it into the reply as soon as its
+// first text or tool appears, without restarting the wave on every delta.
+const dragon = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
+dragon.setAttribute('viewBox', '0 0 100 100')
+dragon.setAttribute('class', 'logo swimming-wyrm')
+dragon.setAttribute('role', 'img')
+dragon.setAttribute('aria-label', 'Wyrm')
+const silhouette = 'M3 20Q15 23 20 34L31 64 43 34Q45 29 50 29Q55 29 57 34L68 64 77 36 66 38 71 25 67 12 80 19 93 8 91 23 99 30 96 39 89 40 77 78Q75 86 67 86Q60 86 57 78L50 59 42 78Q39 86 31 86Q24 86 21 77L11 44Q6 28 3 20ZM77 25 88 26 83 33 78 31Z'
+dragon.innerHTML = '<path fill="#6951df" fill-rule="evenodd" d="' + silhouette + '"/>'
+const dragonBody = dragon.firstChild
+const motionPreference = matchMedia('(prefers-reduced-motion: reduce)')
+// Keep the horns and eye rigid. The two bends and the tapered tail follow
+// the head at progressively later phases.
+const poses = Array.from({ length: 32 }, (_, frame) => {
+  const t = frame * Math.PI / 16
+  return silhouette.replace(/(\d+) (\d+)/g, (_, xs, ys) => {
+    const x = Number(xs), y = Number(ys)
+    const head = x >= 66 && y <= 40
+    const u = head ? 0 : Math.max(0, (85 - x) / 82)
+    const phase = t - u * 5.8
+    const angle = head ? Math.sin(t + 0.8) * 0.10 : 0
+    const dx = Math.cos(phase) * (1.8 + 2 * u) - (y - 28) * angle
+    const dy = Math.sin(phase) * (6.5 + 4 * u) + (x - 82) * angle
+    return (x + dx).toFixed(1) + ' ' + (y + dy).toFixed(1)
+  })
+})
+let swimFrame = 0, swimPhase = 0, swimTime = 0, lastPose = -1
+function swim(now) {
+  swimFrame = 0
+  if (!dragon.isConnected || feed.hidden || document.hidden || motionPreference.matches ||
+      document.documentElement.classList.contains('reduce-motion') || dragon.dataset.phase === 'approval') {
+    dragonBody.setAttribute('d', silhouette)
+    lastPose = -1
+    swimTime = 0
+    return
+  }
+  const period = dragon.dataset.phase === 'executing' ? 1180 : 1730
+  if (swimTime) swimPhase = (swimPhase + Math.min(now - swimTime, 80) / period) % 1
+  swimTime = now
+  const pose = Math.floor(swimPhase * poses.length)
+  if (pose !== lastPose) dragonBody.setAttribute('d', poses[pose])
+  lastPose = pose
+  swimFrame = requestAnimationFrame(swim)
+}
+function syncDragon(phase) {
+  let holder
+  if (phase !== 'idle') {
+    const user = s.messages.findLastIndex((m) => m.role === 'user' && !m.steering)
+    holder = user < 0 ? $('#waiting-mark') : feed.querySelector('[data-message="' + (user + 1) + '"] .who') || $('#waiting-mark')
+  }
+  if (dragon.parentNode !== holder) {
+    const old = dragon.parentElement
+    if (old?.classList.contains('who')) old.innerHTML = logo
+    else dragon.remove()
+    if (holder) holder.replaceChildren(dragon)
+  }
+  dragon.dataset.phase = phase
+  if (!swimFrame && holder) swimFrame = requestAnimationFrame(swim)
+}
+function resumeDragon() {
+  if (dragon.isConnected && !swimFrame) swimFrame = requestAnimationFrame(swim)
+}
+motionPreference.addEventListener('change', resumeDragon)
+document.addEventListener('visibilitychange', resumeDragon)
+function updateActivity() {
+  const busy = data.busy.includes(id)
+  // Keep the activity mark mounted between token events so its animation can finish.
+  const activity = $('#activity')
+  const waiting = data.pending.some((request) => request.session === id)
+  const executing = data.executing?.includes(id) || s.children.some((child) => data.busy.includes(child.id))
+  const last = s.messages.at(-1)
+  const replying = last?.role === 'assistant' && last.text && !last.tools?.length
+  const phase = !busy ? 'idle' : waiting ? 'approval' : executing ? 'executing' : replying ? 'replying' : 'thinking'
+  activity.hidden = !busy
+  syncDragon(phase)
+  if (activity.dataset.phase !== phase) {
+    activity.dataset.phase = phase
+    $('#activity-label').textContent = {
+      idle: '',
+      approval: '等待审批',
+      executing: '正在执行…',
+      thinking: '正在思考…',
+      replying: '正在回复…',
+    }[phase]
+  }
+}
+const events = new EventSource('/events')
+let flushFrame = 0
+const dirty = new Map()
+function flushDeltas() {
+  flushFrame = 0
+  const near = feed.scrollHeight - feed.clientHeight - feed.scrollTop < 55
+  for (const [i, change] of dirty) {
+    const m = s.messages[i]
+    if (!m) continue
+    let box = feed.querySelector('[data-message="' + i + '"]')
+    if (!box) {
+      // The preceding assistant bubble no longer ends this turn.
+      if (s.messages[i - 1]?.role !== 'user')
+        feed.querySelector('[data-message="' + (i - 1) + '"] .controls')?.remove()
+      // New messages go before the timeline, not after it.
+      const anchor = $('#timeline')
+      if (anchor) {
+        anchor.insertAdjacentHTML('beforebegin', messageView(m, i))
+        box = anchor.previousElementSibling
+      } else {
+        $('#messages').insertAdjacentHTML('beforeend', messageView(m, i))
+        box = $('#messages').lastElementChild
+      }
+      localIcons(box)
+    } else if (change.refresh) {
+      const expanded = [...box.querySelectorAll('[open][data-detail]')].map((x) => x.dataset.detail)
+      box.innerHTML = messageBody(m, i)
+      for (const key of expanded) {
+        const detail = box.querySelector('[data-detail="' + key + '"]')
+        if (detail) detail.open = true
+      }
+      localIcons(box)
+    } else {
+      const md = box.querySelector('.md')
+      if (!md) continue
+      // Render Markdown on every flush: the first delta no longer flashes
+      // from formatted text back to a plain text node.
+      md.classList.add('streaming')
+      md.innerHTML = rich(m.text)
+    }
+  }
+  dirty.clear()
+  if (dragon.parentNode === $('#waiting-mark') || !dragon.isConnected) updateActivity()
+  if (near) feed.scrollTop = feed.scrollHeight
+}
+function localIcons(box) {
+  for (const i of box.querySelectorAll('i[data-lucide]')) {
+    const name = i.dataset.lucide.replace(/(^|-)([a-z0-9])/g, (_, dash, c) => c.toUpperCase())
+    const spec = lucide.icons[name]
+    if (!spec) continue
+    const svg = lucide.createElement(spec)
+    svg.setAttribute('class', i.className)
+    i.replaceWith(svg)
+  }
+}
+function queuePatch(index, delta, refresh = false) {
+  const item = dirty.get(index) || { delta: '', refresh: false }
+  item.refresh ||= refresh
+  item.delta += delta
+  dirty.set(index, item)
+  flushFrame ||= requestAnimationFrame(flushDeltas)
+}
+function syncLog() {
+  const pre = modal.querySelector('[data-log]')
+  if (!pre || !modal.open) return
+  const child = s.children.find((c) => c.id === pre.dataset.log)
+  if (!child) return
+  pre.textContent = child.log || '等待结果…'
+  pre.previousElementSibling.textContent = child.title + ' · ' + label[child.status]
+  if (child.status !== 'in_progress') modal.querySelector('[data-a=stop]')?.remove()
+}
+function patch({ type, sessionId, payload: p }) {
+  const target = data?.sessions.find((x) => x.id === sessionId)
+  if (!target || target.deletedAt) return
+  if (type === 'plan_updated' || type === 'workflow_updated') {
+    const isFlow = type === 'workflow_updated'
+    if (isFlow) {
+      const run = target.lastRun
+      if (!run || run.id !== p.runId) return
+      run.status = p.status
+      const updates = new Map(p.nodes.map((n) => [n.id, n]))
+      run.nodes = run.nodes.map((n) => updates.get(n.id) || n)
+    } else target.plan = p.plan
+    if (p.revision != null) target.planRevision = p.revision
+    if (target === s && (isFlow ? mode === 'flows' && !history : mode === 'chat' && panelMode === 'overview')) {
+      inspector()
+      localIcons($('#inspector'))
+    }
+    if (target === s) refreshTimeline()
+    return
+  }
+  if (type === 'terminal_output') {
+    terminalPatch(p)
+    return
+  }
+  if (type === 'plan_approval_updated') {
+    target.planApproval = p
+    let card = target.messages.find((m) => m.role === 'plan' && m.approvalId && m.approvalId === p.approvalId)
+    if (!card && p.state === 'awaiting') {
+      card = { id: crypto.randomUUID(), role: 'plan', approvalId: p.approvalId, plan: structuredClone(target.plan), state: p.state, revision: p.revision }
+      target.messages.push(card)
+    } else if (card) {
+      card.state = p.state
+      card.plan = structuredClone(target.plan)
+    } else if (p.state === 'drafting') {
+      const pending = target.messages.findLast((m) => m.role === 'plan' && m.state === 'awaiting')
+      if (pending) pending.state = 'drafting'
+    }
+    if (target === s) render()
+    return
+  }
+  if (type === 'session_updated') {
+    const priorRevision = target.resultRevision || 0
+    const cwdChanged = Object.hasOwn(p, 'cwd') && p.cwd !== target.cwd
+    for (const key of ['pinnedAt', 'pinOrder', 'sectionId', 'archivedAt', 'activityAt', 'resultRevision', 'readRevision', 'preferences', 'title', 'model', 'cwd', 'worktree'])
+      if (Object.hasOwn(p, key)) target[key] = p[key]
+    if (cwdChanged && target === s) {
+      gitCwd = ''
+      filePath = ''
+      filePreview = null
+      fileItems = null
+      panelArtifacts = []
+    }
+    if ((target.resultRevision || 0) > priorRevision && target !== s && data.settings?.notifications?.completion !== false)
+      toast('「' + target.title + '」有新结果')
+    if (target === s) {
+      if (p.preferences && Object.keys(p).length === 1 && mode === 'chat') {
+        refreshModelControl()
+        const picker = $('#inspector .permission-picker')
+        if (picker) {
+          picker.innerHTML = esc(permissionNames[sessionConfig().mode]) + icon('chevron-down')
+          localIcons(picker)
+        }
+        return
+      }
+      if (Object.keys(p).every((key) => ['readRevision','pinnedAt','pinOrder','sectionId'].includes(key))) { sidebar(); return }
+      if (target.archivedAt && !showArchived) {
+        const next = sidebarSorted(data.sessions.filter((x) => !x.archivedAt && !x.deletedAt))[0]
+        if (next) {
+          id = localStorage.wyrmId = next.id
+          s = next
+        }
+      }
+      render()
+    } else sidebar()
+    return
+  }
+  if (type === 'queue_updated') {
+    const queues = data.queues || []
+    const i = queues.findIndex((q) => q.sessionId === sessionId)
+    if (i >= 0) queues[i] = { sessionId, ...p }
+    else queues.push({ sessionId, ...p })
+    if (target === s) render()
+    return
+  }
+  if (type === 'subagent_delta') {
+    const child = target.children.find((c) => c.id === p.id)
+    if (!child) return
+    const old = child.log
+    child.log += p.delta
+    const pre = modal.querySelector('[data-log]')
+    if (target === s && modal.open && pre?.dataset.log === p.id) {
+      const near = pre.scrollHeight - pre.clientHeight - pre.scrollTop < 30
+      if (!old) pre.textContent = child.log
+      else pre.firstChild.appendData(p.delta)
+      if (near) pre.scrollTop = pre.scrollHeight
+    }
+    return
+  }
+  const item = (target.messages[p.index] ??= { role: 'assistant', text: '' })
+  if (type === 'message_delta') item.text += p.delta
+  else {
+    const tools = (item.tools ??= [])
+    const old = tools.find((t) => t.id === p.tool.id)
+    if (old) Object.assign(old, p.tool)
+    else tools.push(p.tool)
+    const active = new Set(data.executing)
+    if (type === 'tool_started' || p.executing) active.add(sessionId)
+    else active.delete(sessionId)
+    data.executing = [...active]
+    for (const [i, added] of (p.added || []).entries()) target.messages[p.start + i] = added
+  }
+  if (target !== s || browsing()) return
+  queuePatch(p.index, p.delta || '', type !== 'message_delta')
+  for (const i of (p.added || []).keys()) queuePatch(p.start + i, '', true)
+  if (type !== 'message_delta' || $('#activity').dataset.phase === 'thinking') updateActivity()
+}
+let initialSnapshot = true
+events.onmessage = (e) => {
+  online = true
+  const event = JSON.parse(e.data)
+  if (initialSnapshot && event.type === 'snapshot') {
+    initialSnapshot = false
+    if (localStorage.wyrmStartup === 'draft') {
+      data = event.payload
+      startDraft()
+      return
+    }
+  }
+  if (
+    [
+      'message_delta',
+      'subagent_delta',
+      'tool_started',
+      'tool_finished',
+      'plan_updated',
+      'workflow_updated',
+      'queue_updated',
+      'session_updated',
+      'plan_approval_updated',
+      'terminal_output',
+    ].includes(event.type) &&
+    !event.payload.sessions
+  ) {
+    patch(event)
+    return
+  }
+  if (!Array.isArray(event.payload?.sessions)) return
+  const previousId = id
+  const currentChanged = event.sessionId === id
+  data = event.payload
+  if (!draft && previousId && !data.sessions.some((x) => x.id === previousId && !x.deletedAt && (showArchived || !x.archivedAt))) {
+    const next = sidebarSorted(data.sessions.filter((x) => !x.archivedAt && !x.deletedAt))[0]
+    void switchTo(next?.id)
+  } else if (event.sessionId && !currentChanged && !browsing() &&
+    ['session_created', 'session_archived', 'session_deleted', 'session_purged', 'session_restored',
+      'run_started', 'run_finished', 'subagent_started', 'subagent_finished'].includes(event.type)) {
+    if (!draft) s = data.sessions.find((x) => x.id === id) || s
+    sidebar()
+  } else render()
+  syncLog()
+}
+events.onerror = () => {
+  online = false
+  if (data) sidebar()
+  draw()
+}
+function show(title, content, submit, handler) {
+  closeMenu()
+  modal.classList.remove('settings-modal')
+  callback = handler
+  modal.innerHTML =
+    '<form><h2 class="row"><span class="grow">' +
+    esc(title) +
+    '</span>' +
+    ib('close', 'x', '关闭') +
+    '</h2>' +
+    content +
+    '<p class="error" id="problem"></p>' +
+    (submit
+      ? '<div class="row submit">' +
+        btn('close', '取消', 'outline') +
+        '<button class="primary">' +
+        submit +
+        '</button></div>'
+      : '') +
+    '</form>'
+  if (!modal.open) modal.showModal()
+  draw()
+  modal.querySelector('input:not([type=checkbox]),textarea')?.focus()
+}
+modal.onsubmit = async (e) => {
+  e.preventDefault()
+  if (!callback) return
+  if (e.target.dataset.submitting) return
+  e.target.dataset.submitting = '1'
+  let done
+  try { done = await callback(Object.fromEntries(new FormData(e.target))) }
+  finally { delete e.target.dataset.submitting }
+  if (done !== false) modal.close()
+}
+const field = (name, title, value = '', placeholder = '', type = 'text') =>
+  '<label>' +
+  esc(title) +
+  '</label><input required name="' +
+  name +
+  '" value="' +
+  esc(value) +
+  '" type="' +
+  type +
+  '" placeholder="' +
+  esc(placeholder) +
+  '">'
+function sessionConfig() {
+  const p = draft ? { ...data.workspacePreferences?.[s.cwd], ...draft.preferences } : s.preferences || {}
+  const pick = (key, fallback) => (Object.hasOwn(p, key) && p[key] != null ? p[key] : fallback)
+  return {
+    mode: pick('permissionMode', data.config.mode),
+    write: pick('write', data.config.write),
+    shell: pick('shell', data.config.shell),
+    web: pick('web', data.config.web),
+  }
+}
+function planStepsFromText(text) {
+  const lines = String(text || '').split('\n').map((x) => x.trim()).filter(Boolean)
+  const used = new Set()
+  return lines.map((title, index) => {
+    let old = s.plan[index] && !used.has(s.plan[index].id) ? s.plan[index] : null
+    if (!old) old = s.plan.find((x) => x.title === title && !used.has(x.id)) || null
+    if (old) used.add(old.id)
+    return old ? { ...old, title } : { title, status: 'pending', id: crypto.randomUUID() }
+  })
+}
+function settings(tab) {
+  openSettingsPanel(({ settings: 'general', session: 'general', plugins: 'extensions' })[tab] || tab)
+}
+function suggest() {
+  const list = input.value.startsWith('/') ? commands.filter(([c]) => c.trim().startsWith(input.value)) : []
+  $('#suggest').innerHTML = list
+    .map(([c, title]) => btn('insert', '<b>' + c + '</b>' + title, 'nav', c))
+    .join('')
+  localIcons($('#suggest'))
+}
+async function send(text, action = 'prompt') {
+  if (!text.trim()) {
+    input.focus()
+    return
+  }
+  const edit = editingTurn()
+  if (edit) {
+    if (edit.sending) return
+    if (action !== 'prompt' || data.busy.includes(id)) return toast('请等待当前任务结束后再重新发送')
+    if (input.value !== text) return toast('请先完成或取消当前编辑')
+    const source = id
+    edit.sending = true
+    try {
+      const next = await api('fork_at', { messageId: edit.messageId, position: 'before', text })
+      revisions.delete(source)
+      drafts.set(source, edit.previous)
+      if (id !== source) return
+      if (input.value !== text) drafts.set(next, input.value)
+      input.value = edit.previous
+      await switchTo(next)
+      input.focus()
+    } finally {
+      edit.sending = false
+    }
+    return
+  }
+  if (draft) {
+    if (creating) return
+    const submitted = draft
+    creating = true
+    saveDraft()
+    try {
+      const result = await api('create_and_prompt', { ...draft, text: text.trim() })
+      const stored = localStorage.wyrmDraft
+      if (stored && JSON.parse(stored).draftId === submitted.draftId) localStorage.removeItem('wyrmDraft')
+      if (draft !== submitted) return
+      if (!data.sessions.some((x) => x.id === result.id)) data = (await (await fetch('/state')).json()).payload
+      if (draft !== submitted) return
+      id = result.id
+      gitCwd = ''
+      localStorage.wyrmId = id
+      draft = null
+      if (input.value === text) {
+        input.value = ''
+        input.style.height = ''
+      }
+      suggest()
+      render()
+      input.focus()
+      return
+    } finally {
+      creating = false
+    }
+  }
+  sticky = true
+  const sentFrom = id
+  await api(action, { text })
+  if (sentFrom !== id || input.value !== text) return
+  input.value = ''
+  input.style.height = ''
+  suggest()
+  input.focus()
+}
+input.oninput = () => {
+  if (draft) saveDraft()
+  input.style.height = 'auto'
+  input.style.height = input.scrollHeight + 'px'
+  suggest()
+}
+input.onkeydown = (e) => {
+  const sendKey = localStorage.wyrmSendKey || 'enter'
+  const shouldSend = sendKey === 'ctrl-enter'
+    ? e.key === 'Enter' && (e.ctrlKey || e.metaKey)
+    : e.key === 'Enter' && !e.shiftKey && !e.isComposing
+  if (shouldSend && !e.isComposing && !activeMenu) {
+    e.preventDefault()
+    send(input.value, data.busy.includes(id) ? 'steer' : 'prompt')
+  }
+  if (e.key === 'Escape' && !e.isComposing && !activeMenu) {
+    if ($('#suggest').childElementCount) $('#suggest').innerHTML = ''
+    else cancelRevision()
+  }
+}
+document.onkeydown = (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k' && !modal.open) {
+    e.preventDefault()
+    if (data) startDraft()
+  }
+}
+document.oninput = (e) => {
+  if (e.target.id === 'providerModelSearch') {
+    providerModelQuery = e.target.value
+    modal.querySelector('#providerModelList').innerHTML = providerModelList()
+    return
+  }
+  if (e.target.id === 'query') filterDirectory(e.target.value)
+}
+$('#shade').onclick = closePanels
+document.onclick = async (e) => {
+  const b = e.target.closest('[data-a]')
+  if (!b || !s) return
+  e.preventDefault()
+  const { a, v } = b.dataset
+  if (b.closest('.ctx-menu')) closeMenu()
+  const m = s.messages[Number(v)]
+  switch (a) {
+    case 'left':
+    case 'right':
+      if (innerWidth <= 920) {
+        layout.classList.toggle(a === 'left' ? 'showLeft' : 'showRight')
+      } else if (a === 'right' && draft && mode === 'chat') {
+        const open = layout.classList.contains('draftInspector') && !layout.classList.contains('rightOff')
+        layout.classList.toggle('draftInspector', !open)
+        if (!open) layout.classList.remove('rightOff')
+      } else layout.classList.toggle(a + 'Off')
+      render()
+      break
+    case 'switch':
+      switchTo(v)
+      break
+    case 'fold':
+      folded.has(v) ? folded.delete(v) : folded.add(v)
+      sidebar()
+      draw()
+      break
+    case 'close':
+      modal.close()
+      break
+    case 'terminalnew': {
+      const terminal = await api('terminal_open', {})
+      terminalId = terminal.terminalId
+      terminalBuffer = ''
+      await loadInspectorPanel()
+      break
+    }
+    case 'terminalselect':
+      terminalId = v
+      terminalBuffer = (await api('terminal_read', { terminalId, lines: 500 })).output
+      await loadInspectorPanel()
+      break
+    case 'terminalclose':
+      await api('terminal_close', { terminalId: v })
+      if (terminalId === v) terminalId = ''
+      terminalBuffer = ''
+      await loadInspectorPanel()
+      break
+    case 'terminalkey': {
+      const sequence = { 'Ctrl+C': '', 'Ctrl+D': '', Tab: '\t', '↑': '[A', '↓': '[B' }[v] || ''
+      await api('terminal_input', { terminalId, data: sequence })
+      break
+    }
+    case 'runblock': {
+      const { command } = JSON.parse(v)
+      const terminal = data.terminals?.find((t) => t.terminalId === terminalId)
+      const cwd = terminal?.cwd || s.cwd
+      show('运行命令', '<p>目标目录</p><pre class="output">' + esc(cwd) + '</pre><p>完整命令</p><pre class="output">' + esc(command) + '</pre>', '运行', async () => {
+        if (!terminalId) terminalId = (await api('terminal_open', {})).terminalId
+        await sendTerminal(command)
+        panelMode = 'terminal'
+        inspector()
+      })
+      break
+    }
+    case 'createworktree':
+      await api('create_worktree', {})
+      modal.close()
+      toast('已创建独立工作目录')
+      render()
+      break
+    case 'cleanupworktree':
+      await api('cleanup_worktree', {})
+      modal.close()
+      toast('已清理独立工作目录')
+      render()
+      break
+    case 'new':
+      startDraft()
+      break
+    case 'fork':
+      await switchTo(await api('fork'))
+      break
+    case 'project':
+      show('添加工作区', field('path', '本地文件夹的绝对路径', '', '/home/user/project'), '打开', async (p) =>
+        startDraft((await api('project', p)).cwd),
+      )
+      break
+    case 'panel':
+      panelMemory.set(id, v)
+      panelMode = v
+      filePath = ''
+      filePreview = null
+      fileItems = null
+      inspector()
+      break
+    case 'fileopen':
+      filePath = v
+      filePreview = null
+      fileItems = null
+      try {
+        filePreview = await api('preview_file', { relativePath: v })
+      } catch {
+        const result = await api('list_files', { relativePath: v })
+        fileItems = result
+      }
+      await loadInspectorPanel()
+      break
+    case 'fileback':
+      if (filePreview) filePreview = null
+      else {
+        const parent = filePath.split('/').slice(0, -1).join('/')
+        filePath = parent
+      }
+      fileItems = null
+      await loadInspectorPanel()
+      break
+    case 'filemore': {
+      const result = await api('list_files', { relativePath: filePath, cursor: v })
+      fileItems = { items: [...(fileItems?.items || []), ...result.items], nextCursor: result.nextCursor }
+      await loadInspectorPanel()
+      break
+    }
+    case 'attachref':
+      input.value += (input.value ? '\n' : '') + '@' + v
+      input.focus()
+      break
+    case 'diffcomment': {
+      const selected = window.getSelection()?.toString() || ''
+      if (!selected) return toast('请先在 Diff 中选中要评论的行')
+      input.value += (input.value ? '\n' : '') + '// ' + v + '\n' + selected
+      input.focus()
+      break
+    }
+    case 'openfile':
+      panelMode = 'files'
+      filePath = v
+      filePreview = null
+      fileItems = null
+      try {
+        filePreview = await api('preview_file', { relativePath: v })
+      } catch {
+        fileItems = await api('list_files', { relativePath: v })
+      }
+      inspector()
+      break
+    case 'chapter': {
+      const index = chapters().find((c) => c.turnId === v)?.index
+      if (index != null) flash(feed.querySelector('[data-message="' + index + '"]'))
+      break
+    }
+    case 'detail': {
+      detailLevel = detailLevel === 'compact' ? 'standard' : detailLevel === 'standard' ? 'full' : 'compact'
+      render()
+      break
+    }
+    case 'dismissactions':
+      dismissedActions.add(v)
+      render()
+      break
+    case 'reviewplan':
+      layout.classList.remove('rightOff')
+      if (innerWidth <= 920) layout.classList.add('showRight')
+      flash($('#inspector .approval'))
+      break
+    case 'flowfailure':
+      openFlowSession()
+      if (s.lastRun) {
+        history = s.lastRun
+        workflow = s.lastRun.workflowId
+        inspector()
+      }
+      break
+    case 'compact':
+      await api('compact')
+      toast('已压缩上下文，计划与审批状态保留')
+      render()
+      break
+    case 'sessionmenu':
+      sessionMenu(v, b)
+      break
+    case 'renamesession':
+      renameSessionDialog(v)
+      break
+    case 'pinsession': {
+      const target = targetSession(b.dataset.target || v)
+      await api('pin', { value: !target.pinnedAt, id: target.id })
+      closeMenu()
+      render()
+      break
+    }
+    case 'movetosection': {
+      const target = targetSession(b.dataset.target || v)
+      await api('move_session', { sectionId: v || null, id: target.id })
+      closeMenu()
+      render()
+      break
+    }
+    case 'forksession': {
+      const target = targetSession(b.dataset.target || v)
+      await switchTo(await api('fork', { id: target.id }))
+      closeMenu()
+      break
+    }
+    case 'copysessionid':
+      await navigator.clipboard.writeText(v)
+      closeMenu()
+      toast('已复制会话 ID')
+      break
+    case 'exportsession': {
+      const result = await api('export_session', { format: 'markdown', id: v })
+      const link = document.createElement('a')
+      link.href = URL.createObjectURL(new Blob([result.content], { type: result.mimeType }))
+      link.download = result.filename
+      link.click()
+      setTimeout(() => URL.revokeObjectURL(link.href), 500)
+      closeMenu()
+      break
+    }
+    case 'clearsession':
+      show('清空对话', '<p>将清空「' + esc(targetSession(v).title) + '」的消息、计划和审批记录。此操作不可撤销。</p>', '清空', async () => {
+        await api('clear_session', { id: v })
+        if (id === v && revisions.has(v)) input.value = revisions.get(v).previous
+        revisions.delete(v)
+        drafts.delete(v)
+        closeMenu()
+        render()
+      })
+      break
+    case 'archivesession': {
+      const target = targetSession(v)
+      const archive = !target.archivedAt
+      await api('archive', { value: archive, id: v })
+      if (archive && showArchived && id === v) {
+        const next = sidebarSorted(data.sessions.filter((x) => x.id !== v && !x.deletedAt && !x.archivedAt))[0]
+        await switchTo(next?.id)
+      }
+      break
+    }
+    case 'deletesession': {
+      const target = targetSession(v)
+      show('永久删除会话？', '<p>「' + esc(target.title) + '」及其独占记录将被永久删除，项目文件不受影响。</p>', '永久删除', async () => {
+        await api('purge_session', { id: v, permanent: true })
+        drafts.delete(v)
+        revisions.delete(v)
+        panelMemory.delete(v)
+        changeSelections.delete(v)
+      })
+      break
+    }
+    case 'more':
+      sessionMenu(id, b)
+      break
+    case 'sidebaroptions':
+      openMenu([
+        { label: '新建分区…', icon: 'folder-plus', action: 'addsection' },
+        ...(data.sections || []).filter((sec) => sec.hidden).map((sec) => ({label: '显示「' + sec.name + '」', icon: 'eye', action: 'sectionunhide', value: sec.id})),
+        { divider: true },
+        { label: '分组方式', icon: 'folder-tree', action: 'noop', children: [
+          { label: '按工作区', action: 'setgroup', value: 'workspace', checked: data.ui?.groupBy === 'workspace' }, { label: '按日期', action: 'setgroup', value: 'date', checked: data.ui?.groupBy === 'date' },
+          { label: '按状态', action: 'setgroup', value: 'status', checked: data.ui?.groupBy === 'status' }, { label: '不分组', action: 'setgroup', value: 'none', checked: data.ui?.groupBy === 'none' },
+        ] },
+        { label: '排序方式', icon: 'sort-asc', action: 'noop', children: [
+          { label: '最近活动', action: 'setsort', value: 'activity', checked: data.ui?.sortBy === 'activity' }, { label: '创建时间', action: 'setsort', value: 'created', checked: data.ui?.sortBy === 'created' }, { label: '名称', action: 'setsort', value: 'name', checked: data.ui?.sortBy === 'name' },
+        ] },
+        { divider: true },
+        { label: '显示时间', icon: 'clock', action: 'toggleui', value: 'showTime', checked: !!data.ui?.showTime },
+        { label: '显示模型', icon: 'cpu', action: 'toggleui', value: 'showModel', checked: !!data.ui?.showModel },
+        { label: '显示分支', icon: 'git-branch', action: 'toggleui', value: 'showBranch', checked: !!data.ui?.showBranch },
+        { label: '显示状态', icon: 'activity', action: 'toggleui', value: 'showStatus', checked: !!data.ui?.showStatus },
+        { label: '显示空工作区', icon: 'folder', action: 'toggleui', value: 'showEmpty', checked: !!data.ui?.showEmpty },
+      ], b)
+      break
+    case 'setgroup':
+    case 'setsort':
+      await api('ui_settings', { [v === 'workspace' || v === 'date' || v === 'status' || v === 'none' ? 'groupBy' : 'sortBy']: v })
+      closeMenu()
+      render()
+      break
+    case 'toggleui':
+      await api('ui_settings', { [v]: !data.ui?.[v] })
+      closeMenu()
+      render()
+      break
+    case 'addsection':
+      show('新建分区', field('name', '分区名称', '', '例如：长期任务'), '创建', async (p) => {
+        await api('section_create', p)
+        render()
+      })
+      break
+    case 'sectionmenu':
+      openMenu([
+        { label: '重命名分区', icon: 'pencil', action: 'sectionrename', value: v },
+        { label: '折叠/展开', icon: 'chevron-down', action: 'sectioncollapse', value: v },
+        { label: '隐藏分区', icon: 'eye-off', action: 'sectionhide', value: v },
+        { label: '删除分区', icon: 'trash-2', action: 'sectiondelete', value: v, danger: true },
+      ], b)
+      break
+    case 'sectionunhide':
+      await api('section_update', { id: v, hidden: false })
+      break
+    case 'sectionrename': {
+      const sec = data.sections.find((x) => x.id === v)
+      show('重命名分区', field('name', '分区名称', sec.name), '保存', async (p) => {
+        await api('section_update', { id: v, ...p })
+        closeMenu()
+        render()
+      })
+      break
+    }
+    case 'sectioncollapse':
+      await api('section_update', { id: v, collapsed: !data.sections.find((x) => x.id === v).collapsed })
+      closeMenu()
+      render()
+      break
+    case 'sectionhide':
+      await api('section_update', { id: v, hidden: true })
+      closeMenu()
+      render()
+      break
+    case 'sectiondelete':
+      show('删除分区', '<p>只解除组织关系，不会删除分区内的会话。</p>', '删除分区', async () => {
+        await api('section_delete', { id: v })
+        closeMenu()
+        render()
+      })
+      break
+    case 'workspacemenu':
+      openMenu([
+        { label: '在此工作区新建会话', icon: 'plus', action: 'newinworkspace', value: v },
+        { label: '重命名显示名称', icon: 'pencil', action: 'renameworkspace', value: v },
+        { label: '复制路径', icon: 'copy', action: 'copyworkspace', value: v },
+        { label: '在终端面板中打开', icon: 'terminal', action: 'terminalworkspace', value: v },
+        { divider: true },
+        { label: '从侧栏移除', icon: 'x', action: 'removeworkspace', value: v, danger: true },
+      ], b)
+      break
+    case 'newinworkspace':
+      startDraft(v)
+      break
+    case 'renameworkspace':
+      show('重命名工作区', field('name', '显示名称', project(v).name), '保存', async (p) => {
+        await api('project_rename', { cwd: v, ...p })
+        closeMenu()
+        render()
+      })
+      break
+    case 'copyworkspace':
+      await navigator.clipboard.writeText(v)
+      closeMenu()
+      toast('已复制工作区路径')
+      break
+    case 'terminalworkspace':
+      if (!draft && s.cwd === v) {
+        panelMode = 'terminal'
+        inspector()
+      } else toast('请先在该工作区打开或创建一个会话')
+      closeMenu()
+      break
+    case 'removeworkspace':
+      show('从侧栏移除工作区', '<p>不会删除真实目录或其中的文件。</p>', '移除', async () => {
+        await api('project_remove', { cwd: v })
+        closeMenu()
+        render()
+      })
+      break
+    case 'archived':
+      showArchived = !showArchived
+      render()
+      break
+    case 'pin':
+      await api('pin', { value: !s.pinnedAt })
+      modal.close()
+      render()
+      break
+    case 'archive':
+      await api('archive', { value: !s.archivedAt })
+      modal.close()
+      if (s.archivedAt) {
+        const next = sidebarSorted(data.sessions.filter((x) => !x.archivedAt && !x.deletedAt))[0]
+        if (next) await switchTo(next.id)
+        else render()
+      } else render()
+      break
+    case 'rename':
+      show('重命名会话', field('title', '会话标题', s.title), '保存', (p) => api('rename', p))
+      break
+    case 'send':
+    case 'steer':
+      await send(input.value, a === 'send' ? 'prompt' : 'steer')
+      break
+    case 'stop':
+      if (v) {
+        await api('stop', { child: v })
+      } else if (data.queues?.find((q) => q.sessionId === id)?.count) {
+        show(
+          '停止运行',
+          '<p>当前会话还有排队任务。选择仅停止当前，或同时清空队列。</p>',
+          null,
+          null,
+        )
+        $('#modal form').insertAdjacentHTML(
+          'beforeend',
+          '<div class="row submit">' +
+            btn('stopscope', '停止当前', 'outline') +
+            btn('stopclear', '停止并清空队列', 'primary') +
+            '</div>',
+        )
+        draw()
+        break
+      } else {
+        await api('stop', { scope: 'current' })
+      }
+      modal.close()
+      break
+    case 'stopscope':
+      await api('stop', { scope: 'current' })
+      modal.close()
+      break
+    case 'stopclear':
+      await api('stop', { scope: 'session' })
+      modal.close()
+      break
+    case 'queue': {
+      const q = data.queues?.find((x) => x.sessionId === id)
+      show(
+        '运行队列',
+        q?.items?.length
+          ? q.items
+              .map(
+                (item) =>
+                  '<div class="row">' +
+                  icon('workflow') +
+                  '<span class="ellipsis grow">' +
+                  esc(item.workflowId) +
+                  '</span><small>第 ' +
+                  item.position +
+                  ' 位</small>' +
+                  ib('cancelqueued', 'x', '取消排队', item.queueId, 'tiny') +
+                  '</div>',
+              )
+              .join('')
+          : '<p>当前没有排队任务。</p>',
+      )
+      break
+    }
+    case 'cancelqueued':
+      await api('cancel_queued', { queueId: v })
+      modal.close()
+      toast('已取消排队任务')
+      break
+    case 'searchresult': {
+      const [sessionId, messageId] = v.split(':')
+      await switchTo(sessionId)
+      const index = s.messages.findIndex((m) => m.id === messageId)
+      if (index >= 0) {
+        const el = feed.querySelector('[data-message="' + index + '"]')
+        if (el) {
+          el.scrollIntoView({ block: 'center', behavior: 'smooth' })
+          el.classList.add('flash')
+          setTimeout(() => el.classList.remove('flash'), 1600)
+        }
+      }
+      break
+    }
+    case 'moresearch': {
+      const result = await api('search_sessions', { query, cursor: searchCursor, includeArchived: showArchived })
+      searchHits.push(...result.items)
+      searchCursor = result.nextCursor
+      $('#matches').innerHTML = directoryRows()
+      draw()
+      break
+    }
+    case 'export':
+      show(
+        '导出当前会话',
+        '<label>格式</label><select name="format"><option value="markdown">Markdown</option><option value="jsonl">JSONL</option></select>' +
+          '<label><input type="checkbox" name="includeTools"> 包含工具详情（可能含敏感信息）</label>',
+        '导出',
+        async (p) => {
+          const result = await api('export_session', p)
+          const link = document.createElement('a')
+          link.href = URL.createObjectURL(new Blob([result.content], { type: result.mimeType }))
+          link.download = result.filename
+          link.click()
+          setTimeout(() => URL.revokeObjectURL(link.href), 500)
+          toast('已导出 ' + result.filename)
+        },
+      )
+      break
+    case 'approveplan':
+      await api('approve_plan', { approvalId: v, revision: s.planApproval?.revision })
+      modal.close()
+      render()
+      break
+    case 'rejectplan':
+      await api('reject_plan', { approvalId: v })
+      modal.close()
+      render()
+      break
+    case 'allow':
+    case 'deny':
+      await api('allow', { token: v, allow: a === 'allow' })
+      break
+    case 'plan': {
+      let revision = s.planRevision || 0
+      show(
+        '编辑执行计划',
+        '<p>每行一个步骤，已完成的步骤会保留状态。</p><textarea required name="body" placeholder="检查项目结构&#10;修改代码&#10;运行测试">' +
+          esc(s.plan.map((p) => p.title).join('\n')) +
+          '</textarea>',
+        '保存计划',
+        async (p) => {
+          const steps = planStepsFromText(p.body)
+          try {
+            await api('plan', { steps, expectedRevision: revision })
+            return true
+          } catch (error) {
+            if (error.code === 'PLAN_CONFLICT' || error.revision != null) {
+              revision = error.revision
+              $('#problem').textContent = error.message + '（已加载最新版本，请再次保存）'
+              return false
+            }
+            throw error
+          }
+        },
+      )
+      break
+    }
+    case 'step': {
+      const steps = structuredClone(s.plan)
+      steps[v].status = steps[v].status === 'completed' ? 'pending' : 'completed'
+      await api('plan', { steps, expectedRevision: s.planRevision || 0 })
+      flash(feed.querySelector('[data-tl="' + CSS.escape(steps[v].id) + '"]'))
+      break
+    }
+    case 'tlstep': {
+      const el = $('#inspector').querySelector('[data-step="' + CSS.escape(v) + '"]')
+      flash(el)
+      break
+    }
+    case 'tlnode':
+      layout.classList.remove('rightOff')
+      if (innerWidth <= 920) layout.classList.add('showRight')
+      nodeId = nodeId === v ? '' : v
+      inspector()
+      draw()
+      break
+    case 'review':
+      show(
+        '启动只读子代理',
+        s.model
+          ? field('task', '审查任务', '检查工作区结构')
+          : '<p>本地工具模式将扫描项目目录并统计文件类型。连接模型可自定义审查任务。</p>',
+        '启动',
+        (p) => send('/review ' + (p.task || '检查工作区结构')),
+      )
+      break
+    case 'log': {
+      const c = s.children.find((x) => x.id === v)
+      show(
+        '子代理日志',
+        '<p>' +
+          esc(c.title) +
+          ' · ' +
+          label[c.status] +
+          '</p><pre class="output" data-log="' +
+          esc(c.id) +
+          '">' +
+          esc(c.log || '等待结果…') +
+          '</pre>' +
+          (c.status === 'in_progress' ? btn('stop', '停止子代理', 'outline', v) : ''),
+      )
+      break
+    }
+    case 'forkturn': {
+      const source = id
+      const next = await api('fork_at', { messageId: m.id, position: 'after' })
+      if (source === id) await switchTo(next)
+      break
+    }
+    case 'rewind':
+      await showRewind(m)
+      break
+    case 'editturn':
+      beginRevision(m)
+      break
+    case 'cancelrevision':
+      cancelRevision()
+      break
+    case 'copy': {
+      const text = m.lines
+        ? m.lines
+            .filter((l) => l[0] !== '-')
+            .map((l) => l[1])
+            .join('\n')
+        : m.text
+      await navigator.clipboard.writeText(text)
+      toast('已复制')
+      break
+    }
+    case 'expand':
+      show(m.file, diff(m, v))
+      modal.style.width = 'min(840px,94vw)'
+      break
+    case 'copyuri':
+    case 'download':
+    case 'exportreport': {
+      const art =
+        typeof v === 'string' && v.startsWith('art:')
+          ? panelArtifacts[Number(v.slice(4))]
+          : v === 'node'
+            ? (history || s.lastRun)?.nodes.find((n) => n.id === nodeId)?.artifact
+            : typeof v === 'string' && v.startsWith('tl-')
+              ? (currentRun() || s.lastRun)?.nodes.find((n) => n.id === v.slice(3))?.artifact
+              : m.artifact
+      if (!art) throw Error('产物不可用')
+      if (a === 'exportreport') {
+        const report = JSON.parse(typeof art.content === 'string' ? art.content : JSON.stringify(art.content))
+        const sources = report.sources || []
+        const md =
+          (report.markdown || '') +
+          '\n\n## 来源\n\n' +
+          sources
+            .map(
+              (src, i) =>
+                i +
+                1 +
+                '. [' +
+                (src.title || src.url) +
+                '](' +
+                src.url +
+                ')' +
+                (src.verified === true ? ' ✓已核验' : src.verified === false ? ' ⚠存疑' : '') +
+                (src.snippet ? ' — ' + src.snippet : ''),
+            )
+            .join('\n')
+        const link = document.createElement('a')
+        link.href = URL.createObjectURL(new Blob([md], { type: 'text/markdown' }))
+        link.download = (art.meta?.name || '研究报告.md').replace(/\.md$/, '') + '-含来源.md'
+        link.click()
+        setTimeout(() => URL.revokeObjectURL(link.href), 500)
+        toast('已导出报告与来源')
+        break
+      }
+      if (art.content == null && art.uri) {
+        await navigator.clipboard.writeText(art.uri)
+        toast('已复制文件引用')
+        break
+      }
+      const link = document.createElement('a')
+      link.href = URL.createObjectURL(artifactBlob(art))
+      link.download = artifactName(art)
+      link.click()
+      setTimeout(() => URL.revokeObjectURL(link.href), 500)
+      break
+    }
+    case 'artifacts':
+      show(
+        '产物与变更',
+        s.messages
+          .map((x, i) =>
+            x.lines
+              ? nav('expand', 'file-diff', x.file, i)
+              : x.artifact
+                ? nav(
+                    'download',
+                    x.artifact.uri && x.artifact.content == null ? 'copy' : 'download',
+                    x.artifact.meta?.name || x.artifact.type,
+                    i,
+                  )
+                : '',
+          )
+          .join('') || '<p>当前会话没有产物。</p>',
+      )
+      break
+    case 'workspacepick':
+      openMenu([
+        { label: project(s.cwd).name, icon: 'folder-open', action: 'noop' },
+        { divider: true },
+        { label: '更改文件夹…', icon: 'folder-search', action: 'changecwd' },
+        { label: '添加文件夹…', icon: 'folder-plus', action: 'addcwd' },
+        { label: '复制路径', icon: 'copy', action: 'copycwd' },
+        { label: '在终端面板中打开', icon: 'terminal', action: 'terminalworkspace', value: s.cwd },
+        { divider: true },
+        ...data.projects.map((p) => ({ label: p.name, icon: 'folder', checked: p.cwd === s.cwd, action: 'choosecwd', value: p.cwd })),
+      ], b)
+      break
+    case 'choosecwd':
+      if (draft) { resetDraftFolder(v); render() }
+      else await api('session_cwd', { cwd: v })
+      closeMenu()
+      break
+    case 'changecwd':
+      show('更改工作目录', field('path', '文件夹绝对路径', s.cwd), '切换', async (p) => {
+        if (draft) { const result = await api('project', { path: p.path }); resetDraftFolder(result.cwd); render() }
+        else await api('session_cwd', { cwd: p.path })
+      })
+      break
+    case 'addcwd':
+      show('添加工作区', field('path', '文件夹绝对路径', '', '/home/user/project'), '添加', async (p) => {
+        const result = await api('project', { path: p.path })
+        if (draft) { resetDraftFolder(result.cwd); render() }
+      })
+      break
+    case 'copycwd':
+      await navigator.clipboard.writeText(s.cwd)
+      closeMenu()
+      toast('已复制工作目录')
+      break
+    case 'branchpick':
+      openMenu([
+        { label: '当前分支：' + (gitInfo.current || s.worktree?.branch || '未知'), icon: 'git-branch', action: 'noop' },
+        { divider: true },
+        ...gitInfo.local.map((b) => ({ label: b, icon: 'git-branch', checked: b === (draft?.branch || gitInfo.current), action: 'checkoutbranch', value: b })),
+        { label: '创建新分支…', icon: 'plus', action: 'createbranch' },
+        { label: s.worktree ? '清理独立 Worktree' : '使用独立 Worktree', icon: 'workflow', action: 'toggleworktree', checked: !!(s.worktree || draft?.independent) },
+      ], b)
+      break
+    case 'checkoutbranch':
+      if (draft) { draft.branch = v; draft.createBranch = false; draft.independent = false; saveDraft(); render() }
+      else { await api('git_checkout', { name: v }); gitCwd = ''; closeMenu(); render() }
+      break
+    case 'createbranch':
+      show('创建 Git 分支', field('name', '分支名', draft?.branch || '', 'wyrm/my-task'), '创建', async (p) => {
+        if (draft) { draft.branch = p.name; draft.createBranch = true; saveDraft(); render() }
+        else { await api('git_create_branch', { name: p.name }); gitCwd = ''; render() }
+      })
+      break
+    case 'toggleworktree':
+      if (draft) { draft.independent = !draft.independent; if (!draft.createBranch) draft.branch = ''; saveDraft(); render() }
+      else if (s.worktree) { await api('cleanup_worktree'); closeMenu(); render() }
+      else { await api('create_worktree'); closeMenu(); render() }
+      break
+    case 'permissionpick': {
+      if (data.busy.includes(id)) return toast('任务结束后可以更改权限模式')
+      openMenu(['ask', 'read', 'plan'].map((key) => ({
+        label: permissionNames[key], detail: permissionDescriptions[key],
+        icon: { ask: 'shield-check', read: 'eye', plan: 'list-checks' }[key],
+        action: 'setpermission', value: key, checked: sessionConfig().mode === key,
+      })), b, 'permission-menu')
+      break
+    }
+    case 'setpermission':
+      if (draft) { draft.preferences.permissionMode = v; saveDraft(); inspector() }
+      else await api('session_settings', { patch: { permissionMode: v } })
+      break
+    case 'models': {
+      const { levels, effort } = modelChoice()
+      openMenu([
+        ...data.models.map((m) => ({ label: m.label, detail: m.description !== m.label ? m.description : '',
+          checked: m.key === s.model, action: 'model', value: m.key })),
+        ...(levels.length > 1 ? [{ label: '思考强度', action: 'seteffort', value: effort,
+          choices: levels.map((value) => ({ value, label: effortNames[value] || value })) }] : []),
+        ...(!data.models.length ? [{ label: '尚未配置模型', detail: '请前往设置中的「模型与供应商」添加。', icon: 'info' }] : []),
+      ], b, 'model-menu')
+      break
+    }
+    case 'model': {
+      const owner = id
+      const levels = data.models.find((m) => m.key === v)?.efforts || []
+      if (draft) {
+        draft.model = v
+        if (!levels.includes(draft.preferences.thinkingLevel)) delete draft.preferences.thinkingLevel
+        saveDraft()
+        refreshModelControl()
+      } else if (s.model !== v) await api('model', { key: v })
+      if (owner === id) input.focus({ preventScroll: true })
+      break
+    }
+    case 'seteffort': {
+      const owner = id, model = s.model
+      if (!modelChoice().levels.includes(v)) throw Error('当前模型不支持这个思考强度')
+      if (draft) {
+        draft.preferences.thinkingLevel = v
+        saveDraft()
+      } else {
+        await api('session_settings', { patch: { thinkingLevel: v }, model })
+        if (owner !== id || s.model !== model) break
+        ;(s.preferences ??= {}).thinkingLevel = v
+        if (data.busy.includes(id)) toast('思考强度将在下一轮生效')
+      }
+      refreshModelControl()
+      input.focus({ preventScroll: true })
+      break
+    }
+    case 'settingsnav':
+      settingsCategory = v
+      settingsEditingProvider = null
+      searchClearKeys = []
+      renderSettingsPanel()
+      break
+    case 'closesettings':
+      modal.close()
+      break
+    case 'settingsback':
+      settingsEditingProvider = null
+      renderSettingsPanel()
+      break
+    case 'savesettings': {
+      const form = Object.fromEntries(new FormData(modal.querySelector('form')))
+      if (settingsCategory === 'general') {
+        localStorage.wyrmStartup = form.startup
+        localStorage.wyrmSendKey = form.sendKey
+        await api('settings_update', { autoTitle: form.autoTitle === 'on' })
+      } else if (settingsCategory === 'appearance') {
+        localStorage.wyrmAppearance = JSON.stringify({ theme: form.theme, accent: form.accent, scale: form.scale, contentWidth: form.contentWidth, codeSize: form.codeSize, animations: form.animations === 'on' })
+        applyAppearance()
+      } else if (settingsCategory === 'agent') {
+        await api('settings_update', { outputStyle: form.outputStyle, concurrency: Number(form.concurrency), maxDepth: Number(form.maxDepth), retry: Number(form.retry) })
+      } else if (settingsCategory === 'permissions') {
+        await api('settings', { mode: form.mode, write: form.write === 'on', shell: form.shell === 'on', web: form.web === 'on' })
+        await api('settings_update', { allow: String(form.allow || '').split(',').map((x) => x.trim()).filter(Boolean), deny: String(form.deny || '').split(',').map((x) => x.trim()).filter(Boolean) })
+      } else if (settingsCategory === 'notifications') {
+        await api('settings_update', { notifications: { completion: form.completion === 'on', approval: form.approval === 'on', failure: form.failure === 'on' } })
+      } else if (settingsCategory === 'workspace') {
+        await api('settings_update', { defaultWorktree: form.defaultWorktree === 'on', worktreeRoot: form.worktreeRoot, branchPrefix: form.branchPrefix, protectedBranches: String(form.protectedBranches || '').split(',').map((x) => x.trim()).filter(Boolean) })
+      } else if (settingsCategory === 'hooks') {
+        const config = {}
+        for (const event of ['pre_tool', 'post_tool', 'session_end']) config[event] = String(form['hook_' + event] || '').split('\n').map((x) => x.trim()).filter(Boolean)
+        await api('hooks', { config: JSON.stringify(config) })
+      }
+      data = (await (await fetch('/state')).json()).payload
+      renderSettingsPanel()
+      render()
+      toast('设置已保存')
+      break
+    }
+    case 'settingsdefaultcwd':
+      show('默认工作目录', field('path', '文件夹绝对路径', data.settings?.defaultCwd || data.projects[0]?.cwd || ''), '保存', async (p) => {
+        await api('project', { path: p.path, setDefault: true })
+        data = (await (await fetch('/state')).json()).payload
+        openSettingsPanel('general')
+        return false
+      })
+      break
+    case 'savedefaultmodel': {
+      const form = Object.fromEntries(new FormData(modal.querySelector('form')))
+      await api('settings_update', { defaultModel: form.defaultModel, defaultThinking: form.defaultThinking })
+      data = (await (await fetch('/state')).json()).payload
+      renderSettingsPanel()
+      toast('默认模型已保存')
+      break
+    }
+    case 'addprovider':
+      providerDraftId = ''
+      settingsEditingProvider = '__new__'
+      renderSettingsPanel()
+      break
+    case 'editprovider':
+      settingsEditingProvider = v
+      renderSettingsPanel()
+      break
+    case 'deleteprovider':
+      show('删除供应商', '<p>将删除该供应商及其模型配置。历史会话仍保留，但需要重新选择模型。</p>', '删除', async () => {
+        await api('provider_delete', { id: v })
+        data = (await (await fetch('/state')).json()).payload
+        renderSettingsPanel()
+      })
+      break
+    case 'editmodel':
+      providerEditingModel = v
+      modal.querySelector('#providerModelEditor').innerHTML = providerModelEditor()
+      break
+    case 'cancelmodel':
+      providerEditingModel = null
+      modal.querySelector('#providerModelEditor').innerHTML = ''
+      break
+    case 'savemodel': {
+      const model = providerDraftModels.find((m) => m.id === providerEditingModel)
+      if (!model) return
+      const input = []
+      if (modal.querySelector('[name=modelInputText]').checked) input.push('text')
+      if (modal.querySelector('[name=modelInputImage]').checked) input.push('image')
+      const sampling = modal.querySelector('[name=modelSampling]').value.trim()
+      Object.assign(model, {
+        name: modal.querySelector('[name=modelName]').value.trim(),
+        contextWindow: Number(modal.querySelector('[name=modelContext]').value) || undefined,
+        maxTokens: Number(modal.querySelector('[name=modelMaxOutput]').value) || undefined,
+        reasoning: modal.querySelector('[name=modelReasoning]').checked,
+        input: input.length ? input : ['text'],
+        ...(sampling ? { samplingParams: sampling } : {}),
+      })
+      providerEditingModel = null
+      modal.querySelector('#providerModelArea').innerHTML = providerModelRows()
+      toast('模型详情已更新，保存供应商后生效')
+      break
+    }
+    case 'clearproviderkey':
+      providerClearKey = true
+      modal.querySelector('[name=providerKey]').value = ''
+      if (!modal.querySelector('#keyClearHint'))
+        modal.querySelector('[name=providerKey]').closest('.row').insertAdjacentHTML('afterend', '<p class="hint" id="keyClearHint">保存时将清除已存储的密钥。</p>')
+      break
+    case 'removemodel':
+      providerDraftModels = providerDraftModels.filter((m) => m.id !== v)
+      if (providerEditingModel === v) providerEditingModel = null
+      modal.querySelector('#providerModelArea').innerHTML = providerModelRows()
+      break
+    case 'addmanualmodel': {
+      const input = modal.querySelector('[name=manualModel]')
+      const id = String(input?.value || '').trim()
+      if (!id) return toast('请输入模型 ID')
+      if (!providerDraftModels.some((m) => m.id === id)) providerDraftModels.push({ id })
+      input.value = ''
+      modal.querySelector('#providerModelArea').innerHTML = providerModelRows()
+      break
+    }
+    case 'saveprovider': {
+      const form = Object.fromEntries(new FormData(modal.querySelector('form')))
+      const id = form.providerId || ('wyrm-' + Date.now())
+      await api('provider_save', {
+        id,
+        name: form.providerName || id,
+        baseUrl: form.providerUrl,
+        api: form.providerApi,
+        key: form.providerKey,
+        clearKey: providerClearKey,
+        headers: form.providerHeaders || undefined,
+        models: providerDraftModels.map((m) => ({ ...m, selected: undefined })),
+      })
+      data = (await (await fetch('/state')).json()).payload
+      settingsEditingProvider = null
+      renderSettingsPanel()
+      toast('供应商已保存')
+      break
+    }
+    case 'fetchprovider': {
+      const form = Object.fromEntries(new FormData(modal.querySelector('form')))
+      const saved = (data.providers || []).find((p) => p.id === form.providerId)
+      const list = await api('provider_models', {
+        ...(saved ? { id: saved.id } : { id: null }),
+        baseUrl: form.providerUrl,
+        api: form.providerApi,
+        key: form.providerKey,
+        headers: form.providerHeaders || undefined,
+      })
+      const known = new Map(providerDraftModels.map((m) => [m.id, m]))
+      for (const id of list) if (!known.has(id)) providerDraftModels.push({ id })
+      modal.querySelector('#providerModelArea').innerHTML = providerModelRows()
+      toast('获取到 ' + list.length + ' 个模型，已合并到列表')
+      break
+    }
+    case 'testprovider': {
+      const form = Object.fromEntries(new FormData(modal.querySelector('form')))
+      const saved = (data.providers || []).find((p) => p.id === form.providerId)
+      const model = providerDraftModels[0]?.id || ''
+      const result = await api('provider_test', {
+        ...(saved ? { id: saved.id } : { id: null }),
+        baseUrl: form.providerUrl,
+        api: form.providerApi,
+        key: form.providerKey,
+        headers: form.providerHeaders || undefined,
+        model,
+      })
+      toast('连接成功 · ' + result.model + ' · ' + result.latencyMs + 'ms')
+      break
+    }
+    case 'savesearch':
+      await api('search_settings', searchFormDraft())
+      searchClearKeys = []
+      data = (await (await fetch('/state')).json()).payload
+      renderSettingsPanel()
+      toast('搜索设置已保存')
+      break
+    case 'clearsearchkey': {
+      if (!searchClearKeys.includes(v)) searchClearKeys.push(v)
+      const input = modal.querySelector('[name="' + v + 'Key"]')
+      input.value = ''
+      const row = input.closest('.setting-row')
+      if (!row.querySelector('.key-clear-hint'))
+        row.insertAdjacentHTML('beforeend', '<p class="hint key-clear-hint">保存时将清除已存储的密钥。</p>')
+      break
+    }
+    case 'testsearch':
+    case 'testfetch': {
+      const mode = a === 'testfetch' ? 'fetch' : 'search'
+      const box = modal.querySelector('#searchTestResult')
+      box.innerHTML = '<p class="hint">测试中…</p>'
+      try {
+        const r = await api('search_test', { ...searchFormDraft(), mode })
+        box.innerHTML = '<p class="hint">✓ ' + (mode === 'fetch'
+          ? '抓取成功 · ' + esc(r.title || r.backend) + ' · ' + r.chars + ' 字符'
+          : '搜索成功 · ' + esc(r.provider) + ' · ' + r.count + ' 条结果') + ' · ' + r.latencyMs + 'ms</p>'
+      } catch (e) {
+        box.innerHTML = '<p class="hint">✗ ' + esc(e.message) + '</p>'
+      }
+      break
+    }
+    case 'extensiontoggle':
+      await api('extension_toggle', { id: v, enabled: !data.extensions.find((e) => e.id === v)?.enabled })
+      data = (await (await fetch('/state')).json()).payload
+      renderSettingsPanel()
+      break
+    case 'backupconfig': {
+      const result = await api('backup_config')
+      const link = document.createElement('a')
+      link.href = URL.createObjectURL(new Blob([result.content], { type: result.mimeType }))
+      link.download = result.filename
+      link.click()
+      setTimeout(() => URL.revokeObjectURL(link.href), 500)
+      break
+    }
+    case 'modelsettings':
+      openSettingsPanel('models')
+      break
+    case 'settings':
+    case 'session':
+    case 'permissions':
+    case 'hooks':
+    case 'plugins':
+      settings(a)
+      break
+    case 'refresh':
+      await api('refresh')
+      settings('plugins')
+      break
+    case 'skills':
+    case 'mcp':
+    case 'search':
+    case 'flows':
+      openDirectory(a)
+      break
+    case 'catalog-refresh': {
+      const section = mode
+      await api('refresh', { section })
+      if (browsing() && mode === section) {
+        await filterDirectory(query)
+        toast('目录已刷新')
+      }
+      break
+    }
+    case 'clearquery':
+      $('#query').value = ''
+      await filterDirectory('')
+      $('#query')?.focus()
+      break
+    case 'copy-directory':
+      await navigator.clipboard.writeText(v)
+      toast('已复制路径')
+      break
+    case 'use-skill':
+      mode = 'chat'
+      closePanels()
+      render()
+      input.value = '/skill:' + v + ' ' + input.value
+      input.oninput()
+      input.focus()
+      break
+    case 'addskill':
+    case 'addmcp': {
+      const skill = a === 'addskill'
+      const section = mode
+      show(
+        skill ? '添加技能' : '添加 MCP 服务器',
+        skill
+          ? field('name', '技能名称', '', 'code-review') +
+              '<label>技能指令</label><textarea name="body" required rows="6" placeholder="写下需要重复使用的指令…"></textarea>'
+          : '<p>添加可信的 MCP 服务。stdio 命令与参数分开保存；界面不回显密钥或完整启动参数。</p>' +
+              field('name', '服务名称', '', 'docs') +
+              '<label>传输方式</label><select name="transport"><option value="http">Streamable HTTP</option><option value="stdio">stdio</option></select>' +
+              field('url', 'HTTP 服务地址（stdio 可留空）', '', 'http://localhost:3001/mcp', 'url') +
+              field('command', 'stdio 命令（HTTP 可留空）', '', 'python3') +
+              '<label>stdio 参数（每行一个）</label><textarea name="args" rows="3" placeholder="server.py&#10;--port&#10;3001"></textarea>' +
+              '<label>工具加载方式</label><select name="exposure"><option value="direct">直接加载</option><option value="deferred">按需加载</option><option value="codemode">代码调用</option><option value="hidden">隐藏</option></select>',
+        '添加',
+        async (p) => {
+          if (!skill) p.args = String(p.args || '').split('\n').map((x) => x.trim()).filter(Boolean)
+          await api(skill ? 'skill' : 'mcp', p)
+          selection[section] = p.name
+          query = ''
+          render()
+        },
+      )
+      break
+    }
+    case 'editskill': {
+      const file = await api('read_skill', { name: v })
+      show(
+        '编辑技能 · ' + v,
+        '<p>只编辑正文；frontmatter 原样保留。外部修改会触发版本冲突。</p><textarea name="body" rows="14" required>' +
+          esc(file.body) +
+          '</textarea>',
+        '保存',
+        async (p) => {
+          try {
+            await api('save_skill', { name: v, body: p.body, expectedVersion: file.version })
+            render()
+          } catch (e) {
+            if (e.code === 'SKILL_CONFLICT') {
+              $('#problem').textContent = e.message
+              return false
+            }
+            throw e
+          }
+        },
+      )
+      break
+    }
+    case 'testmcp': {
+      toast('正在测试 MCP 连接…')
+      const result = await api('test_mcp', { name: v })
+      toast(result.state === 'available' ? '连接可用 · ' + result.toolCount + ' 个工具' : '连接失败：' + result.error)
+      render()
+      break
+    }
+    case 'plus':
+      openMenu([
+        { label: '读取工作区文件', icon: 'file-text', action: 'insert', value: '/read ' },
+        { label: '分析项目', icon: 'folder-search', action: 'insert', value: '/scan' },
+        { label: '添加文件夹…', icon: 'folder-plus', action: 'addcwd' },
+        { divider: true },
+        { label: '技能', icon: 'blocks', action: 'skills' },
+        { label: 'MCP 服务器', icon: 'plug-zap', action: 'mcp' },
+        { label: '工作流', icon: 'workflow', action: 'flows' },
+        { label: '快捷命令', icon: 'square-slash', action: 'commands' },
+      ], b)
+      break
+    case 'commands':
+    case 'insert':
+      modal.close()
+      closePanels()
+      const insertion = a === 'commands' ? '/' : v
+      if (a === 'insert' && input.value.startsWith('/') && !input.value.includes(' ')) input.value = insertion
+      else input.setRangeText(insertion, input.selectionStart, input.selectionEnd, 'end')
+      input.oninput()
+      input.focus()
+      suggest()
+      break
+    case 'quick':
+      await send(v)
+      break
+    case 'chat':
+      mode = 'chat'
+      flowSession = false
+      history = null
+      closePanels()
+      render()
+      break
+    case 'flow-session':
+      openFlowSession()
+      break
+    case 'pick':
+      if (mode === 'flows') {
+        workflow = v
+        history = null
+        nodeId = ''
+      } else selection[mode] = v
+      layout.classList.remove('rightOff')
+      if (innerWidth <= 920) layout.classList.add('showRight')
+      render()
+      $('#inspector').scrollTop = 0
+      break
+    case 'node':
+      nodeId = nodeId === v ? '' : v
+      inspector()
+      draw()
+      if (nodeId && innerWidth > 920)
+        flash((browsing() ? directory : feed).querySelector('[data-tl="' + CSS.escape(nodeId) + '"]'))
+      break
+    case 'history':
+      history = await api('history', { run: v })
+      workflow = history.workflowId
+      nodeId = ''
+      openFlowSession()
+      break
+    case 'resume':
+      openFlowSession()
+      await api('resume', { run: v })
+      history = null
+      render()
+      break
+    case 'run': {
+      const w = current()
+      const inputs = Array.isArray(w.inputs) ? w.inputs : []
+      show(
+        '运行 ' + w.name,
+        '<p>使用当前工作区，执行时保存独立快照。</p>' +
+          inputs
+            .map(
+              (f) =>
+                '<label>' +
+                esc(f.label || f.key) +
+                '</label><input name="param:' +
+                esc(f.key) +
+                '" type="' +
+                (f.type === 'number' ? 'number' : 'text') +
+                '"' +
+                (f.required ? ' required' : '') +
+                ' placeholder="' +
+                esc(f.placeholder || '') +
+                '">',
+            )
+            .join('') +
+          '<label>文件名过滤（可选）</label><input name="filter" placeholder="例如 .js">',
+        '运行',
+        async (p) => {
+          const selected = w.id
+          const params = {}
+          for (const [k, v] of Object.entries(p))
+            if (k.startsWith('param:') && String(v).trim()) params[k.slice(6)] = String(v).trim()
+          history = null
+          workflow = selected
+          modal.close()
+          openFlowSession()
+          const res = await api('run', { workflow: selected, filter: p.filter, params })
+          if (res?.queued) toast('已排队，前面还有 ' + (res.queued - 1) + ' 个任务')
+        },
+      )
+      break
+    }
+    case 'flowedit':
+    case 'derive': {
+      const w = structuredClone(
+        (a === 'derive' && current()) || {
+          name: '新工作流',
+          description: '',
+          tags: [],
+          nodes: [{ id: 'files', kind: 'files', title: '扫描项目文件' }],
+          edges: [],
+        },
+      )
+      delete w.id
+      w.name = a === 'derive' ? w.name + ' 副本' : '新工作流'
+      show(
+        a === 'derive' ? '派生工作流' : '新建工作流',
+        '<p>内置节点有 files、stats、report，支持扩展注册的新类型。</p><textarea class="mono" name="json" rows="14">' +
+          esc(JSON.stringify(w, null, 2)) +
+          '</textarea>',
+        '保存',
+        async (p) => {
+          workflow = await api('workflow', { data: JSON.parse(p.json) })
+          history = null
+          hits = null
+          query = ''
+          render()
+        },
+      )
+      break
+    }
+  }
+}
+modal.oncancel = (event) => {
+  if (modal.querySelector('form[data-submitting] #restore-mode')) event.preventDefault()
+}
+modal.onclose = () => {
+  modal.style.width = ''
+  modal.classList.remove('settings-modal')
+}

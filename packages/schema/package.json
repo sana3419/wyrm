@@ -1,0 +1,25 @@
+{
+  "name": "@wyrm/schema",
+  "version": "0.6.0",
+  "description": "JSON Schema validation without eval: drafts 2020-12 and 7, compiled into plain closures",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./formats": {
+      "source": "./src/formats/index.ts",
+      "types": "./dist/formats/index.d.ts",
+      "import": "./dist/formats/index.js"
+    }
+  },
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "private": true
+}

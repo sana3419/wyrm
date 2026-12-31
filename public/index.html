@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Wyrm · Agent 工作台</title>
+    <link rel="stylesheet" href="/style.css" />
+    <meta name="theme-color" content="#6951df" />
+    <link rel="icon" type="image/svg+xml" href="/brand/favicon.svg" />
+  </head>
+  <body>
+    <div id="layout">
+      <aside id="sidebar"></aside>
+      <main>
+        <header id="top"></header>
+        <section id="directory" hidden></section>
+        <div id="feed">
+          <div id="thread">
+            <div id="chapters"></div>
+            <div id="messages"></div>
+            <div id="activity" role="status" hidden>
+              <span class="live-dragon" aria-hidden="true">
+                <img src="/brand/wyrm.svg" alt="" width="30" height="30" />
+                <svg viewBox="0 0 100 100" class="glint">
+                  <path pathLength="100" d="M2 20Q11 25 16 39L31 79 50 35 68 79 85 27 98 34" />
+                </svg>
+                <span class="eye"></span>
+              </span>
+              <span id="activity-label"></span>
+            </div>
+          </div>
+        </div>
+        <div id="compose">
+          <div id="draft-welcome"><img src="/brand/wyrm.svg" width="50" height="50" alt="Wyrm"><h2>今天想完成什么？</h2></div>
+          <div id="approval"></div>
+          <div id="box">
+            <div id="suggest"></div>
+            <textarea
+              id="input"
+              rows="2"
+              placeholder="发送消息，输入 / 查看命令…"
+              aria-label="消息"
+            ></textarea>
+            <div class="row" id="actions"></div>
+          </div>
+          <div class="foot"><span id="context"></span><span id="send-hint">Enter 发送　 Shift + Enter 换行</span></div>
+        </div>
+      </main>
+      <aside id="inspector"></aside>
+    </div>
+    <div id="shade"></div>
+    <dialog id="modal"></dialog>
+    <div id="toast" role="status"></div>
+    <script src="/icons.js"></script>
+    <script src="/marked.js"></script>
+    <script src="/purify.js"></script>
+    <script src="/views.js"></script>
+    <script src="/session-ui.js"></script>
+    <script src="/sidebar-ui.js"></script>
+    <script src="/settings-ui.js"></script>
+    <script src="/app.js"></script>
+  </body>
+</html>

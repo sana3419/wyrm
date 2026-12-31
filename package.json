@@ -1,0 +1,41 @@
+{
+  "name": "wyrm-workbench",
+  "version": "0.6.0",
+  "private": true,
+  "type": "module",
+  "piConfig": {
+    "name": "wyrm",
+    "configDir": ".wyrm"
+  },
+  "bin": {
+    "wyrm": "./server.mjs"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test tests/*.test.mjs",
+    "build": "node scripts/build.mjs",
+    "prepare": "npm run build",
+    "test:ui": "node scripts/ui-check.mjs",
+    "test:integration": "node scripts/integration.mjs",
+    "test:research": "node scripts/research-check.mjs",
+    "extensions:install": "node scripts/install-extensions.mjs",
+    "migrate:luma": "node scripts/migrate.mjs",
+    "check:runtime": "tsc --noEmit --skipLibCheck --module NodeNext --target es2023 --moduleResolution NodeNext --allowJs --allowImportingTsExtensions packages/agent/src/runtime/index.ts"
+  },
+  "dependencies": {
+    "lucide": "0.468.0",
+    "marked": "15.0.12",
+    "dompurify": "3.2.6",
+    "typebox": "1.3.27"
+  },
+  "devDependencies": {
+    "playwright-core": "1.66.1",
+    "typescript": "5.9.3"
+  },
+  "workspaces": [
+    "packages/*"
+  ]
+}

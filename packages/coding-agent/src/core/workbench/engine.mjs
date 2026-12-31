@@ -1,0 +1,397 @@
+import { getSupportedThinkingLevels } from '@wyrm/ai/compat'
+import fs from 'node:fs'
+import path from 'node:path'
+import { branchPlan, readPlan, persistPlan, applyPlanUpdate, normalizePlanInput, PlanConflictError, save, load, check } from '@wyrm/agent-core/runtime'
+export { risk } from '@wyrm/agent-core/runtime'
+import { businessFactories } from '../business/registry.mjs'
+
+import { discoverProviderModels, providerAddress, providerKey, providerExtras, testProviderConnection } from './provider-catalog.mjs'
+import * as sdk from '@wyrm/coding-agent'
+export const {
+  SessionManager,
+  SettingsManager,
+  createReadTool,
+  createEditTool,
+  createWriteTool,
+  createBashTool,
+  executeChildTask,
+} = sdk
+export const extract = (r) =>
+  r?.content
+    ?.filter((c) => c.type === 'text')
+    .map((c) => c.text)
+    .join('\n') || ''
+
+// A workbench turn can span several model messages, tools and compactions.
+// Save the pre-turn leaf, never a count of visible bubbles.
+export function turnCheckpoint(s, manager) {
+  if (!manager && s.file && fs.existsSync(s.file)) manager = SessionManager.open(s.file, path.dirname(s.file))
+  const leaf = manager?.getLeafId() ?? null
+  return leaf ? { leaf } : { leaf: null, plan: structuredClone(s.plan), revision: s.planRevision || 0 }
+}
+
+export function branchBefore(s, target) {
+  const checkpoint = target.checkpoint
+  if (checkpoint?.leaf === null) return { plan: checkpoint.plan || [], revision: checkpoint.revision || 0 }
+  if (!s.file && !checkpoint) return { plan: [], revision: 0 }
+  check(s.file && fs.existsSync(s.file), '找不到原会话的模型记录，无法安全回退')
+  const manager = SessionManager.open(s.file, path.dirname(s.file))
+  const entries = manager.getBranch()
+  let leaf = checkpoint?.leaf
+  if (!checkpoint) {
+    // Older sessions have no entry IDs. Match only within this turn's time
+    // window so repeated prompts never pick a later copy of the same text.
+    const next = s.messages.slice(s.messages.indexOf(target) + 1).find((m) => m.role === 'user')
+    const start = entries.findIndex((entry) => Date.parse(entry.timestamp) >= target.time)
+    const prior = start < 0 ? entries : entries.slice(0, start)
+    const within = entries.slice(prior.length).filter((entry) => !next || Date.parse(entry.timestamp) < next.time)
+    const prompts = within.filter((entry) => entry.type === 'message' && entry.message.role === 'user')
+    const text = (msg) => typeof msg.content === 'string' ? msg.content : extract(msg)
+    const hasReply = within.some((entry) => entry.type === 'message' && entry.message.role === 'assistant')
+    check((!prompts.length && !hasReply) || (prompts.length === 1 && text(prompts[0].message).trim() === target.text.trim()),
+      '旧记录无法准确定位这一轮，请选择其他消息')
+    check(!next || next.time > target.time, '旧记录缺少可靠的时间信息')
+    leaf = prior.at(-1)?.id
+    if (!leaf) return { plan: [], revision: 0 }
+  }
+  check(entries.some((entry) => entry.id === leaf), '该轮的会话记录已变更，无法安全回退')
+  const file = manager.createBranchedSession(leaf)
+  // createBranchedSession has switched this private manager to the new path.
+  return { file: fs.existsSync(file) ? file : undefined, ...readPlan(manager) }
+}
+
+export function branchSession(file) {
+  if (!file || !fs.existsSync(file)) return
+  const manager = SessionManager.open(file, path.dirname(file))
+  const leaf = manager.getLeafId()
+  if (!leaf) return
+  const copy = manager.createBranchedSession(leaf)
+  // A live fork can land between a tool call and its result. Close the
+  // outstanding calls only on the copy, leaving the source stream untouched.
+  const pending = new Map()
+  for (const entry of manager.getBranch()) {
+    if (entry.type !== 'message') continue
+    const m = entry.message
+    if (m.role === 'assistant') {
+      pending.clear()
+      for (const block of m.content) if (block.type === 'toolCall') pending.set(block.id, block.name)
+    } else if (m.role === 'toolResult') pending.delete(m.toolCallId)
+  }
+  for (const [toolCallId, toolName] of pending)
+    manager.appendMessage({ role: 'toolResult', toolCallId, toolName, isError: false, timestamp: Date.now(),
+      content: [{ type: 'text', text: '此处已派生当前分支。原会话中的调用未在本分支执行，不要重复派生。' }] })
+  return copy && fs.existsSync(copy) ? copy : undefined
+}
+export async function engine(home, workflows, registry) {
+  const authPath = path.join(home, 'auth.json'),
+    modelsPath = path.join(home, 'models.json')
+  let runtime, models
+  async function refresh() {
+    const next = await sdk.ModelRuntime.create({ authPath, modelsPath })
+    const available = await next.getAvailable()
+    const ids = new Map()
+    const display = (m) => m.name || m.id
+    for (const m of available) ids.set(display(m), (ids.get(display(m)) || 0) + 1)
+    models = available.map((m) => ({
+      key: m.provider + '/' + m.id,
+      label: ids.get(display(m)) > 1 ? display(m) + ' · ' + m.provider : display(m),
+      description: display(m) !== m.id ? m.id : '',
+      efforts: getSupportedThinkingLevels(m),
+    }))
+    runtime = next
+  }
+  await refresh()
+  // Keep the first provider ID for old conversations. Each new endpoint/model pair
+  // owns a stable ID and credentials, even if two servers expose the same model.
+  let pending = Promise.resolve()
+  function serialize(change) {
+    const result = pending.then(change)
+    pending = result.catch(() => {})
+    return result
+  }
+  function configure(input) {
+    return serialize(() => saveModel(input))
+  }
+  async function saveModel({ url, key, model }) {
+    const address = new URL(url)
+    check(
+      /^https?:$/.test(address.protocol) &&
+        !address.username &&
+        !address.password &&
+        typeof model === 'string' &&
+        model.trim() &&
+        typeof key === 'string' &&
+        key.trim() &&
+        !/^[!$]/.test(key.trim()),
+      '请填写兼容接口地址、模型 ID 和密钥',
+    )
+    const baseUrl = address.href.replace(/\/+$/, '')
+    const id = model.trim()
+    const previous = load(modelsPath, null)
+    const config = structuredClone(previous ?? {})
+    const providers = (config.providers ??= {})
+    let slot = Object.keys(providers).find((name) => {
+      const p = providers[name]
+      return (
+        /^wyrm(?:-\d+)?$/.test(name) &&
+        p.api === 'openai-completions' &&
+        p.baseUrl?.replace(/\/+$/, '') === baseUrl &&
+        p.models?.some((m) => m.id === id)
+      )
+    })
+    if (!slot) {
+      slot = 'wyrm'
+      for (let i = 2; Object.hasOwn(providers, slot); i++) slot = 'wyrm-' + i
+      providers[slot] = { baseUrl, api: 'openai-completions', models: [{ id }] }
+    }
+    providers[slot].apiKey = key.trim()
+    save(modelsPath, config)
+    try {
+      await refresh()
+      check(runtime.getModel(slot, id), '模型配置无法加载')
+    } catch (error) {
+      save(modelsPath, previous ?? { providers: {} })
+      await refresh()
+      throw error
+    }
+    return slot + '/' + id
+  }
+  function providerList() {
+    const cfg = load(modelsPath, { providers: {} })
+    return Object.entries(cfg.providers || {}).map(([id, p]) => ({
+      id,
+      name: p.name || id,
+      baseUrl: p.baseUrl || '',
+      api: p.api || 'openai-completions',
+      hasKey: !!p.apiKey,
+      headerNames: Object.keys(p.headers || {}),
+      models: (p.models || []).map((m) => ({
+        id: m.id,
+        name: m.name || m.id,
+        reasoning: m.reasoning,
+        contextWindow: m.contextWindow,
+        maxTokens: m.maxTokens,
+        input: m.input,
+        hasSamplingParams: !!m.samplingParams && Object.keys(m.samplingParams).length > 0,
+      })),
+    }))
+  }
+  function readProviderConfig() {
+    if (!fs.existsSync(modelsPath)) return { providers: {} }
+    const config = load(modelsPath, null)
+    check(config && typeof config === 'object' && !Array.isArray(config), '模型配置文件无法读取，已保留原文件')
+    config.providers ??= {}
+    check(typeof config.providers === 'object' && !Array.isArray(config.providers), '供应商配置格式无效')
+    return config
+  }
+  async function commitProviders(previous, cfg, providerId) {
+    save(modelsPath, cfg)
+    try {
+      await refresh()
+      if (providerId) {
+        const chat = cfg.providers[providerId].models.filter((m) => !m.type || m.type === 'chat')
+        check(chat.every((m) => runtime.getModel(providerId, m.id)), '模型配置无法加载，请检查协议与模型 ID')
+      }
+    } catch (error) {
+      save(modelsPath, previous)
+      await refresh()
+      throw error
+    }
+  }
+  async function saveProvider(input) {
+    const id = String(input.id || '').trim()
+    check(/^[a-zA-Z0-9_-]{1,64}$/.test(id) && !Object.hasOwn(Object.prototype, id), '供应商 ID 仅支持字母、数字、横线和下划线')
+    const previous = readProviderConfig()
+    const cfg = structuredClone(previous)
+    const old = Object.hasOwn(cfg.providers, id) ? cfg.providers[id] : null
+    check(!input.create || !old, '供应商 ID 已存在，请使用其他 ID 或编辑原供应商')
+    if (input.create === false) check(old, '供应商不存在，请重新打开设置')
+    const api = input.api || old?.api || 'openai-completions'
+    const baseUrl = providerAddress(input.baseUrl, api)
+    const key = input.clearKey ? '' : providerKey(input.key, old, baseUrl)
+    const extras = providerExtras(input, old)
+    const requested = input.models ?? old?.models ?? []
+    check(Array.isArray(requested), '模型列表格式无效')
+    const oldModels = new Map((old?.models || []).map((m) => [m.id, m]))
+    const models = new Map()
+    for (const m of requested) {
+      check(typeof m?.id === 'string' && m.id.trim(), '模型 ID 不能为空')
+      const modelId = m.id.trim()
+      const {
+        description, contextLength, maxOutputTokens, defaultThinking,
+        showInPicker, toolCall, selected, samplingParams, ...fields
+      } = m
+      const entry = { ...oldModels.get(modelId), ...fields, id: modelId }
+      if (entry.contextWindow == null && contextLength != null) entry.contextWindow = contextLength
+      if (entry.maxTokens == null && maxOutputTokens != null) entry.maxTokens = maxOutputTokens
+      if (samplingParams != null) {
+        let value = samplingParams
+        if (typeof value === 'string') {
+          try { value = JSON.parse(value) } catch { throw Error('模型采样参数必须是有效 JSON 对象') }
+        }
+        check(value && typeof value === 'object' && !Array.isArray(value), '模型采样参数必须是 JSON 对象')
+        entry.samplingParams = value
+      }
+      for (const key of ['description', 'contextLength', 'maxOutputTokens', 'defaultThinking', 'showInPicker', 'toolCall', 'selected'])
+        delete entry[key]
+      if (old?.api && old.api !== api && entry.api === old.api) delete entry.api
+      models.set(modelId, entry)
+    }
+    cfg.providers[id] = {
+      ...old, name: String(input.name || '').trim() || id, baseUrl, api,
+      models: [...models.values()],
+      ...(extras.headers ? { headers: extras.headers } : {}),
+      ...(key ? { apiKey: key } : {}),
+    }
+    delete cfg.providers[id].enabled
+    delete cfg.providers[id].options
+    if (!key) delete cfg.providers[id].apiKey
+    await commitProviders(previous, cfg, id)
+    return providerList().find((p) => p.id === id)
+  }
+  async function deleteProvider(id) {
+    const previous = readProviderConfig()
+    check(Object.hasOwn(previous.providers, id), '供应商不存在')
+    const cfg = structuredClone(previous)
+    delete cfg.providers[id]
+    await commitProviders(previous, cfg)
+    return { ok: true }
+  }
+  async function providerModels(input) {
+    const { providers } = readProviderConfig()
+    const saved = input.id && Object.hasOwn(providers, input.id) ? providers[input.id] : null
+    if (input.id) check(saved, '供应商不存在，请重新打开设置')
+    const extras = providerExtras(input, saved)
+    return discoverProviderModels({ ...input, ...extras }, saved)
+  }
+  async function testProvider(input) {
+    const { providers } = readProviderConfig()
+    const saved = input.id && Object.hasOwn(providers, input.id) ? providers[input.id] : null
+    if (input.id) check(saved, '供应商不存在，请重新打开设置')
+    const extras = providerExtras(input, saved)
+    return testProviderConnection({ ...input, ...extras }, saved)
+  }
+  async function open(s, { changed, ask, config, scheduler, onEvent, hooks, turnMessage, mailbox, createBranch }, readonly = false) {
+    const cwd = s.cwd
+    // 'web' keeps the session read-only but adds the open web research contract.
+    const web = readonly === 'web'
+    const ro = !!readonly
+    const mailTools = mailbox ? ['list_peers', 'send_message', 'read_messages'] : []
+    const readTools = ['read', 'grep', 'find', 'ls', 'search_workflows', ...mailTools]
+    const settingsManager = SettingsManager.create(cwd, home, { projectTrusted: false })
+    // Read-only children are disposable: keep their transcripts in memory so
+    // months of subagent runs do not accumulate orphan session files.
+    const sessionManager =
+      s.file && fs.existsSync(s.file)
+        ? SessionManager.open(s.file, path.dirname(s.file))
+        : ro
+          ? SessionManager.inMemory(cwd)
+          : SessionManager.create(cwd, path.join(home, 'sessions'))
+    if (turnMessage) turnMessage.checkpoint = turnCheckpoint(s, sessionManager)
+    s.file = sessionManager.getSessionFile()
+    let planState = readPlan(sessionManager)
+    // Only import offline state when the branch has no plan entry at all; an
+    // existing empty plan is an intentional user action, not missing state.
+    if (!planState.found && s.plan.length) {
+      persistPlan(sessionManager, s.plan)
+      planState = readPlan(sessionManager)
+    }
+    s.plan = planState.plan
+    s.planRevision = planState.revision
+    const extensionFactories = web
+      ? await businessFactories(registry, false)
+      : ro
+        ? []
+        : await businessFactories(registry)
+    const loader = new sdk.DefaultResourceLoader({
+      cwd,
+      agentDir: home,
+      settingsManager,
+      extensionFactories,
+      noExtensions: true,
+      noContextFiles: true,
+    })
+    await loader.reload()
+    const model = runtime.getModel(s.model.split('/')[0], s.model.split('/').slice(1).join('/'))
+    check(model, '请选择已配置的模型')
+    const { session } = await sdk.createAgentSession({
+      business: web ? registry : ro ? false : registry,
+      readOnly: ro,
+      runtimeOptions: {
+        workflows,
+        policy: config,
+        ask,
+        scheduler,
+        mailbox,
+        createBranch: ro || s.parent || s.parentAgent ? undefined : createBranch,
+        hooks,
+        sessionId: s.id,
+        parentAgent: s.parentAgent,
+      },
+      cwd,
+      agentDir: home,
+      modelRuntime: runtime,
+      model,
+      thinkingLevel: config.thinkingLevel,
+      outputStyle: config.outputStyle,
+      sessionManager,
+      settingsManager,
+      resourceLoader: loader,
+      ...(ro ? { tools: web ? ['ext_web_search', 'ext_web_fetch', 'search_workflows', ...mailTools] : readTools } : {}),
+    })
+    try {
+      session.runtime.events.subscribe((event) => {
+        if (event.type === 'plan_updated') {
+          s.plan = event.payload.plan
+          s.planRevision = event.payload.revision
+          changed('plan_updated', s.id, { plan: s.plan, revision: s.planRevision })
+        } else if (event.type === 'plan_approval_updated') {
+          s.planApproval = event.payload
+          changed('plan_approval_updated', s.id, event.payload)
+        } else if (event.type === 'workflow_created') changed(event.type, s.id)
+        onEvent?.(event)
+      })
+      if (extensionFactories.length) await session.bindExtensions({})
+      if (session.model?.id !== model.id || session.model?.provider !== model.provider)
+        await session.setModel(model)
+      if (config.thinkingLevel && session.thinkingLevel !== config.thinkingLevel)
+        session.setThinkingLevel(config.thinkingLevel)
+      return session
+    } catch (e) {
+      session.dispose()
+      throw e
+    }
+  }
+  return {
+    open,
+    configure,
+    saveProvider: (input) => serialize(() => saveProvider(input)),
+    deleteProvider: (id) => serialize(() => deleteProvider(id)),
+    providerModels,
+    testProvider,
+    get models() {
+      return models
+    },
+    get providers() {
+      return providerList()
+    },
+  }
+}
+
+export function localPlan(s, steps, activeManager, expectedRevision) {
+  const manager =
+    activeManager ||
+    (s.file && fs.existsSync(s.file) ? SessionManager.open(s.file, path.dirname(s.file)) : null)
+  const children = (s.children || []).filter((c) => c.status === 'in_progress')
+  if (manager) {
+    const result = applyPlanUpdate(manager, steps, { children, expectedRevision })
+    s.plan = result.plan
+    s.planRevision = result.revision
+  } else {
+    const revision = s.planRevision || 0
+    if (expectedRevision != null && expectedRevision !== revision) throw new PlanConflictError(revision)
+    s.plan = normalizePlanInput(s.plan || [], steps, children)
+    s.planRevision = revision + 1
+  }
+  return { plan: s.plan, revision: s.planRevision }
+}

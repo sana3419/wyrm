@@ -1,0 +1,39 @@
+{
+  "name": "@wyrm/mcp",
+  "version": "0.6.0",
+  "description": "Standalone Model Context Protocol client for pi and other applications",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./config-schema": {
+      "source": "./src/config-schema.ts",
+      "types": "./dist/config-schema.d.ts",
+      "import": "./dist/config-schema.js"
+    },
+    "./oauth": {
+      "source": "./src/oauth/index.ts",
+      "types": "./dist/oauth/index.d.ts",
+      "import": "./dist/oauth/index.js"
+    },
+    "./testing": {
+      "source": "./src/testing/index.ts",
+      "types": "./dist/testing/index.d.ts",
+      "import": "./dist/testing/index.js"
+    }
+  },
+  "dependencies": {
+    "@wyrm/schema": "0.6.0",
+    "cross-spawn": "7.1.2"
+  },
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "private": true
+}
