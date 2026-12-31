@@ -3535,7 +3535,12 @@ document.onclick = async (e) => {
           const selected = w.id
           const params = {}
           for (const [k, v] of Object.entries(p))
-            if (k.startsWith('param:') && String(v).trim()) params[k.slice(6)] = String(v).trim()
+            if (k.startsWith('param:') && String(v).trim()) {
+              const key = k.slice(6)
+              const el = modal.querySelector('[name="param:' + CSS.escape(key) + '"]')
+              // Preserve numeric params as numbers; nodes expect typed values.
+              params[key] = el?.type === 'number' ? Number(v) : String(v).trim()
+            }
           history = null
           workflow = selected
           modal.close()

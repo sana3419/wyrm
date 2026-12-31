@@ -444,9 +444,9 @@ export function workflowStore(home, registry = { nodes: new Map() }) {
           check(handler, '未注册的节点类型 ' + node.kind)
           if (node.kind === 'stats')
             check(inputs.length && inputs.every(Array.isArray), '统计节点须连接文件扫描节点')
-          signal.throwIfAborted()
+          stop.throwIfAborted()
           const result = await handler(inputs, node, stop, ctx)
-          signal.throwIfAborted()
+          stop.throwIfAborted()
           if (
             result &&
             typeof result === 'object' &&
@@ -472,9 +472,12 @@ export function workflowStore(home, registry = { nodes: new Map() }) {
           node.finishedAt = Date.now()
           return
         } catch (e) {
-          if (signal.aborted) {
+          // Node-level stop includes the per-node timeout: a timed-out node is
+          // cancelled (its spawned subagents aborted via stop), never retried
+          // alongside a still-running old attempt.
+          if (stop.aborted) {
             node.status = 'cancelled'
-            node.output = '已停止'
+            node.output = timeout?.aborted && !signal.aborted ? '节点超时，已取消子任务' : '已停止'
             node.finishedAt = Date.now()
             return
           }
@@ -488,14 +491,14 @@ export function workflowStore(home, registry = { nodes: new Map() }) {
             try {
               await new Promise((resolve, reject) => {
                 const timer = setTimeout(() => {
-                  signal.removeEventListener('abort', onAbort)
+                  stop.removeEventListener('abort', onAbort)
                   resolve()
                 }, Math.min(500 * 2 ** (attempt - 1), 8000))
                 const onAbort = () => {
                   clearTimeout(timer)
-                  reject(signal.reason)
+                  reject(stop.reason)
                 }
-                signal.addEventListener('abort', onAbort, { once: true })
+                stop.addEventListener('abort', onAbort, { once: true })
               })
               continue
             } catch {

@@ -724,7 +724,8 @@ function bindings(s, job) {
     onEvent: (e) => projectEvent(s, job, e),
   }
 }
-function localRuntime(s, job) {
+function localRuntime(s, job, cwdOverride) {
+  const cwd = cwdOverride || s.cwd
   const manager =
     s.file && fs.existsSync(s.file)
       ? SessionManager.open(s.file, path.dirname(s.file))
@@ -742,7 +743,7 @@ function localRuntime(s, job) {
     sessionId: s.id,
     parentAgent: s.parentAgent,
     home,
-    cwd: s.cwd,
+    cwd,
     policy: opts.config,
     ask: opts.ask,
     scheduler: jobs,
@@ -761,7 +762,7 @@ function localRuntime(s, job) {
           const { writable, mode } = childExecution(info.permission, parentMode, info.web)
           const childS = {
             id: info.id,
-            cwd: s.cwd,
+            cwd,
             model: s.model,
             parentAgent: s.id,
             plan: [],
@@ -2040,7 +2041,11 @@ async function action(p) {
           jobs.set(s.id, job)
           emitRunState('run_started', s, turnStart)
           try {
-            const runtime = localRuntime(s, job)
+            // Bind resume to the run's ORIGINAL working directory, not the
+            // session's current cwd, so switching projects cannot execute the
+            // continued run (and its subagents) in the wrong directory.
+            const prior = store.history(p.run)
+            const runtime = localRuntime(s, job, prior?.cwd)
             try {
               return (await runtime.resume(p.run, controller.signal)).id
             } finally {

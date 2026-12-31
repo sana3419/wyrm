@@ -34,7 +34,7 @@ export default async function ({ inputs }, signal, ctx) {
     }
     return r.value
   })
-  const ok = results.filter((r) => !r.error).length
+  const ok = results.filter((r) => !r.error && !r.parseFailed).length
   if (ok === 0) throw Error('全部子问题检索失败')
   if (ok / total < 0.6)
     throw Error('检索成功率不足 60%（' + ok + '/' + total + '），中止以免产出片面报告')

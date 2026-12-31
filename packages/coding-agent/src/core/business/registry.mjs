@@ -16,6 +16,7 @@ function subprocess(dir, m, payload, signal) {
     const out = [],
       err = []
     let outLen = 0
+    let errLen = 0
     child.on('error', reject)
     child.stdin.on('error', reject)
     child.stdout.on('data', (b) => {
@@ -23,7 +24,12 @@ function subprocess(dir, m, payload, signal) {
       outLen += b.length
       if (outLen > 2000000) child.kill('SIGKILL')
     })
-    child.stderr.on('data', (b) => err.push(b))
+    child.stderr.on('data', (b) => {
+      // Bound stderr accumulation so a flood of concurrent errors cannot grow
+      // memory without limit; keep the tail for the error message.
+      errLen += b.length
+      if (errLen <= 65536) err.push(b)
+    })
     child.once('close', (code) => {
       const output = Buffer.concat(out).toString('utf8')
       const error = Buffer.concat(err).toString('utf8').slice(-4096)
