@@ -88,9 +88,16 @@ if (!state) {
     state.sessions.push(demo, blank(cwd))
     state.projects.unshift({ cwd: demo.cwd, name: 'orbit-web', sample: true })
   }
+  // Persist the lost-data guard so a later restart with an empty state still
+  // skips history pruning until the user restores data (cross-restart protection).
+  if (recoveryNotice?.kind === 'lost') state.recoveryPending = { kind: 'lost', kept: recoveryNotice.kept, at: Date.now() }
   save(file, state)
 }
 const { sessions, config, projects } = state
+if (state.recoveryPending) {
+  if (sessions.length) { delete state.recoveryPending; save(file, state) }
+  else recoveryNotice = { kind: state.recoveryPending.kind, kept: state.recoveryPending.kept, text: '历史数据曾损坏，当前仍以空状态运行。损坏原件保留在 ' + state.recoveryPending.kept + '；恢复会话数据后此保护自动解除。' }
+}
 state.sections ||= []
 state.ui ||= { groupBy: 'workspace', sortBy: 'activity', showTime: false, showModel: false, showBranch: false, showStatus: true, showArchived: false, showEmpty: false }
 state.settings ||= { outputStyle: '', concurrency: 0, maxDepth: 3, autoTitle: true, defaultModel: '', defaultThinking: 'medium', notifications: { completion: true, approval: true, failure: true } }
@@ -1942,9 +1949,19 @@ async function action(p) {
         case 'fork':
           return createConversationBranch(s, p.mode, p.title).id
         case 'edit_message': {
-          check(typeof p.text === 'string' && p.text.trim(), '请输入修改后的消息')
+          const text = typeof p.text === 'string' ? p.text.trim() : ''
+          check(text, '请输入修改后的消息')
+          check(!jobs.has(s.id) && !runQueue.get(s.id)?.length, '请等待当前任务完成')
+          check(s.messages.some((m) => m.role === 'user' && !m.steering && m.id === p.messageId), '原消息已不存在')
+          // Pre-flight BEFORE truncating history: the re-send must be able to
+          // start, otherwise a deleted/invalid model would leave the original
+          // conversation already cut. Local slash commands run offline.
+          if (!text.startsWith('/')) {
+            check(s.model, '尚未连接模型，无法重新发送；原对话未改动。请先选择模型。')
+            check(backend.models.some((m) => m.key === s.model), '当前模型已失效，无法重新发送；原对话未改动。请先重选模型。')
+          }
           rewind(s, { messageId: p.messageId, mode: 'conversation' })
-          void run(s, p.text.trim())
+          void run(s, text)
           return s.id
         }
         case 'fork_at': {
