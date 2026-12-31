@@ -1558,10 +1558,10 @@ select {
   flex: none;
 }
 .child.in_progress {
-  border-color: #c9bef5;
+  border-color: color-mix(in srgb, var(--accent) 50%, var(--rule));
 }
 .child.failed {
-  border-color: #f0abb7;
+  border-color: color-mix(in srgb, #d64545 40%, var(--rule));
 }
 .child.cancelled,
 .child.skipped {
@@ -1601,7 +1601,7 @@ select {
   background: var(--bg);
 }
 .source-card.doubtful {
-  border-color: #eccf9a;
+  border-color: color-mix(in srgb, #e9a348 45%, var(--rule));
   background: color-mix(in srgb, #e9a348 9%, var(--surface));
 }
 .src-num {

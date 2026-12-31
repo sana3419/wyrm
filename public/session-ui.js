@@ -41,6 +41,7 @@ function placeMenu(panel, anchor, side = false) {
   panel.style.transformOrigin = rise ? 'bottom left' : 'top left'
 }
 function openMenu(items, anchor, kind = '') {
+  if (typeof closeContextPopover === 'function') closeContextPopover()
   const trigger = anchor.nodeType ? anchor : null
   const toggle = trigger && activeMenu?.trigger === trigger
   closeMenu()
