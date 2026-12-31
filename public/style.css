@@ -2697,3 +2697,10 @@ button.danger:hover { background: #da383814 }
 #modal:has(#restore-mode) .submit { margin-top: 20px }
 #modal:has(#restore-mode) #problem:not(:empty) { color: #bb3541 }
 :root[data-theme="dark"] #modal:has(#restore-mode) #problem:not(:empty) { color: #ffa2aa }
+
+/* 分支层级：分支收进所属主对话下，可展开折叠 */
+.branch-children { margin-left: 13px; border-left: 1px solid var(--line); padding-left: 5px; }
+.branch-toggle-row { display: flex; padding: 1px 0 1px 8px; }
+.branch-toggle { display: inline-flex; align-items: center; gap: 4px; background: none; border: 0; color: var(--muted); font-size: 11px; cursor: pointer; padding: 2px 4px; }
+.branch-toggle:hover { color: var(--ink); }
+.branch-toggle svg { width: 13px; height: 13px; }

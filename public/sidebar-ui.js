@@ -39,10 +39,32 @@ function sidebarGroups(list) {
     const root = p.parentRoot || p.cwd
     let g = groups.find((x) => x.cwd === root)
     if (!g) { g = { cwd: root, name: p.name, items: [] }; groups.push(g) }
-    g.items.push(...list.filter((s) => (projects.get(s.cwd)?.parentRoot || s.cwd) === root))
+    g.items.push(...list.filter((s) => (projects.get(s.cwd)?.parentRoot || s.cwd) === root && !g.items.includes(s)))
   }
   for (const s of list) if (!groups.some((g) => g.items.includes(s))) groups.push({ cwd: s.cwd, name: s.title, items: [s] })
   return groups.filter((g) => g.items.length || data.ui?.showEmpty).map((g) => [g.name, sidebarSorted(g.items), g.cwd])
+}
+function sessionTree(list) {
+  const ids = new Set(list.map((s) => s.id))
+  const kids = new Map()
+  for (const s of list) if (s.parent && ids.has(s.parent)) {
+    if (!kids.has(s.parent)) kids.set(s.parent, [])
+    kids.get(s.parent).push(s)
+  }
+  const roots = list.filter((s) => !(s.parent && ids.has(s.parent)))
+  const walk = (s, depth) => {
+    const children = sidebarSorted(kids.get(s.id) || [])
+    const foldKey = 'br:' + s.id
+    const collapsed = folded.has(foldKey)
+    let html = sessionRow(s)
+    if (children.length) {
+      html += '<div class="branch-toggle-row" style="--depth:' + depth + '">' +
+        btn('fold', icon(collapsed ? 'chevron-right' : 'chevron-down') + '<small>' + children.length + ' 个分支</small>', 'branch-toggle', foldKey) + '</div>'
+      if (!collapsed) html += '<div class="branch-children">' + children.map((c) => walk(c, depth + 1)).join('') + '</div>'
+    }
+    return html
+  }
+  return roots.map((r) => walk(r, 0)).join('')
 }
 function renderSidebar() {
   const ui = data.ui || {}
@@ -83,7 +105,7 @@ function renderSidebar() {
             btn('fold', icon(folded.has(foldedKey) ? 'chevron-right' : 'chevron-down') + icon('folder-closed') + '<span class="grow ellipsis">' + esc(name) + '</span>', 'workspace-label', foldedKey) +
             (cwd ? ib('workspacemenu', 'more', '工作区菜单', cwd, 'tiny') : '') +
           '</div>' +
-          (folded.has(foldedKey) ? '' : list.map(sessionRow).join('')) +
+          (folded.has(foldedKey) ? '' : sessionTree(list)) +
           '</div>'
       }).join('') +
       (archived.length ? '<div class="row sectionLabel archivedToggle">' + btn('archived', icon('archive') + (showArchived ? '隐藏归档' : '已归档 ' + archived.length), 'nav') + '</div>' + (showArchived ? sessionGroup('已归档', archived) : '') : '') +
