@@ -1122,9 +1122,13 @@ export class AgentSession {
      * Remove all listeners and disconnect from agent.
      * Call this when completely done with the session.
      */
-    dispose() {
+    dispose(endSession = false) {
         this.runtime.dispose();
-        void this.runtime.runHooks("session_end", { sessionId: this.sessionId });
+        // session_end is a genuine session lifecycle event, not a per-turn
+        // resource release. Transient agents (workbench opens one per turn /
+        // compaction) dispose without it; only an explicit end fires the hook.
+        if (endSession)
+            void this.runtime.runHooks("session_end", { sessionId: this.sessionId });
         // Extensions (notably MCP) only release their connections and stdio
         // subprocesses on session_shutdown; invalidate() alone leaks them.
         if (this._extensionRunner) {

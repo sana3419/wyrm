@@ -65,11 +65,14 @@ export function registry(home) {
       try {
         if (!fs.statSync(folder).isDirectory()) continue
         const m = load(path.join(folder, 'manifest.json'))
-        if (!m || m.enabled !== true) continue
+        if (!m) continue
         // Search/fetch are built into the base now; legacy extension copies are
         // ignored so they can neither shadow nor duplicate the built-in tools.
         if (['web-search', 'web-fetch'].includes(m.id) || ['web_search', 'web_fetch'].includes(m.key)) continue
         check(/^[\w.-]+$/.test(m.id) && m.kind, '扩展清单无效')
+        // Disabled extensions stay listed (so they can be re-enabled) but register
+        // no nodes/tools/hooks.
+        if (m.enabled === false) { entries.push({ id: m.id, kind: m.kind, key: m.key || m.id, enabled: false }); continue }
         if (m.kind === 'mcp') servers[m.id] = { exposure: 'direct', ...m.server }
         else if (m.kind === 'hook') {
           check(Array.isArray(m.events) && m.events.length, 'Hook 必须声明 events')
@@ -122,7 +125,7 @@ export function registry(home) {
             if (m.kind === 'tool') tools.set(key, { ...m, ...def })
           }
         }
-        entries.push({ id: m.id, kind: m.kind, key: m.key || m.id })
+        entries.push({ id: m.id, kind: m.kind, key: m.key || m.id, enabled: true })
       } catch (e) {
         entries.push({ id: name, error: e.message })
       }

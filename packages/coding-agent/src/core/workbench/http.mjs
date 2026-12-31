@@ -24,6 +24,7 @@ import {
   fork,
   workflowStore,
   loadHooks,
+  runHooks,
   childExecution,
 } from '@wyrm/agent-core/runtime'
 import { engine, branchSession, branchBefore, prepareConversationRewind, turnCheckpoint, createReadTool, extract, SessionManager, localPlan, executeChildTask } from './engine.mjs'
@@ -1003,7 +1004,7 @@ async function execute(s, id, filter, signal, params = {}) {
 }
 const GLOBAL_ACTIONS = new Set([
   'settings', 'configure', 'project', 'folder_list', 'new', 'create_and_prompt', 'search_sessions', 'read_hooks', 'hooks',
-  'refresh', 'skill', 'mcp', 'test_mcp', 'workflow', 'read_skill', 'save_skill', 'search',
+  'refresh', 'skill', 'mcp', 'test_mcp', 'workflow', 'read_skill', 'save_skill', 'search', 'mcp_delete',
   'list_files', 'preview_file', 'attach_file', 'git_changes', 'list_artifacts',
   'ui_settings', 'section_create', 'section_update', 'section_delete', 'project_rename', 'project_remove', 'reorder_sessions',
   'git_branches', 'git_create_branch', 'provider_list', 'provider_save', 'provider_delete', 'provider_models', 'provider_test',
@@ -1713,6 +1714,7 @@ async function action(p) {
       }
       releaseSessionResources(real)
       purgeSessionData(real)
+      void runHooks(hooksConfig, 'session_end', { sessionId: real.id })
       changed('session_purged', real.id)
       return { purged: true, branches: branches.length, branchHandling: p.branchHandling === 'delete' ? 'delete' : 'promote' }
     }
@@ -1969,6 +1971,18 @@ async function action(p) {
       mcpStatus.set(p.name, 'registered')
       changed('catalog_updated', s.id)
       break
+    }
+    case 'mcp_delete': {
+      check(/^[a-zA-Z0-9_-]+$/.test(p.name), '服务名称无效')
+      const dir = path.join(home, 'extensions', p.name)
+      const manifest = load(path.join(dir, 'manifest.json'), null)
+      check(manifest?.kind === 'mcp', 'MCP 服务不存在')
+      fs.rmSync(dir, { recursive: true, force: true })
+      plugins.discover()
+      catalog = resourceCatalog(home, plugins)
+      mcpStatus.delete(p.name)
+      changed('catalog_updated', s.id)
+      return { ok: true }
     }
     default: {
       // Only same-session prompts and workflow runs stay mutually exclusive;

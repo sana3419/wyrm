@@ -1346,6 +1346,7 @@ function resourcePanel() {
             '</p>'
           : '') +
         '<p class="hint">注册信息不代表当前连接状态。</p>' +
+        btn('deletemcp', icon('trash-2') + '删除服务器', 'outline wide danger', item.name) +
         btn('chat', icon('messages-square') + '返回会话', 'outline wide')) +
     '</div><div class="section resource-panel"><h3>' +
     icon('folder') +
@@ -3440,6 +3441,14 @@ document.onclick = async (e) => {
       render()
       break
     }
+    case 'deletemcp':
+      show('删除 MCP 服务器？', '<p>将删除「' + esc(v) + '」的配置。已注册的工具随之移除，不影响其他服务。</p>', '删除', async () => {
+        await api('mcp_delete', { name: v })
+        selection.mcp = ''
+        render()
+        toast('已删除 MCP 服务器')
+      })
+      break
     case 'plus':
       openMenu([
         { label: '读取工作区文件', icon: 'file-text', action: 'insert', value: '/read ' },
