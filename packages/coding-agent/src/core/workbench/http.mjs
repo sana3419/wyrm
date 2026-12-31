@@ -1015,7 +1015,7 @@ const SERVER_ACTIONS = new Set([
   ...GLOBAL_ACTIONS,
   'git_checkout', 'session_cwd', 'create_worktree', 'cleanup_worktree', 'stop', 'cancel_queued', 'allow', 'steer',
   'mark_read', 'compact', 'context_usage', 'terminal_open', 'terminal_input', 'terminal_resize', 'terminal_close', 'terminal_read', 'terminal_list',
-  'list_peers', 'send_message', 'mail_seen', 'rewind_preview', 'rewind', 'export_session', 'approve_plan', 'reject_plan',
+  'list_peers', 'send_message', 'mail_seen', 'rewind_preview', 'rewind', 'export_session', 'approve_plan', 'reject_plan', 'child_log',
   'session_settings', 'pin', 'archive', 'delete_session', 'trash_session', 'restore_session', 'purge_session', 'clear_session',
   'move_session', 'history', 'start_child', 'prompt', 'plan', 'rename', 'fork', 'edit_message', 'fork_at', 'model', 'run', 'resume',
 ])
@@ -1495,6 +1495,18 @@ async function action(p) {
     }
     case 'list_peers':
       return mailbox.peers(s.id)
+    case 'child_log': {
+      const child = s.children.find((c) => c.id === p.child)
+      check(child, '子代理不存在')
+      // Full log lives in the run directory for workflow children; manual
+      // children keep the (bounded) in-memory log.
+      if (child.runId) {
+        const file = path.join(home, 'runs', child.runId, 'children', child.id + '.log')
+        if (/^[a-f0-9-]{36}$/.test(child.runId) && fs.existsSync(file))
+          return { log: fs.readFileSync(file, 'utf8'), full: true }
+      }
+      return { log: child.log || '', full: !child.runId }
+    }
     case 'send_message':
       return mailbox.send(s.id, p.to, p.text, { requestReply: p.requestReply === true })
     case 'mail_seen':

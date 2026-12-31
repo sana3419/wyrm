@@ -1013,7 +1013,7 @@ function childTree() {
         badgeOf(c) +
         (c.usage?.totalTokens ? '<small class="usage">' + c.usage.totalTokens + ' tok</small>' : '') +
         '<small>' +
-        esc(label[c.status] || c.status) +
+        esc(label[c.status] || c.status) + ' · ' + esc(permissionNames[c.permission] || c.permission || '只读') +
         '</small>',
       'child ' + c.status,
       c.id,
@@ -2110,11 +2110,12 @@ function sessionConfig() {
 function planStepsFromText(text) {
   const lines = String(text || '').split('\n').map((x) => x.trim()).filter(Boolean)
   const used = new Set()
-  return lines.map((title, index) => {
-    let old = s.plan[index] && !used.has(s.plan[index].id) ? s.plan[index] : null
-    if (!old) old = s.plan.find((x) => x.title === title && !used.has(x.id)) || null
-    if (old) used.add(old.id)
-    return old ? { ...old, title } : { title, status: 'pending', id: crypto.randomUUID() }
+  // Match by stable title, never array position: inserting/reordering steps must
+  // not inherit another step's status/ID/subagent binding.
+  return lines.map((title) => {
+    const old = s.plan.find((x) => x.title === title && !used.has(x.id)) || null
+    if (old) { used.add(old.id); return { ...old, title } }
+    return { title, status: 'pending', id: crypto.randomUUID() }
   })
 }
 function settings(tab) {
@@ -2862,8 +2863,16 @@ document.onclick = async (e) => {
           '">' +
           esc(c.log || '等待结果…') +
           '</pre>' +
+          (c.runId ? btn('fulllog', '加载完整日志', 'outline', v) : '') +
           (c.status === 'in_progress' ? btn('stop', '停止子代理', 'outline', v) : ''),
       )
+      break
+    }
+    case 'fulllog': {
+      const res = await api('child_log', { child: v })
+      const pre = modal.querySelector('[data-log="' + CSS.escape(v) + '"]')
+      if (pre) pre.textContent = res.log || '（空）'
+      toast(res.full ? '已加载完整日志' : '完整日志暂不可用')
       break
     }
     case 'forkturn': {
