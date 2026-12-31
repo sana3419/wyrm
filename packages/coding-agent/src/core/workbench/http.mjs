@@ -94,6 +94,7 @@ state.sections ||= []
 state.ui ||= { groupBy: 'workspace', sortBy: 'activity', showTime: false, showModel: false, showBranch: false, showStatus: true, showArchived: false, showEmpty: false }
 state.settings ||= { outputStyle: '', concurrency: 0, maxDepth: 3, autoTitle: true, defaultModel: '', defaultThinking: 'medium', notifications: { completion: true, approval: true, failure: true } }
 state.workspacePreferences ||= {}
+store.setDefaultRetry(Number(state.settings.retry ?? 2))
 for (const s of sessions) {
   if (s.parent) s.rootId ??= conversationRoot(s, sessions)
   s.createdAt ??= s.updated || Date.now()
@@ -119,6 +120,21 @@ for (const s of sessions) {
       m.turnId = turnId
     } else if (turnId) m.turnId ||= turnId
   }
+  // Restart recovery: nothing is actually running yet. Persisted in_progress
+  // records become interrupted history — never auto-replayed, never stuck busy.
+  for (const c of s.children || []) {
+    if (c.status === 'in_progress') {
+      c.status = 'interrupted'
+      c.finishedAt ??= Date.now()
+      c.log = (c.log || '') + '\n[应用重启，任务已中断]'
+    }
+  }
+  for (const m of s.messages || []) {
+    for (const t of m.tools || []) {
+      if (!t.done) Object.assign(t, { done: true, error: true, output: (t.output || '') + '\n[应用重启，执行已中断]' })
+    }
+  }
+  if (s.lastRun?.status === 'in_progress') s.lastRun.status = 'interrupted'
 }
 const touchActivity = (s) => {
   s.activityAt = Date.now()
@@ -180,11 +196,13 @@ function recoverInterrupted() {
   }
 }
 recoverInterrupted()
-// Default: unbounded fan-out. WYRM_MAX_CONCURRENCY sets a soft FIFO cap;
-// WYRM_MAX_DEPTH bounds subagent recursion (breadth stays free).
-const jobs = new Scheduler(Number(process.env.WYRM_MAX_CONCURRENCY || 0), {
-    maxDepth: Number(process.env.WYRM_MAX_DEPTH || 3),
-  }),
+// Concurrency/depth: explicit env vars override saved user settings, which
+// override defaults (0 = unbounded fan-out, depth 3). Saved values must survive
+// restarts instead of silently falling back to env-only configuration.
+const jobs = new Scheduler(
+    Number(process.env.WYRM_MAX_CONCURRENCY || 0) || Number(state.settings.concurrency) || 0,
+    { maxDepth: Number(process.env.WYRM_MAX_DEPTH || 0) || Number(state.settings.maxDepth) || 3 },
+  ),
   approvals = new Map(),
   clients = new Set()
 const mailbox = createMailbox(sessions, jobs, changed, wakeSession)
@@ -198,7 +216,14 @@ function wakeSession(target) {
     .catch((e) => console.error('唤醒会话失败:', e.message))
   return true
 }
-const terminals = new TerminalManager()
+function terminalList() {
+  return [...terminals.terminals.values()].map((t) => ({ terminalId: t.id, sessionId: t.sessionId, cwd: t.cwd, cols: t.cols, rows: t.rows }))
+}
+// Lightweight lifecycle delta — no full snapshot for terminal exits/opens.
+function emitTerminals(sessionId) {
+  emit('terminal_updated', sessionId, { terminals: terminalList() })
+}
+const terminals = new TerminalManager(emitTerminals)
 process.on('exit', () => terminals.closeAll())
 process.on('SIGTERM', () => {
   terminals.closeAll()
@@ -253,7 +278,7 @@ function snapshot() {
     executing: [...jobs].filter(([, job]) => job.tools?.size || job.workflow).map(([id]) => id),
     pending: [...approvals.values()].map((x) => x.view),
     queues: [...runQueue].map(([sessionId, q]) => ({ sessionId, count: q.length, items: queueItems(q) })),
-    terminals: [...terminals.terminals.values()].map((t) => ({ terminalId: t.id, sessionId: t.sessionId, cwd: t.cwd, cols: t.cols, rows: t.rows })),
+    terminals: terminalList(),
     skills: catalog.skills.map((item) => item.name),
     servers: catalog.mcp.map((item) => item.name),
     catalog: { ...catalog, mcp: catalog.mcp.map((item) => ({ ...item, status: mcpStatus.get(item.name) || 'registered' })) },
@@ -417,7 +442,28 @@ function updatePlan(s, steps, expectedRevision) {
 function gitOutput(cwd, args) {
   return execFileSync('git', args, { cwd, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 }).trim()
 }
+function gitRootOf(cwd) {
+  try {
+    return fs.realpathSync(gitOutput(cwd, ['rev-parse', '--show-toplevel']))
+  } catch {
+    return null
+  }
+}
+// Shared-worktree occupancy: different subdirectories can belong to the same
+// Git worktree, so compare resolved repository roots, not cwd strings. Reads
+// and views are never blocked — only branch switches and worktree mutations.
+function assertGitIdle(cwd, exceptId) {
+  const root = gitRootOf(cwd)
+  if (!root) return
+  for (const other of sessions) {
+    if (other.id === exceptId || !jobs.has(other.id)) continue
+    if (gitRootOf(other.cwd) === root)
+      throw Error('同一 Git 工作目录中还有会话正在执行任务，暂时不能切换分支或变更工作目录')
+  }
+}
+const protectedBranches = () => state.settings.protectedBranches || ['main', 'master']
 function setupWorktree(s, requestedBranch) {
+  assertGitIdle(s.cwd, s.id)
   const root = fs.realpathSync(gitOutput(s.cwd, ['rev-parse', '--show-toplevel']))
   const baseCommit = gitOutput(root, ['rev-parse', 'HEAD'])
   const id = s.id.replace(/[^a-z0-9-]/gi, '').slice(0, 12)
@@ -442,13 +488,22 @@ function cleanupWorktree(s) {
   const w = s.worktree
   check(w?.creatorSessionId === s.id, '只能清理当前会话创建的工作目录')
   check(!sessions.some((x) => x.id !== s.id && x.cwd === w.path), '其他会话仍在使用该目录')
+  assertGitIdle(w.path, s.id)
   check(!gitOutput(w.path, ['status', '--porcelain']), '工作目录有未提交变更，拒绝清理')
   gitOutput(w.root, ['worktree', 'remove', w.path])
-  try {
-    gitOutput(w.root, ['branch', '-d', w.branch])
-  } catch {}
+  // Protected branches are never deleted by Wyrm; switching/viewing stays free.
+  if (!protectedBranches().includes(w.branch)) {
+    try {
+      gitOutput(w.root, ['branch', '-d', w.branch])
+    } catch {}
+  }
   s.cwd = w.root
   delete s.worktree
+  // Drop the stale worktree project entry when no session references it anymore.
+  if (!sessions.some((x) => x.cwd === w.path)) {
+    const i = projects.findIndex((p) => p.cwd === w.path)
+    if (i >= 0) projects.splice(i, 1)
+  }
   changed('session_updated', s.id, { cwd: s.cwd, worktree: null })
   return { ok: true }
 }
@@ -1083,6 +1138,7 @@ async function action(p) {
       const cwd = fs.realpathSync(p.cwd || s.cwd)
       const name = String(p.name || '').trim()
       check(/^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,80}$/.test(name), '分支名无效')
+      assertGitIdle(cwd, p.id)
       gitOutput(cwd, ['checkout', '-b', name])
       return { current: name }
     }
@@ -1090,6 +1146,7 @@ async function action(p) {
       check(real && !jobs.has(real.id), '运行中的会话不能切换分支')
       const name = String(p.name || '').trim()
       check(/^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,80}$/.test(name), '分支名无效')
+      assertGitIdle(real.cwd, real.id)
       gitOutput(real.cwd, ['checkout', name])
       changed('session_updated', real.id, { cwd: real.cwd })
       return { current: name }
@@ -1145,6 +1202,10 @@ async function action(p) {
     }
     case 'provider_delete': {
       const result = await backend.deleteProvider(p.id)
+      // A deleted provider must not leave the default model pointing at a key
+      // that can no longer load; existing sessions keep their reference and
+      // surface "请选择已配置的模型" honestly when run.
+      if (state.settings.defaultModel?.split('/')[0] === p.id) state.settings.defaultModel = ''
       changed('providers_updated')
       return result
     }
@@ -1171,7 +1232,7 @@ async function action(p) {
       if (p.independent) setupWorktree(item, p.branch)
       else if (p.branch) {
         check(/^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,80}$/.test(p.branch), '分支名无效')
-        check(!sessions.some((x) => x.cwd === cwd && jobs.has(x.id)), '当前目录有正在执行的任务，暂时不能切换分支')
+        assertGitIdle(cwd, null)
         gitOutput(cwd, p.createBranch ? ['switch', '-c', p.branch] : ['switch', '--no-guess', p.branch])
       }
       if (!projects.some((x) => x.cwd === item.cwd)) projects.push({ name: item.cwd === scratchCwd ? '临时工作区' : path.basename(item.cwd), cwd: item.cwd, ...(item.worktree ? { parentRoot: item.worktree.root, worktree: true } : {}) })
@@ -1274,7 +1335,7 @@ async function action(p) {
     }
     case 'terminal_open': {
       const terminal = terminals.open(s.id, s.cwd, (terminalId, data) => emit('terminal_output', s.id, { terminalId, data }))
-      changed('terminal_updated', s.id)
+      emitTerminals(s.id)
       return terminal
     }
     case 'terminal_input': {
@@ -1287,7 +1348,7 @@ async function action(p) {
       return { ok: true }
     case 'terminal_close':
       terminals.close(p.terminalId, s.id)
-      changed('terminal_updated', s.id)
+      emitTerminals(s.id)
       return { ok: true }
     case 'terminal_read':
       return { output: terminals.read(p.terminalId, s.id, p.lines) }
@@ -1648,8 +1709,12 @@ async function action(p) {
       if (p.mode != null) check(permissionModes.includes(p.mode), '权限模式无效')
       const allowed = ['outputStyle', 'concurrency', 'maxDepth', 'autoTitle', 'notifications', 'retry', 'allow', 'deny', 'defaultWorktree', 'worktreeRoot', 'branchPrefix', 'protectedBranches', 'defaultModel', 'defaultThinking']
       for (const key of allowed) if (Object.hasOwn(p, key)) state.settings[key] = p[key]
-      if (Object.hasOwn(p, 'concurrency')) jobs.limit = Number(p.concurrency) > 0 ? Number(p.concurrency) : Infinity
+      if (Object.hasOwn(p, 'concurrency')) {
+        jobs.limit = Number(p.concurrency) > 0 ? Number(p.concurrency) : Infinity
+        jobs.pump() // Raising the cap must wake queued reservations immediately.
+      }
       if (Object.hasOwn(p, 'maxDepth')) jobs.maxDepth = Number(p.maxDepth) > 0 ? Number(p.maxDepth) : 3
+      if (Object.hasOwn(p, 'retry')) store.setDefaultRetry(Number(p.retry))
       if (p.mode) config.mode = p.mode
       if (p.write != null) config.write = !!p.write
       if (p.shell != null) config.shell = !!p.shell

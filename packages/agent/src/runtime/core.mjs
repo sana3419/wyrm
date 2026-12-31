@@ -158,6 +158,10 @@ export function order(w) {
 }
 export function workflowStore(home, registry = { nodes: new Map() }) {
   fs.mkdirSync(home, { recursive: true, mode: 0o700 })
+  // Workspace-level retry default; an explicit node.retry always wins. The
+  // resolved value is frozen into each run so history shows what actually ran.
+  let defaultRetry = 0
+  const setDefaultRetry = (n) => { defaultRetry = Number.isFinite(n) && n >= 0 ? Math.min(5, Math.floor(n)) : 0 }
   const db = new DatabaseSync(path.join(home, 'workflows.sqlite'))
   db.exec(
     'PRAGMA busy_timeout=3000; CREATE TABLE IF NOT EXISTS templates (id TEXT PRIMARY KEY, text TEXT, body TEXT); CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)',
@@ -275,7 +279,7 @@ export function workflowStore(home, registry = { nodes: new Map() }) {
       created: Date.now(),
       cwd,
       params,
-      nodes: order(w).map((n) => ({ ...n, status: 'pending' })),
+      nodes: order(w).map((n) => ({ ...n, retry: n.retry ?? defaultRetry, status: 'pending' })),
       status: 'in_progress',
     }
     save(path.join(runFile(run.id), 'workflow.snapshot.json'), w)
@@ -422,7 +426,7 @@ export function workflowStore(home, registry = { nodes: new Map() }) {
       return ctx
     }
     const dispatch = async (node) => {
-      const attempts = Math.max(1, Math.min(5, (node.retry ?? 0) + 1))
+      const attempts = Math.max(1, Math.min(5, (node.retry ?? defaultRetry) + 1))
       node.startedAt = Date.now()
       for (let attempt = 1; attempt <= attempts; attempt++) {
         node.attempt = attempt
@@ -612,5 +616,5 @@ export function workflowStore(home, registry = { nodes: new Map() }) {
     ;(run.params.steering ??= []).push(String(text))
     return true
   }
-  return { search, refresh, create, get, begin, history, execute, resume, steer, close: () => db.close() }
+  return { search, refresh, create, get, begin, history, execute, resume, steer, setDefaultRetry, close: () => db.close() }
 }

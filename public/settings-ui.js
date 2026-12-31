@@ -144,7 +144,7 @@ function settingsCategoryContent() {
     settingsRow('默认使用 Worktree', '<input type="checkbox" name="defaultWorktree" ' + (st.defaultWorktree ? 'checked' : '') + '>') +
     settingsRow('Worktree 存储位置', '<div class="row"><input aria-label="相对仓库根目录" name="worktreeRoot" value="' + esc(st.worktreeRoot || '.wyrm/worktrees') + '">' + ib('worktreedir', 'folder-open', '选择仓库内的文件夹') + '</div>') +
     settingsRow('Git 分支前缀', '<input name="branchPrefix" value="' + esc(st.branchPrefix || 'wyrm') + '">') +
-    settingsRow('保护分支', '<input name="protectedBranches" value="' + esc((st.protectedBranches || ['main', 'master']).join(', ')) + '">') +
+    settingsRow('保护分支', '<input name="protectedBranches" value="' + esc((st.protectedBranches || ['main', 'master']).join(', ')) + '">', '保护分支不会被 Wyrm 删除（清理 worktree 时保留分支）；切换与查看不受限制') +
     '<h3>最近工作区</h3>' + data.projects.map((p) => '<div class="provider-row"><div class="grow"><b>' + esc(p.name) + '</b><small>' + esc(p.cwd) + '</small></div>' + btn('copyworkspace', '复制路径', 'outline tiny', p.cwd) + '</div>').join('')
   if (settingsCategory === 'notifications') return '<h3>应用内通知</h3>' +
     settingsRow('任务完成', '<input type="checkbox" name="completion" ' + (st.notifications?.completion !== false ? 'checked' : '') + '>') +

@@ -1400,6 +1400,22 @@ function maybeMarkRead() {
   })
 }
 window.addEventListener('focus', maybeMarkRead)
+// Approval notifications: once per pending request, never for the session the
+// user is already looking at (its approval card is on screen).
+const notifiedApprovals = new Set()
+function notifyApprovals() {
+  if (!data || data.settings?.notifications?.approval === false) return
+  const live = new Set()
+  for (const a of data.pending || []) {
+    live.add(a.id)
+    if (!notifiedApprovals.has(a.id) && a.session !== id) {
+      notifiedApprovals.add(a.id)
+      const t = data.sessions.find((x) => x.id === a.session)
+      toast('「' + (t?.title || '会话') + '」等待审批：' + a.name)
+    }
+  }
+  for (const k of notifiedApprovals) if (!live.has(k)) notifiedApprovals.delete(k)
+}
 async function loadGitInfo() {
   if (!s || gitCwd === s.cwd || s.cwd === data.scratchCwd) return
   const cwd = gitCwd = s.cwd
@@ -1741,6 +1757,24 @@ function patch({ type, sessionId, payload: p }) {
     terminalPatch(p)
     return
   }
+  if (type === 'terminal_updated') {
+    data.terminals = p.terminals
+    if (target === s && panelMode === 'terminal' && !draft) {
+      const tabs = p.terminals.filter((t) => t.sessionId === id)
+      if (terminalId && !tabs.some((t) => t.terminalId === terminalId)) {
+        // Current terminal died: fall back to another live one and restore its
+        // history; never keep typing into an exited shell.
+        terminalId = tabs[0]?.terminalId || ''
+        terminalBuffer = ''
+        if (terminalId) {
+          void api('terminal_read', { terminalId, lines: 500 })
+            .then((r) => { terminalBuffer = r.output; if (panelMode === 'terminal') void loadInspectorPanel() })
+            .catch(() => {})
+        } else void loadInspectorPanel()
+      } else void loadInspectorPanel()
+    }
+    return
+  }
   if (type === 'plan_approval_updated') {
     const { cards, ...approval } = p
     target.planApproval = approval
@@ -1765,8 +1799,13 @@ function patch({ type, sessionId, payload: p }) {
       fileItems = null
       panelArtifacts = []
     }
-    if ((target.resultRevision || 0) > priorRevision && target !== s && data.settings?.notifications?.completion !== false)
-      toast('「' + target.title + '」有新结果')
+    if ((target.resultRevision || 0) > priorRevision && target !== s) {
+      // Failure and completion use their own switches; never report a failed
+      // task as a completed one.
+      const key = target.failed ? 'failure' : 'completion'
+      if (data.settings?.notifications?.[key] !== false)
+        toast('「' + target.title + '」' + (target.failed ? '执行失败' : '有新结果'))
+    }
     if (target === s) {
       if (p.preferences && Object.keys(p).length === 1 && mode === 'chat') {
         refreshModelControl()
@@ -1860,6 +1899,7 @@ events.onmessage = (e) => {
       'session_updated',
       'plan_approval_updated',
       'terminal_output',
+      'terminal_updated',
     ].includes(event.type) &&
     !event.payload.sessions
   ) {
@@ -1870,6 +1910,7 @@ events.onmessage = (e) => {
   const previousId = id
   const currentChanged = event.sessionId === id
   data = event.payload
+  notifyApprovals()
   if (activeMailbox) void updateContacts(activeMailbox)
   if (!draft && previousId && !data.sessions.some((x) => x.id === previousId && !x.deletedAt && (showArchived || !x.archivedAt))) {
     const next = sidebarSorted(data.sessions.filter((x) => !x.archivedAt && !x.deletedAt))[0]

@@ -440,7 +440,9 @@ async function loadChanges(box) {
     })
   } catch (error) {
     if (!valid()) return
-    out.innerHTML = info(error.message, 'git-branch')
+    // Non-Git directories and missing history are normal empty states, not errors.
+    const empty = /不在 Git 仓库|没有未提交|此范围内没有/.test(error.message)
+    out.innerHTML = info(empty ? '此目录不是 Git 仓库或暂无可显示的变更。' : error.message, empty ? 'folder' : 'git-branch')
     localIcons(out)
   }
 }
