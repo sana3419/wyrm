@@ -56,12 +56,8 @@ function sessionTree(list) {
     const children = sidebarSorted(kids.get(s.id) || [])
     const foldKey = 'br:' + s.id
     const collapsed = folded.has(foldKey)
-    let html = sessionRow(s)
-    if (children.length) {
-      html += '<div class="branch-toggle-row" style="--depth:' + depth + '">' +
-        btn('fold', icon(collapsed ? 'chevron-right' : 'chevron-down') + '<small>' + children.length + ' 个分支</small>', 'branch-toggle', foldKey) + '</div>'
-      if (!collapsed) html += '<div class="branch-children">' + children.map((c) => walk(c, depth + 1)).join('') + '</div>'
-    }
+    let html = sessionRow(s, children.length ? { collapsed, foldKey } : null)
+    if (children.length && !collapsed) html += '<div class="branch-children">' + children.map((c) => walk(c, depth + 1)).join('') + '</div>'
     return html
   }
   return roots.map((r) => walk(r, 0)).join('')
@@ -78,7 +74,7 @@ function renderSidebar() {
   const groups = sidebarGroups(workspaceList)
   const sectionHeader = (title, action, value, count) =>
     '<div class="row sectionLabel"><span class="grow">' + esc(title) + (count != null ? ' <small>' + count + '</small>' : '') + '</span>' +
-    (action ? ib(action, 'more', title + '菜单', value, 'tiny') : '') + '</div>'
+    (action ? ib(action, 'ellipsis', title + '菜单', value, 'tiny') : '') + '</div>'
   $('#sidebar').innerHTML =
     '<div class="brand">' + brand + ib('left', 'panel-left', '收起导航') + '</div>' +
     btn('new', icon('square-pen') + '新建会话<span class="key">⌘ K</span>', 'primary new') +
@@ -103,7 +99,7 @@ function renderSidebar() {
         return '<div class="workspace-group">' +
           '<div class="row sectionLabel">' +
             btn('fold', icon(folded.has(foldedKey) ? 'chevron-right' : 'chevron-down') + icon('folder-closed') + '<span class="grow ellipsis">' + esc(name) + '</span>', 'workspace-label', foldedKey) +
-            (cwd ? ib('workspacemenu', 'more', '工作区菜单', cwd, 'tiny') : '') +
+            (cwd ? ib('workspacemenu', 'ellipsis', '工作区菜单', cwd, 'tiny') : '') +
           '</div>' +
           (folded.has(foldedKey) ? '' : sessionTree(list)) +
           '</div>'

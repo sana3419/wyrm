@@ -252,7 +252,7 @@ async function switchTo(next) {
   closePanels()
   render()
 }
-function sessionRow(x) {
+function sessionRow(x, branch) {
   const pending = data.pending.some((p) => p.session === x.id)
   const status = data.ui?.showStatus === false ? 'idle' : pending || x.planApproval?.state === 'awaiting' ? 'waiting' : data.busy.includes(x.id) ? 'running' : x.failed ? 'failed' : (x.readRevision || 0) < (x.resultRevision || 0) ? 'unread' : 'idle'
   const statusIcon = status === 'waiting' ? '<b class="dot attention"></b>' : status === 'running' ? '<b class="dot"></b>' : status === 'failed' ? '<b class="dot error"></b>' : status === 'unread' ? '<b class="dot unread"></b>' : ''
@@ -269,7 +269,8 @@ function sessionRow(x) {
     x.id,
     x.title,
   )
-  return '<div class="session-row" data-session-id="' + esc(x.id) + '"' + ' draggable="true">' + main + ib('sessionmenu', 'ellipsis', '会话操作', x.id, 'session-menu-btn') + (meta.length ? '<small class="session-meta">' + esc(meta.join(' · ')) + '</small>' : '') + '</div>'
+  const chevron = branch ? btn('fold', icon(branch.collapsed ? 'chevron-right' : 'chevron-down'), 'branch-chevron', branch.foldKey) : ''
+  return '<div class="session-row" data-session-id="' + esc(x.id) + '"' + ' draggable="true">' + main + chevron + ib('sessionmenu', 'ellipsis', '会话操作', x.id, 'session-menu-btn') + (meta.length ? '<small class="session-meta">' + esc(meta.join(' · ')) + '</small>' : '') + '</div>'
 }
 function sessionGroup(title, list) {
   if (!list.length) return ''
@@ -819,6 +820,12 @@ function inspector() {
   localIcons($('#approval'))
   if (!draft && mode === 'chat' && panelMode !== 'overview') void loadInspectorPanel()
 }
+function loadChanges(box) {
+  const diffs = s.messages.map((m, i) => ({ m, i })).filter((x) => x.m.role === 'diff')
+  if (!diffs.length) { box.innerHTML = '<p class="hint">本会话暂无文件变更记录</p>'; return }
+  box.innerHTML = diffs.map(({ m, i }) => diff(m, i)).join('')
+  localIcons(box)
+}
 async function loadInspectorPanel() {
   const box = $('#inspector .panel-content')
   if (!box) return
@@ -828,10 +835,10 @@ async function loadInspectorPanel() {
     if (panelMode === 'files') {
       if (filePreview) {
         box.innerHTML =
-          '<div class="row">' + btn('fileback', 'arrow-left', '返回目录') + '<span class="ellipsis grow">' + esc(filePreview.path) + '</span></div>' +
+          '<div class="row">' + ib('fileback', 'arrow-left', '返回目录') + '<span class="ellipsis grow">' + esc(filePreview.path) + '</span></div>' +
           (filePreview.binary ? '<p class="hint">二进制文件 · ' + esc(filePreview.mime) + ' · ' + filePreview.size + ' bytes</p>' : '<pre class="output file-preview">' + esc(filePreview.content) + '</pre>') +
           (filePreview.truncated ? '<p class="hint">内容已截断</p>' : '') +
-          btn('attachref', 'paperclip', '插入文件引用到草稿', filePreview.path, 'outline wide')
+          ib('attachref', 'paperclip', '插入文件引用到草稿', filePreview.path, 'outline wide')
       } else {
         if (!fileItems) {
           const result = await api('list_files', { relativePath: filePath })
@@ -903,7 +910,7 @@ function terminalPatch(p) {
 function fileRows(items, nextCursor) {
   return (
     '<div class="file-list">' +
-    (filePath ? '<div class="row">' + btn('fileback', 'arrow-left', '返回上级') + '<span class="ellipsis grow">' + esc(filePath) + '</span></div>' : '') +
+    (filePath ? '<div class="row">' + ib('fileback', 'arrow-left', '返回上级') + '<span class="ellipsis grow">' + esc(filePath) + '</span></div>' : '') +
     items.map((item) => btn('fileopen', icon(item.kind === 'directory' ? 'folder' : 'file') + '<span class="ellipsis grow">' + esc(item.name) + '</span>' + (item.size != null ? '<small>' + item.size + '</small>' : ''), 'file-row', item.path)).join('') +
     (nextCursor ? btn('filemore', '加载更多', 'outline wide', nextCursor) : '') +
     '</div>'
@@ -1341,11 +1348,12 @@ async function loadGitInfo() {
     if (!browsing()) renderWorkspace()
   } catch {}
 }
-const permissionNames = { ask: '询问', read: '只读', plan: '先批准计划' }
+const permissionNames = { ask: '询问', read: '只读', plan: '先批准计划', full: '完全访问' }
 const permissionDescriptions = {
   ask: '按权限规则确认写入和命令执行。',
   read: '仅查看和分析，不修改项目文件。',
-  plan: '先审阅计划，批准后再执行。'
+  plan: '先审阅计划，批准后再执行。',
+  full: '使用本机账户权限，读写工作区外文件、执行命令和联网不再逐次询问。'
 }
 const effortNames = { off: '关闭', minimal: '极低', low: '低', medium: '中', high: '高', xhigh: '超高', max: '最高' }
 function modelChoice() {
@@ -2335,6 +2343,20 @@ document.onclick = async (e) => {
       modal.close()
       render()
       break
+    case 'restoresession':
+      await api('archive', { id: v, value: false })
+      data = (await (await fetch('/state')).json()).payload
+      renderSettingsPanel()
+      render()
+      break
+    case 'worktreedir':
+      show('Worktree 存储位置', field('path', '相对仓库根目录', data.settings?.worktreeRoot || '.wyrm/worktrees'), '保存', async (p) => {
+        await api('settings_update', { worktreeRoot: p.path })
+        data = (await (await fetch('/state')).json()).payload
+        openSettingsPanel('workspace')
+        return false
+      })
+      break
     case 'archive':
       await api('archive', { value: !s.archivedAt })
       modal.close()
@@ -2696,9 +2718,9 @@ document.onclick = async (e) => {
       break
     case 'permissionpick': {
       if (data.busy.includes(id)) return toast('任务结束后可以更改权限模式')
-      openMenu(['ask', 'read', 'plan'].map((key) => ({
+      openMenu(['ask', 'read', 'plan', 'full'].map((key) => ({
         label: permissionNames[key], detail: permissionDescriptions[key],
-        icon: { ask: 'shield-check', read: 'eye', plan: 'list-checks' }[key],
+        icon: { ask: 'shield-check', read: 'eye', plan: 'list-checks', full: 'shield-off' }[key],
         action: 'setpermission', value: key, checked: sessionConfig().mode === key,
       })), b, 'permission-menu')
       break
