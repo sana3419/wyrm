@@ -2390,14 +2390,12 @@ document.onclick = async (e) => {
       renderSettingsPanel()
       render()
       break
-    case 'worktreedir':
-      show('Worktree 存储位置', field('path', '相对仓库根目录', data.settings?.worktreeRoot || '.wyrm/worktrees'), '保存', async (p) => {
-        await api('settings_update', { worktreeRoot: p.path })
-        data = (await (await fetch('/state')).json()).payload
-        openSettingsPanel('workspace')
-        return false
-      })
+    case 'worktreedir': {
+      const info = await api('git_branches', { cwd: s.cwd })
+      if (!info.root) return toast('请在 Git 项目中选择 Worktree 目录')
+      openLocalFolder(info.root, 'worktree')
       break
+    }
     case 'archive':
       await api('archive', { value: !s.archivedAt })
       modal.close()
@@ -2717,16 +2715,10 @@ document.onclick = async (e) => {
       closeMenu()
       break
     case 'changecwd':
-      show('更改工作目录', field('path', '文件夹绝对路径', s.cwd), '切换', async (p) => {
-        if (draft) { const result = await api('project', { path: p.path }); resetDraftFolder(result.cwd); render() }
-        else await api('session_cwd', { cwd: p.path })
-      })
+      openLocalFolder()
       break
     case 'addcwd':
-      show('添加工作区', field('path', '文件夹绝对路径', '', '/home/user/project'), '添加', async (p) => {
-        const result = await api('project', { path: p.path })
-        if (draft) { resetDraftFolder(result.cwd); render() }
-      })
+      openLocalFolder(undefined, 'add')
       break
     case 'copycwd':
       await navigator.clipboard.writeText(s.cwd)
@@ -2872,12 +2864,7 @@ document.onclick = async (e) => {
       break
     }
     case 'settingsdefaultcwd':
-      show('默认工作目录', field('path', '文件夹绝对路径', data.settings?.defaultCwd || data.projects[0]?.cwd || ''), '保存', async (p) => {
-        await api('project', { path: p.path, setDefault: true })
-        data = (await (await fetch('/state')).json()).payload
-        openSettingsPanel('general')
-        return false
-      })
+      openLocalFolder(data.settings?.defaultCwd || data.projects[0]?.cwd || '~', 'default')
       break
     case 'savedefaultmodel': {
       const form = Object.fromEntries(new FormData(modal.querySelector('form')))

@@ -309,3 +309,111 @@ async function openMailbox(preferred) {
   renderMailbox(view)
   view.input.focus()
 }
+
+function openLocalFolder(initial, intent = 'switch', query = '') {
+  closeMenu()
+  const owner = id, source = s
+  const dialog = document.createElement('dialog')
+  dialog.className = 'folder-dialog'
+  const title = { project: '添加工作区', add: '添加文件夹', default: '选择默认工作目录', worktree: '选择仓库内的目录' }[intent] || '打开本机文件夹'
+  const control = (action, glyph, label) => '<button type="button" class="icon" data-control="' + action +
+    '" title="' + label + '" aria-label="' + label + '">' + icon(glyph) + '</button>'
+  dialog.innerHTML = '<header class="row"><strong class="grow">' + title + '</strong>' + control('cancel','x','关闭') +
+    '</header><div class="folder-nav">' + control('home','house','主目录') + control('up','arrow-up','上一级') +
+    '<input name="path" aria-label="当前文件夹，可粘贴路径" autocomplete="off">' + control('go','arrow-right','前往路径') +
+    '</div><input type="search" aria-label="搜索子文件夹" placeholder="搜索当前目录及子文件夹" autocomplete="off">' +
+    '<div class="folder-browser" aria-live="polite"></div><div class="folder-error" role="alert"></div>' +
+    '<footer class="row"><label class="grow"><input type="checkbox">显示隐藏文件夹</label>' +
+    '<button class="outline" data-control="cancel">取消</button><button class="primary" data-control="select">选择此文件夹</button></footer>'
+  const el = (selector) => dialog.querySelector(selector)
+  const list = el('.folder-browser'), path = el('[name=path]'), search = el('[type=search]'), hidden = el('[type=checkbox]')
+  const up = el('[data-control=up]'), select = el('[data-control=select]'), error = el('.folder-error')
+  let serial = 0, parent, cwd, timer
+  const base = intent === 'worktree' ? initial : null
+  hidden.checked = !!base
+  async function browse(directory, filter = '') {
+    clearTimeout(timer)
+    const request = ++serial
+    path.value = directory
+    search.value = filter
+    error.textContent = ''
+    list.textContent = '正在读取…'
+    up.disabled = select.disabled = true
+    try {
+      const result = await api('folder_list', { path: directory, hidden: hidden.checked, query: filter })
+      if (serial !== request || !dialog.open) return
+      cwd = path.value = result.cwd
+      path.title = cwd
+      path.scrollLeft = path.scrollWidth
+      parent = result.parent
+      up.disabled = !parent || cwd === base
+      select.disabled = !!filter || cwd === base
+      list.innerHTML = result.dirs.map((name) => '<button type="button" class="menu-item" data-dir="' +
+        esc(name) + '">' + icon('folder') + '<span class="grow">' + esc(name) + '</span>' + icon('chevron-right') +
+        '</button>').join('') || '<p class="hint">' + (filter ? '没有找到匹配的文件夹' : '没有子文件夹') + '</p>'
+      if (result.truncated) list.insertAdjacentHTML('beforeend', '<p class="hint">仅显示部分结果，请进入子目录继续搜索。</p>')
+      list.scrollTop = 0
+      localIcons(list)
+    } catch {
+      if (serial === request) list.textContent = '无法打开这个目录，请检查路径或返回主目录。'
+    }
+  }
+  async function choose() {
+    if (select.disabled) return
+    select.disabled = true
+    try {
+      if (intent === 'worktree') {
+        if (!cwd.startsWith(base === '/' ? '/' : base + '/')) throw Error('请选择仓库内部的文件夹')
+        modal.querySelector('[name=worktreeRoot]').value = cwd.slice(base.length).replace(/^\//, '')
+      } else if (intent === 'default') {
+        const result = await api('project', { path: cwd, setDefault: true })
+        data.settings.defaultCwd = result.cwd
+        modal.querySelector('[data-a=settingsdefaultcwd]').textContent = result.cwd
+      } else if (intent === 'project') {
+        startDraft((await api('project', { path: cwd })).cwd)
+      } else {
+        if (owner !== id) throw Error('已切换会话，请重新选择')
+        if (draft || intent === 'add') {
+          const result = await api('project', { path: cwd })
+          if (draft && owner === id) { resetDraftFolder(result.cwd); render() }
+          else toast('已添加工作区')
+        } else await api('session_cwd', { id: owner, cwd })
+      }
+      dialog.close()
+    } catch (e) {
+      error.textContent = e.message
+      select.disabled = false
+    }
+  }
+  dialog.onclick = (e) => {
+    const button = e.target.closest('button')
+    if (!button) return
+    if (button.dataset.dir) return void browse((cwd === '/' ? '' : cwd) + '/' + button.dataset.dir)
+    switch (button.dataset.control) {
+      case 'cancel': dialog.close(); break
+      case 'home': void browse(base || '~'); break
+      case 'up': void browse(parent); break
+      case 'go': void browse(path.value); break
+      case 'select': void choose(); break
+    }
+  }
+  hidden.onchange = () => browse(path.value, search.value.trim())
+  path.oninput = () => { serial++; clearTimeout(timer); select.disabled = true; list.textContent = '按回车打开这个路径' }
+  path.onkeydown = (e) => { if (e.key === 'Enter' && !e.isComposing) void browse(path.value) }
+  search.oninput = () => {
+    clearTimeout(timer)
+    serial++
+    select.disabled = true
+    list.textContent = '正在搜索…'
+    timer = setTimeout(() => browse(path.value, search.value.trim()), 220)
+  }
+  search.onkeydown = (e) => {
+    if (e.key === 'Enter' && !e.isComposing) list.querySelector('button')?.click()
+  }
+  dialog.onclose = () => { clearTimeout(timer); dialog.remove() }
+  document.body.append(dialog)
+  localIcons(dialog)
+  dialog.showModal()
+  search.focus()
+  void browse(initial || (source.cwd === data.scratchCwd ? '~' : source.cwd || '~'), query)
+}

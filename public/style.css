@@ -2768,3 +2768,33 @@ button.danger:hover { background: #da383814 }
 .ctx-panel { display: flex; flex-direction: column; gap: 8px; }
 .ctx-bar { height: 8px; border-radius: 4px; background: var(--rule); overflow: hidden; }
 .ctx-bar > div { height: 100%; background: var(--violet); }
+
+
+/* Chat folder picker and the shared local directory chooser. */
+.ctx-menu.folder-menu { width: min(290px, calc(100vw - 16px)); padding: 6px }
+.folder-menu .menu-item[hidden] { display: none }
+.folder-menu .menu-copy > span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+.folder-menu input[type=search] {
+  width: 100%; background: var(--surface-2); color: var(--ink); border: none; border-radius: 0;
+  padding: 9px 10px 11px; font-size: 13px; border-bottom: 1px solid var(--rule); outline: none;
+}
+.folder-menu input[type=search]:focus { box-shadow: none; border-color: var(--border-strong) }
+.folder-heading { padding: 10px 10px 4px; font-size: 12px; color: var(--muted); font-weight: 600 }
+.folder-dialog {
+  position: fixed; margin: auto; padding: 20px; width: min(580px, 94vw); max-height: 92dvh;
+  color: var(--ink); background: var(--surface-2); border: 1px solid var(--rule); border-radius: 18px;
+  box-shadow: 0 14px 75px #0003; font-size: 14px; overflow: auto;
+}
+.folder-dialog::backdrop { background: #0f10264d; backdrop-filter: blur(3px) }
+.folder-dialog header { font-size: 17px; margin-bottom: 14px }
+.folder-dialog input:not([type=checkbox]) { min-width: 0; width: 100%; color: var(--ink); background: var(--surface); font-size: 13px; padding: 9px 11px }
+.folder-nav { display: flex; align-items: center; gap: 5px; margin-bottom: 9px }
+.folder-nav input { flex: 1 }
+.folder-browser { height: clamp(120px, 39dvh, 380px); overflow-y: auto; overscroll-behavior: contain; margin: 12px 0; padding: 4px 0; scrollbar-gutter: stable }
+.folder-browser .menu-item { min-height: 38px; overflow-wrap: anywhere }
+.folder-browser .menu-item svg { flex-shrink: 0; color: var(--muted) }
+.folder-browser .menu-item:hover { background: var(--soft) }
+.folder-error:not(:empty) { color: var(--error, #d3554e); padding: 8px 0; overflow-wrap: anywhere }
+.folder-dialog footer { padding-top: 14px; border-top: 1px solid var(--rule); flex-wrap: wrap }
+.folder-dialog label { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted) }
+.folder-dialog button:disabled { opacity: .5; cursor: default }
