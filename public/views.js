@@ -22,8 +22,10 @@ function artifactText(a) {
 }
 function artifactBytes(a) {
   if (typeof a.content === 'string' && a.meta?.encoding === 'base64') {
-    const raw = atob(a.content)
-    return Uint8Array.from(raw, (c) => c.charCodeAt(0))
+    const raw = atob(a.content.replace(/\s+/g, ''))
+    const bytes = new Uint8Array(raw.length)
+    for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i)
+    return bytes
   }
   return artifactText(a)
 }
@@ -35,7 +37,7 @@ function artifactName(a) {
   const suffix = artifactMime(a).split('/')[1]
   const ext =
     { __proto__: null, plain: 'txt', markdown: 'md', jpeg: 'jpg', 'octet-stream': 'bin' }[suffix] || suffix
-  return 'artifact.' + ext.replace(/[^a-z0-9_-]/g, '')
+  return 'artifact.' + ext.replace(/[^a-z0-9_+-]/g, '')
 }
 function plainArtifact(a) {
   return '<pre class="output">' + esc(artifactText(a)) + '</pre>'
@@ -46,6 +48,56 @@ registerArtifactView('application/json', (a) => {
   return '<pre class="output">' + esc(JSON.stringify(value, null, 2)) + '</pre>'
 })
 registerArtifactView('text/*', plainArtifact)
+// Open research provenance: numbered source cards keyed to inline [n] citations.
+function sourceCards(sources) {
+  if (!Array.isArray(sources) || !sources.length) return '<p class="hint">没有来源记录</p>'
+  return (
+    '<div class="sources">' +
+    sources
+      .map((src, i) => {
+        let domain = ''
+        try {
+          domain = new URL(src.url).hostname
+        } catch {}
+        const link = /^https?:\/\//i.test(String(src.url || '').trim())
+        return (
+          '<div class="source-card' +
+          (src.verified === false ? ' doubtful' : '') +
+          '"><span class="src-num">' +
+          (i + 1) +
+          '</span><div class="src-body"><div class="src-title">' +
+          esc(src.title || domain || '来源 ' + (i + 1)) +
+          '</div><div class="src-meta">' +
+          esc(domain) +
+          (src.verified === true
+            ? '<span class="ok">已核验</span>'
+            : src.verified === false
+              ? '<span class="warn">存疑</span>'
+              : '') +
+          '</div>' +
+          (src.snippet ? '<p class="src-snippet">' + esc(src.snippet) + '</p>' : '') +
+          (link
+            ? '<a class="src-url" href="' +
+              esc(src.url) +
+              '" target="_blank" rel="noreferrer">' +
+              esc(src.url) +
+              '</a>'
+            : '') +
+          '</div></div>'
+        )
+      })
+      .join('') +
+    '</div>'
+  )
+}
+registerArtifactView('application/vnd.wyrm.sources+json', (a) => {
+  const v = typeof a.content === 'string' ? JSON.parse(a.content) : a.content
+  return sourceCards(Array.isArray(v) ? v : v?.sources)
+})
+registerArtifactView('application/vnd.wyrm.report+json', (a) => {
+  const v = typeof a.content === 'string' ? JSON.parse(a.content) : a.content
+  return '<div class="md">' + rich(v?.markdown || '') + '</div>' + sourceCards(v?.sources)
+})
 for (const [family, tag] of [
   ['image', 'img'],
   ['audio', 'audio'],
@@ -59,22 +111,36 @@ for (const [family, tag] of [
     return '<' + tag + ' class="media" controls preload="metadata" src="' + esc(src) + '"></' + tag + '>'
   })
 }
+// Rendered previews are memoized: full-state snapshots no longer re-run
+// marked+DOMPurify over every historical report on every event.
+const previewCache = new Map()
 function artifactPreview(a) {
-  if (a.content == null && a.uri) return '<p class="hint">外部文件引用</p>' + plainArtifact(a)
   const mime = artifactMime(a)
-  const renderer =
-    artifactViews.get(mimeKey(a.type)) ||
-    artifactViews.get(mime) ||
-    (mime.endsWith('+json') && artifactViews.get('application/json')) ||
-    artifactViews.get(mime.split('/')[0] + '/*')
-  try {
-    if (renderer) return renderer(a, mime)
-    if (a.meta?.encoding === 'base64') return '<p class="hint">二进制产物，可下载查看</p>'
-  } catch {}
-  return plainArtifact(a)
+  const sig = JSON.stringify([a.id, mime, a.type, a.uri, a.meta, a.content])
+  const hit = previewCache.get(sig)
+  if (hit !== undefined) return hit
+  let html
+  if (a.content == null && a.uri) html = '<p class="hint">外部文件引用</p>' + plainArtifact(a)
+  else {
+    // Same priority as artifactMime: mimeType first, then type.
+    const renderer =
+      artifactViews.get(mime) ||
+      artifactViews.get(mimeKey(a.type)) ||
+      (mime.endsWith('+json') && artifactViews.get('application/json')) ||
+      artifactViews.get(mime.split('/')[0] + '/*')
+    try {
+      if (renderer) html = renderer(a, mime)
+      else if (a.meta?.encoding === 'base64') html = '<p class="hint">二进制产物，可下载查看</p>'
+    } catch {}
+  }
+  html ??= plainArtifact(a)
+  if (previewCache.size > 128) previewCache.delete(previewCache.keys().next().value)
+  if (sig.length < 100000 && html.length < 250000) previewCache.set(sig, html)
+  return html
 }
 function artifactCard(a, i) {
   const reference = a.content == null && a.uri
+  const report = artifactMime(a) === 'application/vnd.wyrm.report+json'
   return (
     '<details open class="art"><summary>' +
     icon('file-text') +
@@ -83,6 +149,7 @@ function artifactCard(a, i) {
     '</span><small>' +
     esc(artifactMime(a)) +
     '</small>' +
+    (report ? ib('exportreport', 'file-down', '导出报告+来源合并 Markdown', i) : '') +
     (reference ? ib('copyuri', 'copy', '复制文件引用', i) : ib('download', 'download', '下载产物', i)) +
     '</summary>' +
     artifactPreview(a) +
@@ -153,6 +220,9 @@ function syntax(line, ext) {
 // Longest-path ranks preserve join dependencies even if the template is unordered.
 function topology(nodes, edges, selected) {
   if (!nodes.length) return '<p class="hint">尚无节点</p>'
+  // Never dereference an edge whose endpoint is missing from this node set.
+  const ids = new Set(nodes.map((n) => n.id))
+  edges = (edges || []).filter((e) => ids.has(e.from) && ids.has(e.to))
   const levels = new Map()
   const parents = new Map(nodes.map((n) => [n.id, []]))
   for (const { from, to } of edges) parents.get(to)?.push(from)
@@ -195,7 +265,12 @@ function topology(nodes, edges, selected) {
         end - start > 40
           ? 'V' + (start + 12) + 'H' + (width - 9) + 'V' + (end - 11) + 'H' + b.x + 'V' + end
           : 'C' + a.x + ' ' + (start + 18) + ' ' + b.x + ' ' + (end - 18) + ' ' + b.x + ' ' + end
-      const color = a.status === 'completed' ? '#20a47a' : '#adb4c6'
+      const color =
+        a.status === 'completed'
+          ? '#20a47a'
+          : a.status === 'failed' || a.status === 'cancelled'
+            ? '#d64545'
+            : '#adb4c6'
       return (
         '<path d="M' +
         a.x +
@@ -258,4 +333,114 @@ function topology(nodes, edges, selected) {
     buttons +
     '</div></div>'
   )
+}
+
+// Each conversation keeps its own comparison range. Only expanded files need a patch.
+function patchLines(raw) {
+  const lines = raw.trimEnd().split('\n')
+  const first = lines.findIndex((l) => l.startsWith('@@'))
+  const visible = first < 0 ? lines : lines.slice(first)
+  return '<pre class="patch-lines">' + visible.slice(0, 2500).map((line) => {
+    const kind = line[0] === '+' ? 'plus' : line[0] === '-' ? 'minus' : line.startsWith('@@') ? 'range' : ''
+    return '<span class="' + kind + '">' + esc(line) + '</span>'
+  }).join('') + '</pre>' + (visible.length > 2500 ? '<small>仅显示前 2500 行</small>' : '')
+}
+async function loadChanges(box) {
+  const owner = id
+  const base = s.worktree?.path === s.cwd && s.worktree.baseCommit
+  let state = changeSelections.get(owner)
+  if (!state || state.cwd !== s.cwd || state.base !== base) {
+    state = { cwd: s.cwd, base, scope: 'uncommitted', commit: '', offset: 0, open: new Set() }
+    changeSelections.set(owner, state)
+  }
+  const { scope, commit, offset } = state
+  const params = { id: owner, scope, commit }
+  const button = (key, value, label, cls = '') => '<button type="button" class="' + cls +
+    '" data-change="' + key + '" data-value="' + esc(value) + '">' + label + '</button>'
+  const ranges = [['uncommitted', '未提交'], ...(base ? [['session', '本会话']] : []), ['commit', '指定提交']]
+  box.innerHTML = '<div class="changes-tools"><div class="changes-tabs">' +
+    ranges.map(([key, title]) => '<button type="button" data-change="scope" data-value="' + key +
+      '" aria-pressed="' + (scope === key) + '">' + title + '</button>').join('') +
+    '</div><button class="icon" data-change="refresh" type="button" title="刷新变更" aria-label="刷新变更">' + icon('refresh-cw') + '</button></div>' +
+    (scope === 'commit' ? '<div class="commit-query"><input aria-label="提交哈希" placeholder="输入提交哈希" value="' +
+      esc(commit) + '">' + button('commit', '', '查看') + (commit ? button('recent', '', '最近') : '') + '</div>' : '') +
+    '<div class="change-results"><p class="hint">正在读取变更…</p></div>'
+  const out = box.querySelector('.change-results')
+  const query = box.querySelector('input')
+  const valid = () => out.isConnected && owner === id && s.cwd === state.cwd
+  const info = (text, glyph = 'info') => '<div class="changes-empty">' + icon(glyph) + '<span>' + esc(text) + '</span></div>'
+  localIcons(box)
+  if (query) query.onkeydown = (e) => {
+    if (e.key === 'Enter' && !e.isComposing) box.querySelector('[data-change=commit]').click()
+  }
+  box.onclick = (e) => {
+    const control = e.target.closest('[data-change]')
+    if (!control || !valid()) return
+    const { change, value } = control.dataset
+    if (change === 'scope') state.scope = value
+    if (change === 'commit') state.commit = value || query.value.trim()
+    if (change === 'recent') state.commit = ''
+    if (change !== 'refresh') {
+      state.open.clear()
+      state.offset = change === 'page' ? Number(value) : 0
+      box.scrollTop = 0
+    }
+    void loadChanges(box)
+  }
+  try {
+    if (scope === 'commit' && !commit) {
+      const { commits } = await api('git_changes', { ...params, recent: true })
+      if (!valid()) return
+      out.innerHTML = commits.length ? '<p class="hint">最近提交</p>' + commits.map((c) =>
+        button('commit', c.hash, '<code>' + esc(c.hash.slice(0, 7)) + '</code><span class="ellipsis">' + esc(c.subject) + '</span>', 'commit-row')).join('')
+        : info('当前目录还没有提交记录。')
+      localIcons(out)
+      return
+    }
+    const { items, total } = await api('git_changes', { ...params, offset, listOnly: true })
+    if (!valid()) return
+    if (offset && !items.length) { state.offset = 0; return loadChanges(box) }
+    const names = { A: '新增', D: '删除', M: '修改', R: '重命名', C: '复制', U: '冲突', '?': '未跟踪', T: '类型变更' }
+    out.innerHTML = total ? '<div class="changes-count"><span>' + total + ' 个文件</span><span>' +
+      esc(scope === 'session' ? '起点 ' + base.slice(0, 8) : commit && scope === 'commit' ? commit.slice(0, 8) : '') + '</span></div>' +
+      items.map((item) => {
+        const parts = item.path.split('/'), name = parts.pop()
+        const status = item.status[0]
+        const subtitle = [item.previous ? '原路径 ' + item.previous : parts.join('/'),
+          item.staged ? '已暂存' : '', item.unstaged ? '未暂存' : ''].filter(Boolean).join(' · ')
+        return '<details class="change-row"><summary>' + icon('chevron-right','arrow') +
+          '<span class="grow"><b>' + esc(name) + '</b>' + (subtitle ? '<small>' + esc(subtitle) + '</small>' : '') +
+          '</span><span class="change-status" data-kind="' + esc(status) + '">' + esc(names[status] || item.status) +
+          '</span></summary><div class="change-patch"></div></details>'
+      }).join('') + (total > 100 ? '<div class="changes-pager">' +
+        (offset ? button('page', offset - 100, '上一页') : '') + (offset + 1) + '–' + (offset + items.length) + ' / ' + total +
+        (offset + items.length < total ? button('page', offset + 100, '下一页') : '') + '</div>' : '')
+      : info(scope === 'uncommitted' ? '当前目录没有未提交的变更。' : '此范围内没有文件变更。', 'check-circle')
+    localIcons(out)
+    out.querySelectorAll('.change-row').forEach((row, i) => {
+      const file = items[i].path
+      row.ontoggle = async () => {
+        if (!valid()) return
+        if (!row.open) return void state.open.delete(file)
+        state.open.add(file)
+        const panel = row.querySelector('.change-patch')
+        if (panel.childNodes.length) return
+        panel.innerHTML = '<small>读取中…</small>'
+        try {
+          const { items: [item] } = await api('git_changes', { ...params, file })
+          if (!valid()) return
+          panel.innerHTML = (item.stagedDiff ? '<small>已暂存</small>' + patchLines(item.stagedDiff) : '') +
+            (item.unstagedDiff ? '<small>未暂存</small>' + patchLines(item.unstagedDiff) : '') ||
+            (item.diff ? patchLines(item.diff) : '<p class="hint">' + (item.status === '??' ? '新增的未跟踪文件' : '没有可显示的文本差异') + '</p>')
+          if (scope !== 'commit' && !item.status.includes('D')) panel.innerHTML += btn('openfile', '打开文件', 'outline tiny', file)
+          if (item.diff) panel.innerHTML += btn('diffcomment', '评论选中行', 'tiny', file)
+        } catch (error) { panel.textContent = error.message }
+      }
+      if (state.open.has(file)) row.open = true
+    })
+  } catch (error) {
+    if (!valid()) return
+    out.innerHTML = info(error.message, 'git-branch')
+    localIcons(out)
+  }
 }

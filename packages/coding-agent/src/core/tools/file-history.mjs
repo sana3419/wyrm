@@ -143,7 +143,7 @@ function replace(file, state, bytes) {
   } finally { fs.rmSync(temp, { force: true }) }
 }
 
-export function restoreFiles(home, prepared, request) {
+export function restoreFiles(home, prepared, request, commitConversation) {
   const { root, items, preview } = prepared
   if (!items.length || request.token !== preview.token) throw Error('文件或对话已变化，请重新打开回退窗口。')
   if (items.some((item) => item.conflict) && request.overwrite !== true) throw Error('请先确认覆盖后续修改。')
@@ -156,6 +156,7 @@ export function restoreFiles(home, prepared, request) {
       replace(current.file, item.before, original)
       completed.push({ item, current })
     }
+    commitConversation?.()
   } catch (error) {
     const failed = []
     for (const { item, current } of completed.reverse()) {

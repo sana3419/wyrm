@@ -30,7 +30,7 @@ export function nativeTools(host) {
             parameters: Type.Object({ to: Type.String(), text: Type.String({ minLength: 1, maxLength: 8000 }) }),
             async execute(_, p) { return answer(JSON.stringify(mailbox.send(host.id, p.to, p.text))); },
         });
-    if (host.readOnly)
+    if (host.readOnly || host.options?.parentAgent)
         return tools;
     if (host.createBranch)
         tools.push({
@@ -60,11 +60,16 @@ export function nativeTools(host) {
         },
     }, {
         name: 'review_workspace',
-        label: '只读子代理',
-        description: '派生只读子代理，传入任务和关联的计划步骤 ID。',
-        parameters: Type.Object({ task: Type.String(), stepId: Type.Optional(Type.String()) }),
+        label: '新建子代理',
+        description: '仅在需要新建独立任务时使用。请按职责取短名。默认继承当前权限，可收紧为只读或询问。向已有分支或子代理发消息用 send_message。',
+        parameters: Type.Object({
+            task: Type.String({ minLength: 1 }),
+            name: Type.Optional(Type.String({ maxLength: 32 })),
+            permission: Type.Optional(Type.Union(['inherit', 'read', 'ask', 'full'].map((v) => Type.Literal(v)))),
+            stepId: Type.Optional(Type.String()),
+        }),
         async execute(_, p, signal) {
-            return answer(await host.review(p.task, p.stepId, signal));
+            return answer(await host.review(p.task, p.stepId, signal, p));
         },
     }, {
         name: 'save_workflow',

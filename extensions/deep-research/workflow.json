@@ -1,0 +1,20 @@
+{
+  "name": "深度研究",
+  "description": "拆解问题 → 并行联网检索 → 交叉核验去重 → 带行内引用的综合报告。需要已连接模型并安装 deep-research 模板；搜索与抓取为底座内置。",
+  "tags": ["研究", "联网", "并行"],
+  "inputs": [
+    { "key": "question", "label": "研究问题", "required": true, "placeholder": "例如：2026 年开源向量数据库的选型对比" },
+    { "key": "maxQuestions", "label": "子问题上限（可选，默认不限）", "type": "number", "placeholder": "6" }
+  ],
+  "nodes": [
+    { "id": "decompose", "kind": "research_plan", "title": "拆解研究子问题", "retry": 1 },
+    { "id": "research_fanout", "kind": "research_fanout", "title": "并行检索子问题" },
+    { "id": "verify_and_dedupe", "kind": "research_verify", "title": "交叉核验与去重", "retry": 1 },
+    { "id": "synthesize", "kind": "research_report", "title": "生成综合报告" }
+  ],
+  "edges": [
+    { "from": "decompose", "to": "research_fanout" },
+    { "from": "research_fanout", "to": "verify_and_dedupe" },
+    { "from": "verify_and_dedupe", "to": "synthesize" }
+  ]
+}

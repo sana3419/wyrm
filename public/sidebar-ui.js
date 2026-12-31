@@ -13,6 +13,7 @@ function sidebarSorted(list) {
 }
 function sidebarGroups(list) {
   const group = data.ui?.groupBy || 'workspace'
+  if (group === 'none' && !list.length) return []
   if (group === 'none') return [['全部会话', sidebarSorted(list)]]
   if (group === 'date') {
     const now = new Date(), today = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
@@ -23,25 +24,27 @@ function sidebarGroups(list) {
       else if (t >= today - 86400000) groups[1][1].push(s)
       else groups[2][1].push(s)
     }
-    return groups
+    return groups.filter(([, items]) => items.length).map(([label, items]) => [label, sidebarSorted(items)])
   }
   if (group === 'status') {
     const status = (s) => data.pending.some((p) => p.session === s.id) ? '等待处理' : data.busy.includes(s.id) ? '运行中' : s.failed ? '执行失败' : (s.readRevision || 0) < (s.resultRevision || 0) ? '未读结果' : '空闲'
     const groups = [['等待处理', []], ['运行中', []], ['执行失败', []], ['未读结果', []], ['空闲', []]]
     for (const s of list) groups.find((g) => g[0] === status(s))[1].push(s)
-    return groups
+    return groups.filter(([, items]) => items.length).map(([label, items]) => [label, sidebarSorted(items)])
   }
   const projects = new Map()
   for (const p of data.projects) projects.set(p.cwd, p)
   for (const s of list) if (!projects.has(s.cwd)) projects.set(s.cwd, { cwd: s.cwd, name: s.cwd.split('/').filter(Boolean).pop() || s.cwd })
   const groups = []
+  const byRoot = new Map()
   for (const p of projects.values()) {
     const root = p.parentRoot || p.cwd
-    let g = groups.find((x) => x.cwd === root)
-    if (!g) { g = { cwd: root, name: p.name, items: [] }; groups.push(g) }
-    g.items.push(...list.filter((s) => (projects.get(s.cwd)?.parentRoot || s.cwd) === root && !g.items.includes(s)))
+    if (byRoot.has(root)) continue
+    const g = { cwd: root, name: projects.get(root)?.name || root.split('/').pop() || root, items: [] }
+    groups.push(g)
+    byRoot.set(root, g)
   }
-  for (const s of list) if (!groups.some((g) => g.items.includes(s))) groups.push({ cwd: s.cwd, name: s.title, items: [s] })
+  for (const item of list) byRoot.get(projects.get(item.cwd)?.parentRoot || item.cwd).items.push(item)
   return groups.filter((g) => g.items.length || data.ui?.showEmpty).map((g) => [g.name, sidebarSorted(g.items), g.cwd])
 }
 function rootOf(item) {
@@ -71,27 +74,27 @@ function sidebarTree(list) {
   return { roots, row }
 }
 function renderSidebar() {
-  const ui = data.ui || {}
+  const oldList = $('#sidebar .projectList')
+  const scroll = oldList?.scrollTop || 0
   const all = sidebarSessions()
   const tree = sidebarTree(all.filter((s) => !s.archivedAt))
   const active = tree.roots
   const pinned = sidebarSorted(active.filter((s) => s.pinnedAt)).sort((a, b) => (a.pinOrder ?? 0) - (b.pinOrder ?? 0))
   const archived = sidebarSorted(all.filter((s) => s.archivedAt))
   const archivedTree = sidebarTree(archived)
-  const trash = sidebarSorted(data.sessions.filter((s) => s.deletedAt))
-  const sectionSessions = (id) => sidebarSorted(active.filter((s) => s.sectionId === id))
-  const workspaceList = active.filter((s) => !s.pinnedAt && !s.sectionId)
+  const sectionSessions = (id) => sidebarSorted(active.filter((s) => !s.pinnedAt && s.sectionId === id))
+  const workspaceList = active.filter((s) => !s.pinnedAt && !(data.sections || []).some((sec) => sec.id === s.sectionId && !sec.hidden))
   const groups = sidebarGroups(workspaceList)
   const sectionHeader = (title, action, value, count) =>
     '<div class="row sectionLabel"><span class="grow">' + esc(title) + (count != null ? ' <small>' + count + '</small>' : '') + '</span>' +
     (action ? ib(action, 'ellipsis', title + '菜单', value, 'tiny') : '') + '</div>'
-  $('#sidebar').innerHTML =
+  const html =
     '<div class="brand">' + brand + ib('left', 'panel-left', '收起导航') + '</div>' +
-    btn('new', icon('square-pen') + '新建会话<span class="key">⌘ K</span>', 'primary new') +
+    btn('new', icon('square-pen') + '新建会话<span class="key">' + (/Mac/.test(navigator.platform) ? '⌘ K' : 'Ctrl K') + '</span>', 'primary new') +
     '<div class="navlist">' +
+      nav('search', 'search', '搜索会话', '', mode === 'search') +
       nav('skills', 'blocks', '技能', '', mode === 'skills') +
       nav('mcp', 'plug-zap', 'MCP 服务器', '', mode === 'mcp') +
-      nav('search', 'search', '搜索会话', '', mode === 'search') +
       nav('flows', 'workflow', '工作流', '', mode === 'flows') +
     '</div>' +
     '<div class="projectList">' +
@@ -100,7 +103,7 @@ function renderSidebar() {
         '<div class="sessionGroup custom-section" data-section="' + esc(sec.id) + '">' + sectionHeader(sec.name, 'sectionmenu', sec.id, sectionSessions(sec.id).length) +
         (sec.collapsed ? '' : sectionSessions(sec.id).map(tree.row).join('')) + '</div>').join('') +
       '<div class="row sectionLabel"><span class="grow">会话</span>' +
-        ib('addsection', 'plus', '新建分区', '', 'tiny') +
+        ib('project', 'folder-plus', '添加工作区', '', 'tiny') +
         ib('sidebaroptions', 'sliders-horizontal', '分组与排序', '', 'tiny') +
       '</div>' +
       groups.map((g) => {
@@ -108,27 +111,29 @@ function renderSidebar() {
         const foldedKey = cwd || name
         return '<div class="workspace-group">' +
           '<div class="row sectionLabel">' +
-            btn('fold', icon(folded.has(foldedKey) ? 'chevron-right' : 'chevron-down') + icon('folder-closed') + '<span class="grow ellipsis">' + esc(name) + '</span>', 'workspace-label', foldedKey) +
+            btn('fold', icon(folded.has(foldedKey) ? 'chevron-right' : 'chevron-down') + (cwd ? icon('folder-closed') : '') + '<span class="grow ellipsis">' + esc(name) + '</span>', 'workspace-label', foldedKey) +
             (cwd ? ib('workspacemenu', 'ellipsis', '工作区菜单', cwd, 'tiny') : '') +
           '</div>' +
           (folded.has(foldedKey) ? '' : list.map(tree.row).join('')) +
           '</div>'
       }).join('') +
       (archived.length ? '<div class="row sectionLabel archivedToggle">' + btn('archived', icon('archive') + (showArchived ? '隐藏归档' : '已归档 ' + archived.length), 'nav') + '</div>' + (showArchived ? sessionGroup('已归档', archivedTree.roots, archivedTree.row) : '') : '') +
-      (trash.length ? '<div class="row sectionLabel"><span class="grow">回收站</span><small>' + trash.length + '</small></div>' + trash.map(sessionRow).join('') : '') +
-      (!active.length ? '<div class="empty"><p>没有可见会话</p>' + btn('new', icon('plus') + '新建会话', 'outline') + '</div>' : '') +
     '</div><div class="bottom">' +
       nav('settings', 'settings-2', '设置') +
-      '<div class="status"><b class="dot" style="background:' + (online ? '' : '#aaa') + '"></b>' + (online ? '本地服务已连接' : '连接已断开') +
-      '<span class="version">v' + esc(data.version || '') + '</span></div></div>'
-  const pinnedGroup = document.querySelector('.sessionGroup')
+      (!online ? '<div class="status offline">连接已断开，正在重连…</div>' : '') + '</div>'
+  if (renderSidebar.last === html && oldList) return
+  renderSidebar.last = html
+  $('#sidebar').innerHTML = html
+  localIcons($('#sidebar'))
+  $('.projectList').scrollTop = scroll
+  const pinnedGroup = pinned.length ? document.querySelector('.sessionGroup') : null
   if (pinnedGroup) {
     pinnedGroup.addEventListener('dragover', (e) => e.preventDefault())
     pinnedGroup.addEventListener('drop', (e) => {
       e.preventDefault()
       const dragged = e.dataTransfer.getData('text/session-id')
-      const over = e.target.closest('[data-session-id]')?.dataset.sessionId
-      const ids = active.filter((s) => s.pinnedAt).sort((a, b) => (a.pinOrder ?? 0) - (b.pinOrder ?? 0)).map((s) => s.id)
+      const over = e.target.closest('[data-session-id][draggable=true]')?.dataset.sessionId
+      const ids = data.sessions.filter((s) => s.pinnedAt && !s.deletedAt && !s.archivedAt).sort((a, b) => (a.pinOrder ?? 0) - (b.pinOrder ?? 0)).map((s) => s.id)
       const from = ids.indexOf(dragged), to = ids.indexOf(over)
       if (from < 0 || to < 0 || from === to) return
       ids.splice(from, 1)
@@ -139,6 +144,7 @@ function renderSidebar() {
   document.querySelectorAll('[data-section]').forEach((el) => {
     el.addEventListener('dragover', (e) => e.preventDefault())
     el.addEventListener('drop', (e) => {
+      e.preventDefault()
       const sid = e.dataTransfer.getData('text/session-id')
       if (sid) api('move_session', { id: sid, sectionId: el.dataset.section }).then(render)
     })

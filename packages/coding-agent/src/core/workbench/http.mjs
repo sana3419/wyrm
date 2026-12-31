@@ -25,7 +25,7 @@ import {
   workflowStore,
   loadHooks,
 } from '@wyrm/agent-core/runtime'
-import { engine, branchSession, branchBefore, turnCheckpoint, createReadTool, extract, SessionManager, localPlan, executeChildTask } from './engine.mjs'
+import { engine, branchSession, branchBefore, prepareConversationRewind, turnCheckpoint, createReadTool, extract, SessionManager, localPlan, executeChildTask } from './engine.mjs'
 import { blank, example } from './sample.mjs'
 
 import { providerProtocols } from './provider-catalog.mjs'
@@ -49,7 +49,32 @@ const plugins = registry(home),
   store = workflowStore(home, plugins),
   backend = await engine(home, store, plugins)
 const file = path.join(home, 'workspace.json')
-let state = load(file)
+// Distinguish first run from corrupted history. A torn main file falls back to
+// the previous generation; an unreadable original is kept aside, never
+// overwritten, and the user gets a recovery notice instead of silent loss.
+let recoveryNotice = null
+function readWorkspace() {
+  if (!fs.existsSync(file)) return null
+  const parse = (f) => {
+    try {
+      const value = JSON.parse(fs.readFileSync(f, 'utf8'))
+      return value && typeof value === 'object' && Array.isArray(value.sessions) ? value : null
+    } catch {
+      return null
+    }
+  }
+  const main = parse(file)
+  if (main) return main
+  const backup = parse(file + '.prev')
+  const kept = file + '.corrupt-' + new Date().toISOString().replace(/[:.]/g, '-')
+  fs.renameSync(file, kept)
+  recoveryNotice = backup
+    ? { kind: 'backup', kept, text: 'workspace.json 已损坏，本次从上一代备份恢复。损坏原件保留在 ' + kept }
+    : { kind: 'lost', kept, text: 'workspace.json 与备份均无法读取，本次以空状态启动。历史原件保留在 ' + kept + '，请手动检查恢复。' }
+  console.error(recoveryNotice.text)
+  return backup
+}
+let state = readWorkspace()
 if (!state) {
   const cwd = process.cwd()
   state = {
@@ -57,7 +82,7 @@ if (!state) {
     config: { mode: 'ask', write: false, shell: false },
     projects: [{ cwd, name: path.basename(cwd) || cwd }],
   }
-  if (process.env.WYRM_DEMO === '1') {
+  if (process.env.WYRM_DEMO === '1' && !recoveryNotice) {
     const demo = await example(home)
     state.sessions.push(demo, blank(cwd))
     state.projects.unshift({ cwd: demo.cwd, name: 'orbit-web', sample: true })
@@ -170,6 +195,9 @@ process.on('SIGTERM', () => {
   process.exit(0)
 })
 const version = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).version
+// Written by scripts/build.mjs next to the compiled workbench. A missing marker
+// means the server runs from source or an old build; the frontend warns once.
+const buildInfo = load(path.join(import.meta.dirname, '../../build-info.json'), null)
 let catalog = resourceCatalog(home, plugins)
 const mcpStatus = new Map()
 const hooksFile = path.join(home, 'hooks.json')
@@ -203,6 +231,9 @@ function snapshot() {
     home,
     scratchCwd,
     version,
+    build: buildInfo || { builtAt: null, source: true },
+    actions: [...SERVER_ACTIONS],
+    recoveryNotice,
     models: backend.models,
     providers: backend.providers,
     providerProtocols,
@@ -248,8 +279,36 @@ const scheduleSave = () => {
   saveTimer ??= setTimeout(flushState, 250)
 }
 process.on('exit', flushState)
+// Plan cards are authoritative messages generated here, never client-side
+// fabrications, so SSE message indexes and persisted history stay aligned.
+function syncPlanCards(s, approval) {
+  const touched = []
+  const touch = (m) => { if (!touched.includes(m)) touched.push(m) }
+  let card = approval?.approvalId ? s.messages.find((m) => m.role === 'plan' && m.approvalId === approval.approvalId) : null
+  if (approval?.state === 'awaiting' && approval.approvalId) {
+    if (!card) {
+      card = message(s, '', 'plan', jobs.get(s.id)?.turnId)
+      card.approvalId = approval.approvalId
+    }
+    Object.assign(card, { state: 'awaiting', plan: structuredClone(s.plan), revision: approval.revision })
+    touch(card)
+    for (const m of s.messages) if (m.role === 'plan' && m.state === 'awaiting' && m !== card) { m.state = 'closed'; touch(m) }
+  } else if (card) {
+    card.state = approval.state
+    card.plan = structuredClone(s.plan)
+    touch(card)
+  } else if (approval?.state === 'drafting') {
+    const pending = s.messages.findLast((m) => m.role === 'plan' && m.state === 'awaiting')
+    if (pending) { pending.state = 'drafting'; touch(pending) }
+  }
+  return touched.map((m) => ({ index: s.messages.indexOf(m), message: m }))
+}
 function changed(type, id, payload) {
   if (type === 'workflow_created') wfCache = null
+  if (type === 'plan_approval_updated') {
+    const target = sessions.find((x) => x.id === id)
+    if (target) payload = { ...payload, cards: syncPlanCards(target, payload) }
+  }
   scheduleSave()
   emit(type, id, payload)
 }
@@ -325,18 +384,21 @@ function updatePlan(s, steps, expectedRevision) {
     runtime.updatePlan(steps, expectedRevision)
     return
   }
-  const result = localPlan(s, steps, job?.agent?.sessionManager, expectedRevision)
-  if (resolveSessionOptions(s, config).mode === 'plan') {
-    if (s.file && fs.existsSync(s.file)) {
-      const runtime = localRuntime(s, { controller: new AbortController() })
-      try {
-        runtime.setPlanRequest(s.planApproval?.request || '')
-        runtime.updatePlan(steps, expectedRevision)
-      } finally {
-        runtime.dispose()
-      }
-      return
+  // One authoritative writer per edit: with a transcript, go through a runtime
+  // (which also maintains plan approval); only purely offline sessions use the
+  // projection path. Never write twice with the same expectedRevision.
+  if (s.file && fs.existsSync(s.file)) {
+    const temp = localRuntime(s, { controller: new AbortController() })
+    try {
+      temp.setPlanRequest(s.planApproval?.request || '')
+      temp.updatePlan(steps, expectedRevision)
+    } finally {
+      temp.dispose()
     }
+    return
+  }
+  const result = localPlan(s, steps, null, expectedRevision)
+  if (resolveSessionOptions(s, config).mode === 'plan') {
     s.planApproval = nextPlanApproval(result.plan, s.cwd, result.revision, s.planApproval, s.planApproval?.request || '', { sessionId: s.id })
     changed('plan_approval_updated', s.id, s.planApproval)
   }
@@ -435,7 +497,7 @@ function ask(s, e, signal) {
     if (signal?.aborted) return finish(false)
     signal?.addEventListener('abort', onAbort, { once: true })
     approvals.set(id, {
-      view: { id, session: s.id, name: e.toolName, input: JSON.stringify(e.input, null, 2).slice(0, 4000) },
+      view: { id, session: s.id, name: e.childName ? e.childName + ' · ' + e.toolName : e.toolName, input: JSON.stringify(e.input, null, 2).slice(0, 4000) },
       finish,
     })
     emit()
@@ -463,7 +525,8 @@ function projectEvent(s, job, { type, payload }) {
           console.error('子代理日志落盘失败:', e.message)
         }
       }
-      if (full.length > 2000) payload.log = full.slice(0, 2000) + '\n…[完整日志见运行目录 children/]'
+      if (!payload.runId && full.length > 32000) payload.log = full.slice(0, 32000) + '\n…[任务结果已截断]'
+      if (payload.runId && full.length > 2000) payload.log = full.slice(0, 2000) + '\n…[完整日志见运行目录 children/]'
       if (s.children.length > 200) {
         const drop = s.children.findIndex((c) => c.status !== 'in_progress')
         if (drop >= 0) s.children.splice(drop, 1)
@@ -601,7 +664,7 @@ function localRuntime(s, job) {
   })
   return runtime
 }
-async function run(s, input, delegated = false) {
+async function run(s, input, delegated = false, reviewOptions = {}) {
   const job = { controller: new AbortController(), parent: s.parentAgent }
   const turnId = uid()
   job.turnId = turnId
@@ -661,8 +724,8 @@ async function run(s, input, delegated = false) {
     } else if (cmd === '/review') {
       if (s.model) job.agent = await backend.open(s, bindings(s, job))
       const runtime = job.agent?.runtime ?? (job.offline = localRuntime(s, job))
-      await runtime.review(arg || '检查工作区结构', undefined, signal)
-      message(s, '只读审查已结束，可在右栏查看日志。', 'assistant', turnId)
+      await runtime.review(arg || '检查工作区结构', undefined, signal, reviewOptions)
+      message(s, '「' + runtime.children.at(-1).name + '」已完成，可在会话消息或右栏查看结果。', 'assistant', turnId)
     } else {
       check(s.model, '尚未连接模型。请在设置中添加模型，或输入 /scan 检查项目、/read 文件名 查看文件。')
       const agent = (job.agent = await backend.open(s, { ...bindings(s, job), turnMessage }))
@@ -814,6 +877,16 @@ const GLOBAL_ACTIONS = new Set([
   'settings_update', 'workspace_settings', 'extension_toggle', 'backup_config', 'empty_trash',
   'search_settings', 'search_test',
 ])
+// The capability contract the frontend checks against. Every name here must
+// have a case in action(); unknown names are rejected before any state change.
+const SERVER_ACTIONS = new Set([
+  ...GLOBAL_ACTIONS,
+  'git_checkout', 'session_cwd', 'create_worktree', 'cleanup_worktree', 'stop', 'cancel_queued', 'allow', 'steer',
+  'mark_read', 'compact', 'terminal_open', 'terminal_input', 'terminal_resize', 'terminal_close', 'terminal_read', 'terminal_list',
+  'list_peers', 'send_message', 'mail_seen', 'rewind_preview', 'rewind', 'export_session', 'approve_plan', 'reject_plan',
+  'session_settings', 'pin', 'archive', 'delete_session', 'trash_session', 'restore_session', 'purge_session', 'clear_session',
+  'move_session', 'history', 'start_child', 'prompt', 'plan', 'rename', 'fork', 'edit_message', 'fork_at', 'model', 'run', 'resume',
+])
 function releaseSessionResources(s) {
   stop(s, { scope: 'session' })
   runQueue.delete(s.id)
@@ -918,30 +991,40 @@ function rewind(s, p) {
     check(prepared.preview.files.length && prepared.preview.token === p.token, '文件或会话已变化，请重新预览。')
     check(p.overwrite === true || !prepared.preview.files.some((file) => file.conflict), '请确认是否覆盖后续修改。')
   }
-  // Prepare the conversation first. Do not publish a branch if restoring
-  // files fails, or touch any files if the selected turn cannot be located.
-  let branch
-  try {
-    if (p.mode !== 'code') {
-      branch = forkAtMessage(s, { messageId: p.messageId, position: 'before' })
-      resetBranchApproval(branch)
-    }
-    if (prepared) restoreFiles(home, prepared, p)
-  } catch (error) {
-    if (branch?.file && branch.file !== s.file) fs.rmSync(branch.file, { force: true })
-    throw error
+  const point = p.mode === 'code' ? null : prepareConversationRewind(s, s.messages[index])
+  // Moving the SDK cursor alone is transient. Persist the new leaf in the
+  // same transcript, invalidating any approval from the abandoned turn.
+  const commit = () => {
+    if (!point?.manager) return
+    if (!point.found && point.plan.length) {
+      persistPlan(point.manager, point.plan)
+      point.revision = readPlan(point.manager).revision
+    } else persistPlanApproval(point.manager, null)
   }
-  if (branch) add(branch)
-  else changed('files_restored', s.id)
-  return { id: branch?.id || s.id, files: prepared?.items.length || 0 }
+  if (prepared) restoreFiles(home, prepared, p, commit)
+  else commit()
+  if (point) {
+    const removed = s.messages.splice(index)
+    s.plan = point.plan
+    s.planRevision = point.revision
+    s.planApproval = undefined
+    s.failed = s.stopped = false
+    s.freshBranch = false
+    if (!s.messages.length) s.manualTitle = true
+    for (const m of s.messages) if (m.role === 'plan' && m.state === 'awaiting') m.state = 'closed'
+    touchActivity(s)
+    releaseHistory(home, removed, sessions.filter(other => other !== s))
+    changed('session_rewound', s.id)
+  } else changed('files_restored', s.id)
+  return { id: s.id, files: prepared?.items.length || 0 }
 }
 function forkAtMessage(s, p) {
   check(!jobs.has(s.id) && !runQueue.get(s.id)?.length, '请先等待本轮和排队任务结束')
   const index = s.messages.findIndex((m) => m.role === 'user' && !m.steering && m.id === p.messageId)
   check(index >= 0, '原消息已不存在')
-  check(p.position === 'before' || p.position === 'after', '请选择有效的分支位置')
+  check(p.position === 'after', '请选择有效的分支位置')
   const next = s.messages.findIndex((m, i) => i > index && m.role === 'user' && !m.steering)
-  const cut = p.position === 'before' ? index : next < 0 ? s.messages.length : next
+  const cut = next < 0 ? s.messages.length : next
   const branch = fork({ ...s, messages: s.messages.slice(0, cut), children: [], runs: [], lastRun: undefined })
   branch.failed = branch.stopped = false
   for (const m of branch.messages) if (m.role === 'plan' && m.state === 'awaiting') m.state = 'closed'
@@ -958,6 +1041,7 @@ function forkAtMessage(s, p) {
   return branch
 }
 async function action(p) {
+  check(SERVER_ACTIONS.has(p.action), '未知操作')
   const real = sessions.find((x) => x.id === p.id)
   check(real || GLOBAL_ACTIONS.has(p.action), '会话不存在')
   if (real?.deletedAt && !GLOBAL_ACTIONS.has(p.action))
@@ -1405,9 +1489,18 @@ async function action(p) {
       s.archivedAt = p.value === true ? Date.now() : null
       changed(p.value === true ? 'session_archived' : 'session_restored', s.id)
       return
-    case 'delete_session':
     case 'trash_session':
+      // Soft delete: keep the record recoverable. Permanent removal is a
+      // separate, explicitly confirmed action (purge_session).
+      check(real && !real.deletedAt, '会话不存在')
+      check(!jobs.has(real.id) && !runQueue.get(real.id)?.length, '请先停止运行并清空该会话的队列')
+      releaseSessionResources(real)
+      real.deletedAt = Date.now()
+      changed('session_deleted', real.id)
+      return { deleted: true, permanent: false }
+    case 'delete_session':
       check(real, '会话不存在')
+      check(p.permanent === true, '请明确确认永久删除')
       check(!jobs.has(real.id) && !runQueue.get(real.id)?.length, '请先停止运行并清空该会话的队列')
       releaseSessionResources(real)
       purgeSessionData(real)
@@ -1438,10 +1531,14 @@ async function action(p) {
     }
     case 'clear_session':
       check(real && !real.deletedAt, '会话不存在')
+      check(!jobs.has(real.id) && !runQueue.get(real.id)?.length, '会话正在运行或有排队任务，请先停止后再清空')
       releaseSessionResources(real)
       if (real.file && fs.existsSync(real.file)) {
         const manager = SessionManager.open(real.file, path.dirname(real.file))
         manager.resetLeaf()
+        // resetLeaf only moves the in-memory cursor. Append a durable root
+        // entry so reopening the transcript cannot resurrect cleared context.
+        persistPlanApproval(manager, null)
       }
       releaseHistory(home, real.messages, sessions.filter((x) => x !== real))
       real.messages = []
@@ -1451,6 +1548,9 @@ async function action(p) {
       real.planApproval = undefined
       real.children = []
       real.lastRun = null
+      real.failed = real.stopped = false
+      real.freshBranch = false
+      real.manualTitle = true
       real.resultRevision = (real.resultRevision || 0) + 1
       changed('session_cleared', real.id)
       return { cleared: true }
@@ -1673,6 +1773,14 @@ async function action(p) {
       // plan edits, renames, forks and model switches work while busy, and
       // background/read-only work in other sessions is fully independent.
       switch (p.action) {
+        case 'start_child': {
+          check(!jobs.has(s.id), '请等待当前任务完成')
+          const task = s.model ? p.task?.trim() : '检查工作区结构'
+          check(task && task.length <= 32000, '请输入任务，最多 32000 个字符')
+          check(typeof p.name === 'string' && p.name.trim().length <= 32, '名称最多 32 个字符')
+          void run(s, '/review ' + task, false, { name: p.name.trim(), permission: p.permission })
+          return
+        }
         case 'prompt':
           check(!jobs.has(s.id), '请等待当前任务完成')
           check(p.text.trim())
@@ -1688,13 +1796,16 @@ async function action(p) {
           break
         case 'fork':
           return createConversationBranch(s, p.mode, p.title).id
+        case 'edit_message': {
+          check(typeof p.text === 'string' && p.text.trim(), '请输入修改后的消息')
+          rewind(s, { messageId: p.messageId, mode: 'conversation' })
+          void run(s, p.text.trim())
+          return s.id
+        }
         case 'fork_at': {
-          const resend = p.position === 'before'
-          if (resend) check(typeof p.text === 'string' && p.text.trim(), '请输入修改后的消息')
           const branch = forkAtMessage(s, p)
           resetBranchApproval(branch)
           add(branch)
-          if (resend) void run(branch, p.text.trim())
           return branch.id
         }
         case 'model':

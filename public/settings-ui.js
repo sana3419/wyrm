@@ -37,11 +37,13 @@ function openSettingsPanel(category = 'general') {
   settingsEditingProvider = null
   renderSettingsPanel()
   if (!modal.open) modal.showModal()
+  modal.querySelector('.settings-nav .active')?.focus({ preventScroll: true })
 }
 function renderSettingsPanel() {
   const nav = settingsCategories.map(([key, label, ic]) => btn('settingsnav', icon(ic) + '<span>' + esc(label) + '</span>', key === settingsCategory ? 'active' : '', key)).join('')
   modal.style.width = ''
   modal.classList.add('settings-modal')
+  modal.dataset.section = settingsCategory
   callback = null
   modal.innerHTML =
     '<form class="settings-shell"><aside class="settings-nav">' +
@@ -54,6 +56,13 @@ function renderSettingsPanel() {
         ? '<footer class="settings-footer"><button class="primary" data-a="savesettings">保存设置</button></footer>'
         : '') +
     '</section></form>'
+  const title = modal.querySelector('.settings-content h2').textContent
+  const heading = modal.querySelector('.settings-body > h3:first-child')
+  if (heading?.textContent === title) heading.remove()
+  const defaultPath = modal.querySelector('[data-a=settingsdefaultcwd]')
+  if (defaultPath) defaultPath.title = defaultPath.textContent
+  const actions = modal.querySelector('.provider-actions')
+  if (actions) modal.querySelector('.settings-content').append(actions)
   const modeControl = modal.querySelector('select[name="mode"]')
   if (modeControl && settingsCategory === 'permissions') {
     modeControl.onchange = () => { modal.querySelector('.approval-options').hidden = modeControl.value === 'full' }
@@ -68,6 +77,7 @@ function renderSettingsPanel() {
     backendControl.onchange()
   }
   draw()
+  modal.querySelector('.settings-nav .active')?.scrollIntoView({block:'nearest',inline:'nearest'})
 }
 function settingsCategoryContent() {
   const cfg = data.config, st = data.settings || {}
@@ -175,6 +185,7 @@ function searchFormDraft() {
 }
 function providerModelRows() {
   const toolbar = '<div class="row model-list-tools"><input id="providerModelSearch" placeholder="搜索模型 ID 或名称" value="' + esc(providerModelQuery) + '"><small>' + providerDraftModels.length + ' 个模型</small></div>'
+  if (!providerDraftModels.length) return '<p class="hint">获取模型列表，或在下方添加模型 ID。</p>'
   return toolbar + '<div id="providerModelList" class="model-picker-list">' + providerModelList() + '</div>' + '<div id="providerModelEditor">' + providerModelEditor() + '</div>'
 }
 function providerModelList() {
@@ -201,9 +212,9 @@ function providerModelEditor() {
         const supported = map[level] === undefined ? !['xhigh', 'max'].includes(level) : map[level] !== null
         const val = typeof map[level] === 'string' ? map[level] : ''
         return '<div class="effort-row"><label><input type="checkbox" name="effort_' + level + '" ' + (supported ? 'checked' : '') + '> ' + (effortNames[level] || level) + '</label>' +
-          '<input name="effortmap_' + level + '" value="' + esc(val) + '" placeholder="映射值，空=默认"></div>'
+          '<input name="effortmap_' + level + '" value="' + esc(val) + '" placeholder="使用默认参数值"></div>'
       }).join('') +
-      '<p class="hint">勾选=支持该档位，取消=隐藏。超高/最高需显式映射才出现；映射值留空用档位名。仅「支持推理」开启时生效。</p></div></details>' +
+      '<p class="hint">勾选模型支持的档位。参数值留空时使用档位原名。开启「支持推理」后生效。</p></div></details>' +
     '<details class="advanced-settings"><summary>高级设置</summary><label>采样参数（JSON，仅 OpenAI 兼容接口）</label><textarea name="modelSampling" rows="3" placeholder="{}">' + (m.hasSamplingParams ? '' : '') + '</textarea>' + (m.hasSamplingParams ? '<p class="hint">已配置采样参数；留空保留，输入 {} 可清除。</p>' : '') + '</details>' +
     '<div class="row"><button class="primary" data-a="savemodel">保存模型详情</button>' + btn('cancelmodel', '取消', 'outline tiny') + '</div></div>'
 }
@@ -217,10 +228,10 @@ function providerEditForm(id) {
   providerClearKey = false
   const protocols = data.providerProtocols || [{ id: 'openai-completions', name: 'OpenAI · Chat Completions' }]
   return '<div class="row"><h3 class="grow">' + (isNew ? '添加供应商' : '编辑供应商') + '</h3>' + btn('settingsback', '返回', 'outline tiny') + '</div>' +
-    '<label>显示名称</label><input name="providerName" value="' + esc(p.name) + '">' +
-    '<label>接口协议</label>' + settingsSelect('providerApi', p.api, protocols.map((x) => [x.id, x.name])) +
+    '<div class="grid2"><label>显示名称<input name="providerName" value="' + esc(p.name) + '"></label>' +
+    '<label>接口协议' + settingsSelect('providerApi', p.api, protocols.map((x) => [x.id, x.name])) + '</label></div>' +
     '<label>Base URL</label><input name="providerUrl" value="' + esc(p.baseUrl) + '" placeholder="' + esc(protocols.find((x) => x.id === p.api)?.example || 'https://api.example.com/v1') + '">' +
-    '<label>API Key</label><div class="row"><input type="password" name="providerKey" placeholder="留空保留原密钥" style="flex:1">' +
+    '<label>API Key</label><div class="row"><input type="password" name="providerKey" placeholder="' + (p.hasKey ? '留空保留原密钥' : '输入 API Key') + '" style="flex:1" >' +
     (p.hasKey ? btn('clearproviderkey', '清除密钥', 'outline tiny danger') : '') + '</div>' +
     (providerClearKey ? '<p class="hint">保存时将清除已存储的密钥。</p>' : '') +
     '<details class="advanced-settings"><summary>高级设置</summary><label>供应商 ID</label><input name="providerId" value="' + esc(isNew ? providerDraftId : p.id) + '" ' + (!isNew ? 'readonly' : '') + '>' +
@@ -228,7 +239,7 @@ function providerEditForm(id) {
     (p.headerNames?.length ? '<p class="hint">已配置请求头：' + esc(p.headerNames.join(', ')) + '</p>' : '') + '</details>' +
     '<h3>模型列表</h3><div id="providerModelArea">' + providerModelRows() + '</div>' +
     '<div class="row"><input name="manualModel" placeholder="手动输入模型 ID"><button type="button" class="outline" data-a="addmanualmodel">添加</button></div>' +
-    '<div class="row">' + btn('fetchprovider', '获取模型列表', 'outline') + btn('testprovider', '测试连接', 'outline') + btn('saveprovider', '保存供应商', 'primary') + '</div>'
+    '<footer class="row settings-footer provider-actions">' + btn('fetchprovider', '获取模型列表', 'outline') + btn('testprovider', '测试连接', 'outline') + btn('saveprovider', '保存供应商', 'primary') + '</footer>'
 }
 applyAppearance()
 matchMedia('(prefers-color-scheme: dark)').addEventListener('change', applyAppearance)

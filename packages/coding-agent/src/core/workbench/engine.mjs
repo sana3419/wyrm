@@ -30,7 +30,7 @@ export function turnCheckpoint(s, manager) {
   return leaf ? { leaf } : { leaf: null, plan: structuredClone(s.plan), revision: s.planRevision || 0 }
 }
 
-export function branchBefore(s, target) {
+function locateTurn(s, target) {
   const checkpoint = target.checkpoint
   if (checkpoint?.leaf === null) return { plan: checkpoint.plan || [], revision: checkpoint.revision || 0 }
   if (!s.file && !checkpoint) return { plan: [], revision: 0 }
@@ -55,7 +55,23 @@ export function branchBefore(s, target) {
     if (!leaf) return { plan: [], revision: 0 }
   }
   check(entries.some((entry) => entry.id === leaf), '该轮的会话记录已变更，无法安全回退')
-  const file = manager.createBranchedSession(leaf)
+  manager.branch(leaf)
+  return { manager, ...readPlan(manager) }
+}
+
+export function prepareConversationRewind(s, target) {
+  const point = locateTurn(s, target)
+  if (!point.manager && s.file && fs.existsSync(s.file)) {
+    point.manager = SessionManager.open(s.file, path.dirname(s.file))
+    point.manager.resetLeaf()
+  }
+  return point
+}
+
+export function branchBefore(s, target) {
+  const { manager, ...point } = locateTurn(s, target)
+  if (!manager) return point
+  const file = manager.createBranchedSession(manager.getLeafId())
   // createBranchedSession has switched this private manager to the new path.
   return { file: fs.existsSync(file) ? file : undefined, ...readPlan(manager) }
 }
@@ -316,6 +332,8 @@ export async function engine(home, workflows, registry) {
     await loader.reload()
     const model = runtime.getModel(s.model.split('/')[0], s.model.split('/').slice(1).join('/'))
     check(model, '请选择已配置的模型')
+    // Apply additions to restored tool lists too, including sessions created before messaging.
+    const collaboration = [...mailTools, ...(!ro && !s.parent && !s.parentAgent && createBranch ? ['create_branch'] : [])]
     const { session } = await sdk.createAgentSession({
       business: web ? registry : ro ? false : registry,
       readOnly: ro,
@@ -339,7 +357,8 @@ export async function engine(home, workflows, registry) {
       sessionManager,
       settingsManager,
       resourceLoader: loader,
-      ...(ro ? { tools: web ? ['ext_web_search', 'ext_web_fetch', 'search_workflows', ...mailTools] : readTools } : {}),
+      ...(ro ? { tools: web ? ['ext_web_search', 'ext_web_fetch', 'search_workflows', ...mailTools] : readTools }
+        : collaboration.length ? { tools: collaboration.map(name => '+' + name) } : {}),
     })
     try {
       session.runtime.events.subscribe((event) => {

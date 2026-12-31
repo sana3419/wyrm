@@ -89,7 +89,16 @@ export class Scheduler extends Map {
         auto = true
         parent.plan.push(step)
       }
+      // Reserve before publishing so concurrent launches cannot take the same name.
+      const taken = new Set([...(parent.childNames?.() || []), ...parent.children.map(c => c.name),
+        ...Array.from(this.values(), job => job.parent === parent.id && job.name)])
+      const base = (opts.name || '').trim().replace(/\s+/g, ' ').slice(0, 32)
+      let name = base
+      for (let i = base ? 2 : 1; !name || taken.has(name); i++)
+        name = base ? base + ' (' + i + ')' : '子代理 ' + i
       const child = {
+        name,
+        permission: opts.permission || 'read',
         id: uid(),
         parentId: parent.id,
         depth,
@@ -106,7 +115,7 @@ export class Scheduler extends Map {
       }
       Object.assign(step, { subagent_id: child.id, status: 'in_progress' })
       parent.children.push(child)
-      this.set(child.id, { parent: parent.id, controller, depth })
+      this.set(child.id, { parent: parent.id, controller, depth, name })
       registered = true
       return child
     } finally {

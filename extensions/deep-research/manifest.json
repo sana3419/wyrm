@@ -1,0 +1,14 @@
+{
+  "id": "deep-research",
+  "kind": "workflow-pack",
+  "name": "深度研究节点包",
+  "description": "拆解 → 并行检索 → 核验去重 → 综合报告。依赖内置 web_search / web_fetch 契约。",
+  "enabled": true,
+  "timeoutMs": 900000,
+  "nodes": [
+    { "key": "research_plan", "entry": "plan.mjs", "timeoutMs": 240000 },
+    { "key": "research_fanout", "entry": "fanout.mjs", "timeoutMs": 900000 },
+    { "key": "research_verify", "entry": "verify.mjs", "timeoutMs": 300000 },
+    { "key": "research_report", "entry": "report.mjs", "timeoutMs": 300000 }
+  ]
+}

@@ -68,7 +68,7 @@ const commands = [
   ['/ls', '列出项目文件'],
   ['/read ', '读取文件'],
   ['/plan ', '创建计划，用分号分隔步骤'],
-  ['/review', '启动只读子代理'],
+  ['/review', '启动子代理'],
   ['/search ', '检索工作流'],
   ['/run ', '按名称运行工作流'],
 ]
@@ -104,18 +104,53 @@ let data,
   dismissedActions = new Set(),
   gitInfo = { current: '', local: [] },
   gitCwd = ''
-const folded = new Set(),
+function storedBranchFolds() {
+  try {
+    const keys = JSON.parse(localStorage.wyrmCollapsedBranches || '[]')
+    if (Array.isArray(keys)) return keys.filter((key) => typeof key === 'string' && key.startsWith('branch:'))
+  } catch {}
+  return []
+}
+function saveBranchFolds() {
+  localStorage.wyrmCollapsedBranches = JSON.stringify([...folded].filter((key) => key.startsWith('branch:')))
+}
+const folded = new Set(storedBranchFolds()),
   drafts = new Map()
-function toast(t) {
+function toast(t, duration = 3800) {
   const el = modal.open ? ($('#problem') || $('#toast')) : $('#toast')
   const other = modal.open ? $('#toast') : $('#problem')
   if (other) other.style.display = 'none'
   el.textContent = t
   el.style.display = 'block'
   clearTimeout(timer)
-  timer = setTimeout(() => (el.style.display = 'none'), 3800)
+  timer = setTimeout(() => (el.style.display = 'none'), duration)
 }
 window.addEventListener('unhandledrejection', (e) => toast(e.reason.message || e.reason))
+// The frontend is served straight from public/, the backend from dist/. Warn
+// once when the running server is an older build missing actions we rely on.
+const FRONTEND_VERSION = '0.6.0'
+const REQUIRED_ACTIONS = [
+  'start_child', 'edit_message', 'fork_at', 'rewind', 'rewind_preview', 'clear_session', 'plan',
+  'approve_plan', 'reject_plan', 'session_settings', 'list_peers', 'send_message', 'mail_seen',
+  'mark_read', 'cancel_queued', 'export_session', 'search_sessions', 'terminal_open', 'git_changes',
+]
+let compatWarned = false, recoveryShown = false
+function checkServerCompat(payload) {
+  if (!payload) return
+  if (!recoveryShown && payload.recoveryNotice) {
+    recoveryShown = true
+    toast(payload.recoveryNotice.text, 15000)
+  }
+  if (compatWarned) return
+  const missing = Array.isArray(payload.actions)
+    ? REQUIRED_ACTIONS.filter((a) => !payload.actions.includes(a))
+    : ['（服务未提供能力清单）']
+  if (missing.length || (payload.version && payload.version !== FRONTEND_VERSION)) {
+    compatWarned = true
+    toast('界面与后台服务版本不一致' + (Array.isArray(payload.actions) ? '，缺少：' + missing.join('、') : '（后台为旧构建）') +
+      '。请在仓库执行 npm run build 并重启 Wyrm，否则部分按钮不可用。', 15000)
+  }
+}
 async function api(action, extra = {}) {
   const res = await fetch('/api', {
     method: 'POST',
@@ -137,6 +172,7 @@ function draw() {
   localIcons(document)
 }
 function project(cwd) {
+  if (cwd && cwd === data.scratchCwd) return { name: '临时工作区', cwd }
   return data.projects.find((p) => p.cwd === cwd) || { name: String(cwd || '').split('/').filter(Boolean).pop() || '工作区', cwd }
 }
 function newDraft() {
@@ -145,7 +181,7 @@ function newDraft() {
     cwd: data.settings?.defaultCwd || s?.cwd || data.projects[0]?.cwd || '',
     model: data.settings?.defaultModel || data.models[0]?.key || '',
     branch: '',
-    independent: Boolean(data.settings?.defaultWorktree),
+    independent: (data.settings?.defaultCwd || s?.cwd || data.projects[0]?.cwd) !== data.scratchCwd && Boolean(data.settings?.defaultWorktree),
     text: '',
     attachments: [],
     messages: [],
@@ -172,7 +208,7 @@ function resetDraftFolder(cwd) {
   draft.cwd = cwd
   draft.branch = ''
   draft.createBranch = false
-  draft.independent = Boolean(data.settings?.defaultWorktree)
+  draft.independent = cwd !== data.scratchCwd && Boolean(data.settings?.defaultWorktree)
   gitCwd = ''
   gitInfo = { current: '', local: [] }
   saveDraft()
@@ -229,7 +265,7 @@ async function switchTo(next) {
   const selected = data.sessions.find((item) => item.id === next)
   if (selected?.parent) {
     const root = rootOf(selected)
-    folded.delete('branch:' + root)
+    if (folded.delete('branch:' + root)) saveBranchFolds()
     const main = data.sessions.find((item) => item.id === root)
     if (main) folded.delete(main.worktree?.root || main.cwd)
   }
@@ -262,7 +298,7 @@ async function switchTo(next) {
 function sessionRow(x, family = null, nested = false) {
   const pending = data.pending.some((p) => p.session === x.id)
   const status = data.ui?.showStatus === false ? 'idle' : pending || x.planApproval?.state === 'awaiting' ? 'waiting' : data.busy.includes(x.id) ? 'running' : x.failed ? 'failed' : (x.readRevision || 0) < (x.resultRevision || 0) ? 'unread' : 'idle'
-  const statusIcon = unreadMail(x) || family?.unread ? '<b class="dot unread" title="有未读消息"></b>' : status === 'waiting' ? '<b class="dot attention"></b>' : status === 'running' ? '<b class="dot"></b>' : status === 'failed' ? '<b class="dot error"></b>' : status === 'unread' ? '<b class="dot unread"></b>' : ''
+  const statusIcon = status === 'waiting' ? '<b class="dot attention"></b>' : unreadMail(x) || family?.unread ? '<b class="dot unread" title="有未读消息"></b>' : status === 'running' ? '<b class="dot"></b>' : status === 'failed' ? '<b class="dot error"></b>' : status === 'unread' ? '<b class="dot unread"></b>' : ''
   const meta = []
   if (data.ui?.showTime && x.activityAt) meta.push(new Date(x.activityAt).toLocaleDateString())
   if (data.ui?.showModel && x.model) meta.push(x.model.split('/').pop())
@@ -280,7 +316,7 @@ function sessionRow(x, family = null, nested = false) {
     esc(x.id) + '" aria-expanded="' + !family.closed + '" aria-label="' + (family.closed ? '展开分支' : '收起分支') + '">' +
     icon(family.closed ? 'chevron-right' : 'chevron-down') + '</button>' : ''
   return '<div class="session-row' + (family ? ' family-head' : '') + '" data-session-id="' + esc(x.id) +
-    '" draggable="' + !nested + '">' + main + toggle + ib('sessionmenu', 'ellipsis', '会话操作', x.id, 'session-menu-btn') +
+    '" draggable="' + !nested + '">' + toggle + main + ib('sessionmenu', 'ellipsis', '会话操作', x.id, 'session-menu-btn') +
     (meta.length ? '<small class="session-meta">' + esc(meta.join(' · ')) + '</small>' : '') + '</div>'
 }
 function sessionGroup(title, list, row) {
@@ -410,7 +446,10 @@ async function showRewind(message) {
         if (scope !== 'code') {
           drafts.set(result.id, message.text)
           if (owner === id) {
-            await switchTo(result.id)
+            input.value = message.text
+            fileItems = filePreview = null
+            sticky = true
+            render()
             input.oninput()
             input.focus()
             input.setSelectionRange(input.value.length, input.value.length)
@@ -419,8 +458,8 @@ async function showRewind(message) {
           fileItems = filePreview = null
           if (panelMode === 'changes' || panelMode === 'files') inspector()
         }
-        toast(scope === 'conversation' ? '已回退对话，原会话已保留' :
-          '已恢复 ' + result.files + ' 个文件' + (scope === 'code' ? '，对话未改变' : '，原会话已保留'))
+        toast(scope === 'conversation' ? '已在当前会话回退对话' :
+          '已恢复 ' + result.files + ' 个文件' + (scope === 'code' ? '，对话未改变' : '，对话已回退'))
       } catch (error) {
         for (const button of form.querySelectorAll('button, select, input')) button.disabled = false
         update()
@@ -435,7 +474,7 @@ async function showRewind(message) {
     const code = select.value !== 'conversation'
     form.querySelector('.rewind-files').hidden = !code
     form.querySelector('.rewind-result').textContent = select.value === 'code' ? '保留完整对话，不会重新发送消息。' :
-      '原会话会保留。新分支从这条消息之前开始，原文将放回输入框。'
+      '当前会话将移除这条消息和后续对话，原文放回输入框。已有分支不受影响。'
     form.querySelector('.submit .primary').disabled = code && conflict && !consent?.checked
   }
   form.onchange = update
@@ -469,7 +508,7 @@ function renderRevision() {
   if (!edit) { bar.replaceChildren(); return }
   const target = s.messages.find((m) => m.id === edit.messageId)
   bar.innerHTML = icon('pencil') + '<div class="grow"><b>正在编辑已发送的消息</b>' +
-    '<small>发送后创建新分支，保留原对话。文件改动不会撤销。</small></div>' +
+    '<small>发送后替换这条消息和后续对话。文件改动不会撤销。</small></div>' +
     btn('cancelrevision', '取消', 'outline tiny')
   if (!target) bar.querySelector('b').textContent = '原消息已移除，请取消编辑'
 }
@@ -588,7 +627,7 @@ function timeline() {
     })
     .join('')
   return (
-    '<details open class="timeline" data-detail="timeline"><summary>' +
+    '<details' + (isFlow || done < items.length ? ' open' : '') + ' class="timeline" data-detail="timeline"><summary>' +
     icon('list-tree') +
     (isFlow ? '执行时间线 · ' + esc(current()?.name || '') : '执行时间线') +
     '<span class="tag">' +
@@ -612,7 +651,7 @@ function childDot(c, byParent) {
     '">' +
     icon(symbol[c.status] || 'bot') +
     '<span class="ellipsis">' +
-    esc(c.title) +
+    esc(childName(c)) +
     '</span>' +
     badgeOf(c) +
     '<small>' +
@@ -625,11 +664,11 @@ function childDot(c, byParent) {
 function refreshTimeline() {
   const box = browsing() ? $('#directoryTimeline') : $('#timeline')
   if (!box) return
-  const open = box.querySelector('.timeline')?.open !== false
+  const open = box.querySelector('.timeline')?.open
   box.innerHTML =
     browsing() && (mode !== 'flows' || !currentRun() || !visibleItems().length) ? '' : timeline()
   const details = box.querySelector('.timeline')
-  if (details) details.open = open
+  if (details && open != null) details.open = open
   localIcons(box)
 }
 function flash(el) {
@@ -687,7 +726,7 @@ function planCard(m) {
     '</span></summary><ol>' +
     m.plan.map((step) => '<li>' + esc(step.title) + '</li>').join('') +
     '</ol>' +
-    (m.state === 'awaiting'
+    (m.state === 'awaiting' && m.approvalId === s.planApproval?.approvalId
       ? '<div class="row">' +
         btn('rejectplan', '拒绝', 'outline', m.approvalId) +
         btn('approveplan', '批准并执行', 'primary', m.approvalId) +
@@ -704,7 +743,9 @@ function messageBody(m, i) {
   if (m.role === 'diff') return diff(m, i)
   if (m.role === 'plan') return planCard(m)
   const blocks = bashBlocks(m.text)
-  const start = s.messages[i - 1]?.role === 'user' || !i
+  let prev = i - 1
+  while (prev >= 0 && (s.messages[prev].steering || ['diff', 'plan'].includes(s.messages[prev].role))) prev--
+  const start = prev < 0 || s.messages[prev].role === 'user'
   const end = !s.messages[i + 1] || s.messages[i + 1].role === 'user'
   return (
     (start ? '<div class="who">' + logo + '</div>' : '') +
@@ -732,7 +773,20 @@ function messageBody(m, i) {
       : '')
   )
 }
+let inspectedScope
+function fileScope() {
+  return JSON.stringify([id, s?.cwd, s && sessionConfig().mode === 'full'])
+}
+function refreshFileScope() {
+  const key = fileScope()
+  if (key === inspectedScope) return false
+  inspectedScope = key
+  fileItems = filePreview = null
+  filePath = ''
+  return true
+}
 function inspector() {
+  refreshFileScope()
   const oldScroll = $('.dag-scroll')
   const plan = s.plan,
     n = plan.filter((p) => p.status === 'completed').length
@@ -763,14 +817,11 @@ function inspector() {
           '</div>'
         : mode === 'flows'
         ? flowPanel()
-        : '<div class="section"><h3>' +
-          icon('list-checks') +
-          '执行计划<span class="pct">' +
-          n +
-          ' / ' +
-          plan.length +
-          '</span>' +
-          ib('plan', 'pencil', '编辑计划') +
+        : '<div class="section overview-block"><h3>' +
+          icon('list-checks') + '<span class="grow">执行计划</span>' +
+          (plan.length
+            ? '<span class="pct">' + n + ' / ' + plan.length + '</span>' + ib('plan', 'pencil', '编辑计划')
+            : btn('plan', icon('plus') + '添加步骤', 'empty-action')) +
           '</h3>' +
           (plan.length
             ? '<div class="track"><span style="width:' +
@@ -787,7 +838,7 @@ function inspector() {
                   ),
                 )
                 .join('')
-            : '<p class="hint">暂无计划</p>' + btn('plan', icon('plus') + '添加步骤', 'outline wide')) +
+            : '<p class="empty-note">暂无计划</p>') +
           (s.planApproval?.state === 'awaiting'
             ? '<div class="approval"><b>计划待批准</b><p>批准后按原权限执行；工具级审批仍然有效。</p><div class="row">' +
               btn('rejectplan', '拒绝', 'outline', s.planApproval.approvalId) +
@@ -795,16 +846,14 @@ function inspector() {
               '</div></div>'
             : '') +
           '</div>' +
-          '<div class="section"><h3>' +
-          icon('network') +
-          '子代理<span class="tag">' +
-          s.children.length +
-          '</span><span class="grow"></span>' +
-          ib('review', 'plus', '启动只读子代理') +
+          '<div class="section overview-block"><h3>' +
+          icon('network') + '子代理' +
+          (s.children.length ? '<span class="tag">' + s.children.length + '</span>' : '') +
+          '<span class="grow"></span>' +
+          (s.children.length ? ib('review', 'plus', '启动子代理')
+            : btn('review', icon('plus') + '启动', 'empty-action', '', '启动子代理')) +
           '</h3>' +
-          (s.children.length
-            ? childTree()
-            : '<div class="empty"><svg viewBox="0 0 84 54" fill="none" stroke="#b6b2d5" stroke-width="1.6"><path d="M42 21v8M15 36v-7h54v7"/><rect x="32" y="2" width="20" height="19" rx="6" fill="#f0edff" stroke="#9f91eb"/><path d="M39 10v3m6-3v3" stroke="#9079ea" stroke-linecap="round"/><g fill="#f6f6fc"><rect x="7" y="36" width="16" height="14" rx="4"/><rect x="34" y="36" width="16" height="14" rx="4"/><rect x="61" y="36" width="16" height="14" rx="4"/></g></svg>暂无运行中的子代理</div>') +
+          (s.children.length ? childTree() : '<p class="empty-note">暂无运行中的子代理</p>') +
           '</div>')
   if (mode !== 'flows')
     $('#inspector')
@@ -831,12 +880,6 @@ function inspector() {
   localIcons($('#approval'))
   if (!draft && mode === 'chat' && panelMode !== 'overview') void loadInspectorPanel()
 }
-function loadChanges(box) {
-  const diffs = s.messages.map((m, i) => ({ m, i })).filter((x) => x.m.role === 'diff')
-  if (!diffs.length) { box.innerHTML = '<p class="hint">本会话暂无文件变更记录</p>'; return }
-  box.innerHTML = diffs.map(({ m, i }) => diff(m, i)).join('')
-  localIcons(box)
-}
 async function loadInspectorPanel() {
   const box = $('#inspector .panel-content')
   if (!box) return
@@ -852,8 +895,9 @@ async function loadInspectorPanel() {
           ib('attachref', 'paperclip', '插入文件引用到草稿', filePreview.path, 'outline wide')
       } else {
         if (!fileItems) {
+          const scope = fileScope(), targetPath = filePath
           const result = await api('list_files', { relativePath: filePath })
-          if (!box.isConnected) return
+          if (!box.isConnected || scope !== fileScope() || targetPath !== filePath) return
           fileItems = result
         }
         box.innerHTML = fileRows(fileItems.items, fileItems.nextCursor)
@@ -921,11 +965,19 @@ function terminalPatch(p) {
 function fileRows(items, nextCursor) {
   return (
     '<div class="file-list">' +
-    (filePath ? '<div class="row">' + ib('fileback', 'arrow-left', '返回上级') + '<span class="ellipsis grow">' + esc(filePath) + '</span></div>' : '') +
+    (fileItems.directory || filePath ? '<div class="row">' +
+      (fileItems.parent !== null ? ib('fileback', 'arrow-left', '返回上级') : '') +
+      '<span class="ellipsis grow" title="' + esc(fileItems.directory || filePath) + '">' + esc(fileItems.directory || filePath) + '</span></div>' : '') +
     items.map((item) => btn('fileopen', icon(item.kind === 'directory' ? 'folder' : 'file') + '<span class="ellipsis grow">' + esc(item.name) + '</span>' + (item.size != null ? '<small>' + item.size + '</small>' : ''), 'file-row', item.path)).join('') +
     (nextCursor ? btn('filemore', '加载更多', 'outline wide', nextCursor) : '') +
     '</div>'
   )
+}
+function childName(child) {
+  return child.name || (child.runId && child.role ? child.role : '子代理') + ' · ' + child.id.slice(0, 6)
+}
+function childInfo(child) {
+  return (permissionNames[child.permission || 'read'] || '只读') + ' · ' + label[child.status]
 }
 function childTree() {
   const idx = childIndexes()
@@ -937,7 +989,7 @@ function childTree() {
       'log',
       icon('bot') +
         '<span class="ellipsis grow">' +
-        esc(c.title) +
+        esc(childName(c)) +
         '</span>' +
         badgeOf(c) +
         (c.usage?.totalTokens ? '<small class="usage">' + c.usage.totalTokens + ' tok</small>' : '') +
@@ -947,7 +999,7 @@ function childTree() {
       'child ' + c.status,
       c.id,
     ) +
-    (c.status === 'in_progress' && !s.parent && data.busy.includes(c.id) ? ib('mailbox', 'message-circle', '联系子代理', c.id, 'tiny') : '') +
+    (!s.parent && (!c.runId || data.busy.includes(c.id)) ? ib('mailbox', 'message-circle', '查看与' + childName(c) + '的消息', c.id, 'tiny') : '') +
     (c.status === 'in_progress' ? ib('stop', 'square', '停止子代理', c.id, 'tiny') : '') +
     '</div>' +
     (idx.byParent.get(c.id) || []).map((x) => render(x, depth + 1)).join('')
@@ -1349,7 +1401,7 @@ function maybeMarkRead() {
 }
 window.addEventListener('focus', maybeMarkRead)
 async function loadGitInfo() {
-  if (!s || gitCwd === s.cwd) return
+  if (!s || gitCwd === s.cwd || s.cwd === data.scratchCwd) return
   const cwd = gitCwd = s.cwd
   gitInfo = { current: '', local: [] }
   try {
@@ -1394,6 +1446,11 @@ function modelControl() {
 }
 function refreshModelControl() {
   const control = $('#actions .model-btn')
+  const ring = $('#actions .context-btn')
+  if (s.model && control && !ring) control.insertAdjacentHTML('afterend', btn('context', contextRing(), 'toolbar-btn context-btn', '', '上下文用量'))
+  else if (s.model && ring) ring.innerHTML = contextRing()
+  else ring?.remove()
+  localIcons($('#actions'))
   if (!control) return
   control.innerHTML = modelControl()
   localIcons(control)
@@ -1408,6 +1465,7 @@ function renderWorkspace() {
 }
 function render() {
   if (!data) return
+  checkServerCompat(data)
   cancelAnimationFrame(flushFrame)
   flushFrame = 0
   dirty.clear()
@@ -1427,9 +1485,8 @@ function render() {
     }
   }
   id = draft ? 'draft' : s.id
-  const approval = draft ? null : s.planApproval
-  if (approval?.state === 'awaiting' && !s.messages.some((m) => m.role === 'plan' && m.approvalId === approval.approvalId))
-    s.messages.push({ id: crypto.randomUUID(), role: 'plan', approvalId: approval.approvalId, plan: structuredClone(s.plan), state: 'awaiting', revision: approval.revision })
+  // Plan cards are backend-generated messages; the client never appends
+  // synthetic records to the authoritative array (SSE indexes would drift).
   const busy = data.busy.includes(id)
   layout.classList.toggle('draft-view', !!draft && mode === 'chat')
   sidebar()
@@ -1454,7 +1511,7 @@ function render() {
     '<i>/</i></span><h1 class="ellipsis">' +
     esc(draft ? '新会话' : s.title) +
     '</h1><span class="grow"></span>' +
-    (flowSession ? ib('chat', 'messages-square', '返回会话') : draft ? '' : ib('fork', 'git-branch-plus', '创建分支')) +
+    (flowSession ? ib('chat', 'messages-square', '返回会话') : s.archivedAt ? '' : ib('fork', 'git-branch-plus', '创建分支')) +
     (draft || s.archivedAt ? '' : btn('mailbox', icon('messages-square') + '<b class="mail-badge">' +
       (unreadMail(s) || '') + '</b>', 'icon mail-button', '', '会话消息')) +
     (draft ? '' : ib('more', 'ellipsis', '会话选项')) +
@@ -1477,7 +1534,7 @@ function render() {
   $('#actions').innerHTML =
     ib('plus', 'plus', '添加与快捷操作') + '<span class="grow"></span>' +
     btn('models', modelControl(), 'toolbar-btn model-btn', '', '选择模型与思考强度') +
-    btn('context', contextRing(), 'toolbar-btn context-btn', '', '上下文用量') +
+    (s.model ? btn('context', contextRing(), 'toolbar-btn context-btn', '', '上下文用量') : '') +
     (busy
       ? btn('steer', '插入指令', 'outline') +
         (data.queues?.find((q) => q.sessionId === id)?.count
@@ -1507,6 +1564,11 @@ dragon.setAttribute('aria-label', 'Wyrm')
 const silhouette = 'M3 20Q15 23 20 34L31 64 43 34Q45 29 50 29Q55 29 57 34L68 64 77 36 66 38 71 25 67 12 80 19 93 8 91 23 99 30 96 39 89 40 77 78Q75 86 67 86Q60 86 57 78L50 59 42 78Q39 86 31 86Q24 86 21 77L11 44Q6 28 3 20ZM77 25 88 26 83 33 78 31Z'
 dragon.innerHTML = '<path fill="#6951df" fill-rule="evenodd" d="' + silhouette + '"/>'
 const dragonBody = dragon.firstChild
+const activity = document.createElement('div')
+activity.id = 'activity'
+activity.setAttribute('role', 'status')
+const activityLabel = document.createElement('span')
+activity.append(dragon, activityLabel)
 const motionPreference = matchMedia('(prefers-reduced-motion: reduce)')
 // Keep the horns and eye rigid. The two bends and the tapered tail follow
 // the head at progressively later phases.
@@ -1542,16 +1604,18 @@ function swim(now) {
   swimFrame = requestAnimationFrame(swim)
 }
 function syncDragon(phase) {
-  let holder
+  let holder = null
   if (phase !== 'idle') {
     const user = s.messages.findLastIndex((m) => m.role === 'user' && !m.steering)
-    holder = user < 0 ? $('#waiting-mark') : feed.querySelector('[data-message="' + (user + 1) + '"] .who') || $('#waiting-mark')
+    const first = s.messages.findIndex((m, i) => i > user && !['user', 'plan', 'diff'].includes(m.role))
+    holder = feed.querySelector('[data-message="' + first + '"] .who') || $('#thread')
   }
-  if (dragon.parentNode !== holder) {
-    const old = dragon.parentElement
+  if (activity.parentElement !== holder) {
+    const old = activity.parentElement
     if (old?.classList.contains('who')) old.innerHTML = logo
-    else dragon.remove()
-    if (holder) holder.replaceChildren(dragon)
+    else activity.remove()
+    if (holder === $('#thread')) holder.append(activity)
+    else if (holder) holder.replaceChildren(activity)
   }
   dragon.dataset.phase = phase
   if (!swimFrame && holder) swimFrame = requestAnimationFrame(swim)
@@ -1564,17 +1628,16 @@ document.addEventListener('visibilitychange', resumeDragon)
 function updateActivity() {
   const busy = data.busy.includes(id)
   // Keep the activity mark mounted between token events so its animation can finish.
-  const activity = $('#activity')
   const waiting = data.pending.some((request) => request.session === id)
   const executing = data.executing?.includes(id) || s.children.some((child) => data.busy.includes(child.id))
   const last = s.messages.at(-1)
-  const replying = last?.role === 'assistant' && last.text && !last.tools?.length
+  const replying = last?.role === 'assistant' && last.text
   const phase = !busy ? 'idle' : waiting ? 'approval' : executing ? 'executing' : replying ? 'replying' : 'thinking'
   activity.hidden = !busy
   syncDragon(phase)
   if (activity.dataset.phase !== phase) {
     activity.dataset.phase = phase
-    $('#activity-label').textContent = {
+    activityLabel.textContent = {
       idle: '',
       approval: '等待审批',
       executing: '正在执行…',
@@ -1625,7 +1688,7 @@ function flushDeltas() {
     }
   }
   dirty.clear()
-  if (dragon.parentNode === $('#waiting-mark') || !dragon.isConnected) updateActivity()
+  if (activity.parentNode === $('#thread') || !activity.isConnected) updateActivity()
   if (near) feed.scrollTop = feed.scrollHeight
 }
 function localIcons(box) {
@@ -1651,7 +1714,7 @@ function syncLog() {
   const child = s.children.find((c) => c.id === pre.dataset.log)
   if (!child) return
   pre.textContent = child.log || '等待结果…'
-  pre.previousElementSibling.textContent = child.title + ' · ' + label[child.status]
+  pre.previousElementSibling.textContent = childInfo(child)
   if (child.status !== 'in_progress') modal.querySelector('[data-a=stop]')?.remove()
 }
 function patch({ type, sessionId, payload: p }) {
@@ -1679,17 +1742,13 @@ function patch({ type, sessionId, payload: p }) {
     return
   }
   if (type === 'plan_approval_updated') {
-    target.planApproval = p
-    let card = target.messages.find((m) => m.role === 'plan' && m.approvalId && m.approvalId === p.approvalId)
-    if (!card && p.state === 'awaiting') {
-      card = { id: crypto.randomUUID(), role: 'plan', approvalId: p.approvalId, plan: structuredClone(target.plan), state: p.state, revision: p.revision }
-      target.messages.push(card)
-    } else if (card) {
-      card.state = p.state
-      card.plan = structuredClone(target.plan)
-    } else if (p.state === 'drafting') {
-      const pending = target.messages.findLast((m) => m.role === 'plan' && m.state === 'awaiting')
-      if (pending) pending.state = 'drafting'
+    const { cards, ...approval } = p
+    target.planApproval = approval
+    // Cards are authoritative backend messages; apply them by stable id/index.
+    for (const { index, message: card } of cards || []) {
+      const existing = target.messages[index]
+      if (existing?.id === card.id) Object.assign(existing, card)
+      else if (!target.messages.some((m) => m.id === card.id)) target.messages[index] = card
     }
     if (target === s) render()
     return
@@ -1711,14 +1770,10 @@ function patch({ type, sessionId, payload: p }) {
     if (target === s) {
       if (p.preferences && Object.keys(p).length === 1 && mode === 'chat') {
         refreshModelControl()
+        if (refreshFileScope() && panelMode === 'files') void loadInspectorPanel()
         const picker = $('#inspector .permission-picker')
         if (picker) {
           const full = sessionConfig().mode === 'full'
-          if (full !== picker.classList.contains('full-access')) {
-            fileItems = filePreview = null
-            filePath = ''
-            if (panelMode === 'files') void loadInspectorPanel()
-          }
           picker.classList.toggle('full-access', full)
           picker.innerHTML = esc(permissionNames[sessionConfig().mode]) + icon('chevron-down')
           localIcons(picker)
@@ -1775,7 +1830,7 @@ function patch({ type, sessionId, payload: p }) {
   if (target !== s || browsing()) return
   queuePatch(p.index, p.delta || '', type !== 'message_delta')
   for (const i of (p.added || []).keys()) queuePatch(p.start + i, '', true)
-  if (type !== 'message_delta' || $('#activity').dataset.phase === 'thinking') updateActivity()
+  if (type !== 'message_delta' || activity.dataset.phase === 'thinking') updateActivity()
 }
 let initialSnapshot = true
 events.onmessage = (e) => {
@@ -1835,15 +1890,16 @@ events.onerror = () => {
 function show(title, content, submit, handler) {
   closeMenu()
   modal.classList.remove('settings-modal')
+  modal.style.width = ''
   callback = handler
   modal.innerHTML =
     '<form><h2 class="row"><span class="grow">' +
     esc(title) +
     '</span>' +
     ib('close', 'x', '关闭') +
-    '</h2>' +
+    '</h2><div class="dialog-body">' +
     content +
-    '<p class="error" id="problem"></p>' +
+    '</div><p class="error" id="problem"></p>' +
     (submit
       ? '<div class="row submit">' +
         btn('close', '取消', 'outline') +
@@ -1921,13 +1977,17 @@ async function send(text, action = 'prompt') {
     const source = id
     edit.sending = true
     try {
-      const next = await api('fork_at', { messageId: edit.messageId, position: 'before', text })
+      await api('edit_message', { messageId: edit.messageId, text })
       revisions.delete(source)
-      drafts.set(source, edit.previous)
-      if (id !== source) return
-      if (input.value !== text) drafts.set(next, input.value)
-      input.value = edit.previous
-      await switchTo(next)
+      if (id !== source) {
+        if (drafts.get(source) === text) drafts.set(source, edit.previous)
+        return
+      }
+      if (input.value === text) input.value = edit.previous
+      drafts.set(source, input.value)
+      sticky = true
+      render()
+      input.oninput()
       input.focus()
     } finally {
       edit.sending = false
@@ -2007,7 +2067,8 @@ document.oninput = (e) => {
 }
 $('#shade').onclick = closePanels
 document.onclick = async (e) => {
-  const b = e.target.closest('[data-a]')
+  const b = e.target.closest('[data-a]') ||
+    e.target.closest('#sidebar .session-row')?.querySelector('[data-a="switch"]')
   if (!b || !s) return
   e.preventDefault()
   const { a, v } = b.dataset
@@ -2030,6 +2091,7 @@ document.onclick = async (e) => {
       break
     case 'fold':
       folded.has(v) ? folded.delete(v) : folded.add(v)
+      if (v.startsWith('branch:')) saveBranchFolds()
       sidebar()
       draw()
       break
@@ -2087,12 +2149,10 @@ document.onclick = async (e) => {
       startDraft()
       break
     case 'fork':
-      await switchTo(await api('fork'))
+      openMenu(branchChoices(id), b, 'branch-picker')
       break
     case 'project':
-      show('添加工作区', field('path', '本地文件夹的绝对路径', '', '/home/user/project'), '打开', async (p) =>
-        startDraft((await api('project', p)).cwd),
-      )
+      openLocalFolder(undefined, 'project')
       break
     case 'panel':
       panelMemory.set(id, v)
@@ -2102,30 +2162,39 @@ document.onclick = async (e) => {
       fileItems = null
       inspector()
       break
-    case 'fileopen':
+    case 'openfile':
+    case 'fileopen': {
+      refreshFileScope()
+      const scope = fileScope()
       filePath = v
-      filePreview = null
-      fileItems = null
+      filePreview = fileItems = null
       try {
-        filePreview = await api('preview_file', { relativePath: v })
+        const preview = await api('preview_file', { relativePath: v })
+        if (scope !== fileScope() || filePath !== v) return
+        filePreview = preview
       } catch {
+        if (scope !== fileScope() || filePath !== v) return
         const result = await api('list_files', { relativePath: v })
+        if (scope !== fileScope() || filePath !== v) return
         fileItems = result
       }
-      await loadInspectorPanel()
+      if (a === 'openfile') { panelMode = 'files'; panelMemory.set(id, panelMode); inspector() }
+      else await loadInspectorPanel()
       break
+    }
     case 'fileback':
-      if (filePreview) filePreview = null
-      else {
-        const parent = filePath.split('/').slice(0, -1).join('/')
-        filePath = parent
-      }
+      if (filePreview) {
+        filePreview = null
+        filePath = filePath.split('/').slice(0, -1).join('/') || (filePath.startsWith('/') ? '/' : '')
+      } else filePath = fileItems?.parent ?? ''
       fileItems = null
       await loadInspectorPanel()
       break
     case 'filemore': {
+      const scope = fileScope(), targetPath = filePath
       const result = await api('list_files', { relativePath: filePath, cursor: v })
-      fileItems = { items: [...(fileItems?.items || []), ...result.items], nextCursor: result.nextCursor }
+      if (scope !== fileScope() || targetPath !== filePath) return
+      fileItems = { ...result, items: [...(fileItems?.items || []), ...result.items] }
       await loadInspectorPanel()
       break
     }
@@ -2140,18 +2209,6 @@ document.onclick = async (e) => {
       input.focus()
       break
     }
-    case 'openfile':
-      panelMode = 'files'
-      filePath = v
-      filePreview = null
-      fileItems = null
-      try {
-        filePreview = await api('preview_file', { relativePath: v })
-      } catch {
-        fileItems = await api('list_files', { relativePath: v })
-      }
-      inspector()
-      break
     case 'chapter': {
       const index = chapters().find((c) => c.turnId === v)?.index
       if (index != null) flash(feed.querySelector('[data-message="' + index + '"]'))
@@ -2209,7 +2266,7 @@ document.onclick = async (e) => {
     }
     case 'forksession': {
       const target = targetSession(b.dataset.target || v)
-      await switchTo(await api('fork', { id: target.id }))
+      await switchTo(await api('fork', { id: target.id, mode: v }))
       closeMenu()
       break
     }
@@ -2250,7 +2307,11 @@ document.onclick = async (e) => {
     }
     case 'deletesession': {
       const target = targetSession(v)
-      show('永久删除会话？', '<p>「' + esc(target.title) + '」及其独占记录将被永久删除，项目文件不受影响。</p>', '永久删除', async () => {
+      const branches = target.parent ? [] : data.sessions.filter((x) => !x.deletedAt && x.id !== target.id && rootOf(x) === target.id)
+      show('永久删除会话？', '<p>「' + esc(target.title) + '」及其独占记录将被永久删除，项目文件不受影响。</p>' +
+        (branches.length ? '<p>该主会话还有 ' + branches.length + ' 个会话分支（' +
+          esc(branches.slice(0, 5).map((x) => x.title).join('、')) + (branches.length > 5 ? ' 等' : '') +
+          '）。分支不会被一并删除，但会失去所属主会话，作为独立会话保留。</p>' : ''), '永久删除', async () => {
         await api('purge_session', { id: v, permanent: true })
         drafts.delete(v)
         revisions.delete(v)
@@ -2569,24 +2630,28 @@ document.onclick = async (e) => {
       inspector()
       draw()
       break
-    case 'review':
+    case 'review': {
+      const mode = sessionConfig().mode
+      const locked = !s.model || mode === 'read' || (mode === 'plan' && s.planApproval?.state !== 'approved')
       show(
-        '启动只读子代理',
-        s.model
-          ? field('task', '审查任务', '检查工作区结构')
-          : '<p>本地工具模式将扫描项目目录并统计文件类型。连接模型可自定义审查任务。</p>',
+        '启动子代理',
+        '<label for="child-name">名称</label><input id="child-name" name="name" maxlength="32" placeholder="留空自动编号">' +
+        (s.model ? '<label for="child-task">任务</label><textarea required id="child-task" name="task" maxlength="32000" placeholder="描述要交给这个子代理的任务"></textarea>'
+          : '<p>本地工具模式会扫描项目目录并统计文件类型。</p>') +
+        '<label for="child-permission">权限</label><select id="child-permission" name="permission">' +
+        (locked ? '' : '<option value="inherit">跟随会话 · ' + (mode === 'full' ? '完全访问' : '询问') + '</option>') +
+        '<option value="read">只读</option>' + (mode === 'full' ? '<option value="ask">询问</option>' : '') +
+        '</select>' + (locked && s.model ? '<small>当前会话仅允许只读任务。</small>' : ''),
         '启动',
-        (p) => send('/review ' + (p.task || '检查工作区结构')),
+        (p) => api('start_child', p),
       )
       break
+    }
     case 'log': {
       const c = s.children.find((x) => x.id === v)
       show(
-        '子代理日志',
-        '<p>' +
-          esc(c.title) +
-          ' · ' +
-          label[c.status] +
+        childName(c),
+        '<p>' + esc(c.title) + '</p><p>' + esc(childInfo(c)) +
           '</p><pre class="output" data-log="' +
           esc(c.id) +
           '">' +
@@ -2698,16 +2763,16 @@ document.onclick = async (e) => {
       )
       break
     case 'workspacepick':
-      openMenu([
-        { label: project(s.cwd).name, icon: 'folder-open', action: 'noop' },
-        { divider: true },
-        { label: '更改文件夹…', icon: 'folder-search', action: 'changecwd' },
-        { label: '添加文件夹…', icon: 'folder-plus', action: 'addcwd' },
-        { label: '复制路径', icon: 'copy', action: 'copycwd' },
-        { label: '在终端面板中打开', icon: 'terminal', action: 'terminalworkspace', value: s.cwd },
-        { divider: true },
-        ...data.projects.map((p) => ({ label: p.name, icon: 'folder', checked: p.cwd === s.cwd, action: 'choosecwd', value: p.cwd })),
-      ], b)
+      folderPicker(b)
+      break
+    case 'scratchchat':
+      if (draft) { resetDraftFolder(data.scratchCwd); render() }
+      else startDraft(data.scratchCwd)
+      input.focus()
+      break
+    case 'openlocalfolder':
+      if (v.startsWith('/') || v.startsWith('~')) openLocalFolder(v)
+      else openLocalFolder(undefined, 'switch', v)
       break
     case 'choosecwd':
       if (draft) { resetDraftFolder(v); render() }
@@ -2770,7 +2835,7 @@ document.onclick = async (e) => {
           ? '<div class="ctx-bar"><div style="width:' + percent + '%"></div></div>' +
             '<p>已用 <b>' + fmt(tokens) + '</b> / ' + fmt(window) + '（' + percent + '%）· 剩余 ' + fmt(Math.max(0, window - tokens)) + '</p>'
           : '<p class="hint">当前模型未配置上下文窗口，无法计算占比。请在「模型与供应商」的模型详情设置上下文窗口。</p>') +
-        '<p class="hint">按最近一轮真实用量估算。分类细分（对话/工具/系统提示词/技能/记忆等）需后续后端支持。</p>' +
+        '<p class="hint">根据最近一轮的用量估算。</p>' +
         '<div class="row">' + btn('compactnow', icon('archive') + '立即压缩', 'outline wide') + '</div></div>', null, null)
       break
     }
@@ -2787,7 +2852,7 @@ document.onclick = async (e) => {
       openMenu([
         ...data.models.map((m) => ({ label: m.label, detail: m.description !== m.label ? m.description : '',
           checked: m.key === s.model, action: 'model', value: m.key })),
-        ...(levels.length > 1 ? [{ label: '推理力度', icon: 'brain', detail: effortNames[effort] || effort,
+        ...(levels.length > 1 ? [{ label: '推理力度', icon: 'brain', hint: effortNames[effort] || effort || '默认',
           children: levels.map((value) => ({ label: effortNames[value] || value, checked: value === effort, action: 'seteffort', value })) }] : []),
         ...(!data.models.length ? [{ label: '尚未配置模型', detail: '请前往设置中的「模型与供应商」添加。', icon: 'info' }] : []),
       ], b, 'model-menu')
@@ -2846,8 +2911,7 @@ document.onclick = async (e) => {
       } else if (settingsCategory === 'agent') {
         await api('settings_update', { outputStyle: form.outputStyle, concurrency: Number(form.concurrency), maxDepth: Number(form.maxDepth), retry: Number(form.retry) })
       } else if (settingsCategory === 'permissions') {
-        await api('settings', { mode: form.mode, write: form.write === 'on', shell: form.shell === 'on', web: form.web === 'on' })
-        await api('settings_update', { allow: String(form.allow || '').split(',').map((x) => x.trim()).filter(Boolean), deny: String(form.deny || '').split(',').map((x) => x.trim()).filter(Boolean) })
+        await api('settings_update', { mode: form.mode, write: form.write === 'on', shell: form.shell === 'on', web: form.web === 'on', allow: String(form.allow || '').split(',').map((x) => x.trim()).filter(Boolean), deny: String(form.deny || '').split(',').map((x) => x.trim()).filter(Boolean) })
       } else if (settingsCategory === 'notifications') {
         await api('settings_update', { notifications: { completion: form.completion === 'on', approval: form.approval === 'on', failure: form.failure === 'on' } })
       } else if (settingsCategory === 'workspace') {
@@ -2893,6 +2957,7 @@ document.onclick = async (e) => {
     case 'editmodel':
       providerEditingModel = v
       modal.querySelector('#providerModelEditor').innerHTML = providerModelEditor()
+      modal.querySelector('#providerModelEditor').scrollIntoView({ block: 'nearest' })
       break
     case 'cancelmodel':
       providerEditingModel = null
@@ -2947,11 +3012,16 @@ document.onclick = async (e) => {
       const id = String(input?.value || '').trim()
       if (!id) return toast('请输入模型 ID')
       if (!providerDraftModels.some((m) => m.id === id)) providerDraftModels.push({ id })
+      providerModelQuery = ''
       input.value = ''
       modal.querySelector('#providerModelArea').innerHTML = providerModelRows()
       break
     }
     case 'saveprovider': {
+      if (providerEditingModel) {
+        modal.querySelector('#providerModelEditor')?.scrollIntoView({ block: 'nearest' })
+        return toast('请先保存或取消正在编辑的模型详情')
+      }
       const form = Object.fromEntries(new FormData(modal.querySelector('form')))
       const id = form.providerId || ('wyrm-' + Date.now())
       await api('provider_save', {
@@ -3101,12 +3171,11 @@ document.onclick = async (e) => {
         skill
           ? field('name', '技能名称', '', 'code-review') +
               '<label>技能指令</label><textarea name="body" required rows="6" placeholder="写下需要重复使用的指令…"></textarea>'
-          : '<p>添加可信的 MCP 服务。stdio 命令与参数分开保存；界面不回显密钥或完整启动参数。</p>' +
-              field('name', '服务名称', '', 'docs') +
+          : field('name', '服务名称', '', 'docs') +
               '<label>传输方式</label><select name="transport"><option value="http">Streamable HTTP</option><option value="stdio">stdio</option></select>' +
-              field('url', 'HTTP 服务地址（stdio 可留空）', '', 'http://localhost:3001/mcp', 'url') +
-              field('command', 'stdio 命令（HTTP 可留空）', '', 'python3') +
-              '<label>stdio 参数（每行一个）</label><textarea name="args" rows="3" placeholder="server.py&#10;--port&#10;3001"></textarea>' +
+              '<div data-transport="http">' + field('url', 'HTTP 服务地址', '', 'http://localhost:3001/mcp', 'url') + '</div>' +
+              '<div data-transport="stdio" hidden>' + field('command', '启动命令', '', 'python3') +
+              '<label>启动参数（每行一个）</label><textarea name="args" rows="3" placeholder="server.py&#10;--port&#10;3001"></textarea></div>' +
               '<label>工具加载方式</label><select name="exposure"><option value="direct">直接加载</option><option value="deferred">按需加载</option><option value="codemode">代码调用</option><option value="hidden">隐藏</option></select>',
         '添加',
         async (p) => {
@@ -3117,6 +3186,17 @@ document.onclick = async (e) => {
           render()
         },
       )
+      if (!skill) {
+        const transport = modal.querySelector('[name=transport]')
+        const syncFields = () => {
+          modal.querySelectorAll('[data-transport]').forEach((section) => {
+            section.hidden = section.dataset.transport !== transport.value
+            section.querySelectorAll('input,textarea').forEach((el) => { el.disabled = section.hidden })
+          })
+        }
+        transport.onchange = syncFields
+        syncFields()
+      }
       break
     }
     case 'editskill': {

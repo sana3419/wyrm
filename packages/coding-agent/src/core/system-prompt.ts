@@ -179,7 +179,7 @@ export function buildSystemPromptSections(input: BuildSystemPromptOptions): Syst
 			visibleTools.length > 0 ? visibleTools.map((name) => `- ${name}: ${toolSnippets[name]}`).join("\n") : "(none)";
 		promptSections.tools = `${tools}\n\nAdditional tools may be available.`;
 		promptSections.rules = buildRules(declaredTools, toolGuidelines, promptGuidelines);
-		promptSections.docs = "Wyrm 工作台支持会话分支、只读审查和工作流。";
+		promptSections.docs = "Wyrm 工作台支持会话分支、会话消息、子代理和工作流。";
 	}
 
 	if (appendSystemPrompt) promptSections.addendum = appendSystemPrompt;

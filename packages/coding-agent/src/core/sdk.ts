@@ -325,16 +325,20 @@ export async function createAgentSession(options = {}) {
         child: async (task, signal, progress, info) => {
             const current = session.model;
             if (!current)
-                throw Error("只读子代理需要已配置的模型");
+                throw Error("子代理需要已配置的模型");
+            const writable = !info.web && !runtime.readOnly && runtime.planApproved()
+                && runtime.options.policy?.mode !== "read" && ["ask", "full"].includes(info.permission);
+            const mode = !writable ? "read" : info.permission === "full" && runtime.options.policy?.mode === "full" ? "full" : "ask";
             const { session: child } = await createAgentSession({
                 cwd,
                 agentDir,
                 model: current,
                 modelRuntime,
-                readOnly: true,
+                readOnly: !writable,
                 // Research children are web-only: no workspace file tools, so a
                 // hostile page cannot pair file reads with outbound searches.
-                tools: info.web ? ["ext_web_search", "ext_web_fetch", "search_workflows", ...mailTools] : readTools,
+                tools: info.web ? ["ext_web_search", "ext_web_fetch", "search_workflows", ...mailTools]
+                    : writable ? [...readTools, "write", "edit", "bash"] : readTools,
                 business: info.web ? registry(agentDir) : false,
                 sessionManager: SessionManager.inMemory(cwd),
                 runtimeOptions: {
@@ -342,6 +346,9 @@ export async function createAgentSession(options = {}) {
                     scheduler: runtime.scheduler,
                     mailbox: runtime.mailbox,
                     parentAgent: runtime.id,
+                    policy: { ...runtime.options.policy, mode },
+                    hooks: runtime.options.hooks,
+                    ask: (event, stop) => runtime.options.ask?.({ ...event, childName: info.name }, stop),
                     sessionId: info.id,
                 },
             });

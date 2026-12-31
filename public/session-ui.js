@@ -14,14 +14,28 @@ function placeMenu(panel, anchor, side = false) {
   const margin = 8, gap = 6
   const clamp = (x, max) => Math.max(margin, Math.min(x, max - margin))
   const above = rect.top - margin - gap, below = innerHeight - rect.bottom - margin - gap
+  const alignEnd = panel.matches('.model-menu, .permission-menu')
   const rise = !side && (anchor.closest?.('#compose') ? above >= Math.min(220, panel.offsetHeight) || above > below : below < panel.offsetHeight && above > below)
   const available = side ? innerHeight - 2 * margin : rise ? above : below
-  panel.style.maxHeight = Math.min(innerHeight - 2 * margin, Math.max(100, available)) + 'px'
+  panel.style.maxHeight = Math.min(innerHeight - 2 * margin, Math.max(100, available), panel.matches('.model-menu') ? 354 : 470) + 'px'
   const w = panel.offsetWidth, h = panel.offsetHeight
-  const left = side
-    ? (rect.right + w + margin < innerWidth ? rect.right - 2 : rect.left - w + 2)
-    : rect.left + w + margin > innerWidth ? rect.right - w : rect.left
-  const top = side ? rect.top - 5 : rise ? rect.top - gap - h : rect.bottom + gap
+  let left = alignEnd || rect.left + w + margin > innerWidth ? rect.right - w : rect.left
+  let top = rise ? rect.top - gap - h : rect.bottom + gap
+  if (side) {
+    const parent = anchor.closest('.ctx-menu')
+    const box = parent.getBoundingClientRect()
+    const gutter = 4
+    const right = box.right + gutter + w + margin <= innerWidth
+    const stacked = !right && box.left < w + margin + gutter
+    left = stacked ? box.left : right ? box.right + gutter : box.left - gutter - w
+    top = parent.dataset.rise === 'true' ? rect.bottom + 5 - h : rect.top - 5
+    anchor.classList.toggle('opens-left', !right && !stacked)
+    if (stacked) top = parent.dataset.rise === 'true' ? box.bottom - h : box.top
+    parent.classList.toggle('sub-open', stacked)
+    panel.classList.toggle('stacked', stacked)
+    if (stacked) panel.style.width = box.width + 'px'
+  }
+  panel.dataset.rise = String(rise)
   panel.style.left = clamp(left, innerWidth - w) + 'px'
   panel.style.top = clamp(top, innerHeight - h) + 'px'
   panel.style.transformOrigin = rise ? 'bottom left' : 'top left'
@@ -35,31 +49,60 @@ function openMenu(items, anchor, kind = '') {
   trigger?.setAttribute('aria-expanded', 'true')
   function clearSub() {
     menu.parent?.setAttribute('aria-expanded', 'false')
+    menu.parent?.classList.remove('opens-left')
+    menu.root?.classList.remove('sub-open')
     menu.sub?.remove()
     menu.sub = menu.parent = null
   }
   function render(list, owner, nested = false) {
     const panel = document.createElement('div')
     panel.className = 'ctx-menu ' + (nested ? 'sub-menu' : kind)
+    if (nested && kind === 'model-menu') panel.classList.add('effort-menu')
     panel.setAttribute('role', 'menu')
     panel.setAttribute('aria-label', owner.getAttribute?.('title') || owner.textContent?.trim() || '操作菜单')
+    if (nested) {
+      const back = document.createElement('button')
+      back.type = 'button'
+      back.className = 'menu-item menu-back'
+      back.innerHTML = icon('chevron-left') + '返回'
+      back.onclick = () => { clearSub(); owner.focus({ preventScroll: true }) }
+      panel.append(back)
+    }
     for (const item of list) {
-      if (item.choices?.length) {
-        const group = document.createElement('div')
-        group.className = 'effort-group'
-        group.setAttribute('role', 'group')
-        group.setAttribute('aria-label', item.label)
-        group.innerHTML = '<span>' + esc(item.label) + '</span><div>' +
-          item.choices.map((choice) => '<button type="button" role="menuitemradio" aria-checked="' +
-            (choice.value === item.value) + '" data-a="' + esc(item.action) + '" data-v="' +
-            esc(choice.value) + '">' + esc(choice.label) + '</button>').join('') + '</div>'
-        group.onkeydown = (event) => {
-          if (!['ArrowLeft', 'ArrowRight'].includes(event.key)) return
-          event.preventDefault()
-          const choices = [...group.querySelectorAll('button')]
-          choices[(choices.indexOf(event.target) + (event.key === 'ArrowLeft' ? -1 : 1) + choices.length) % choices.length].focus()
+      if (item.search) {
+        panel.classList.add('folder-menu')
+        const search = document.createElement('input')
+        search.type = 'search'
+        search.placeholder = '搜索文件夹'
+        search.setAttribute('aria-label', search.placeholder)
+        const heading = document.createElement('div')
+        heading.className = 'folder-heading'
+        heading.textContent = item.search
+        panel.append(search, heading)
+        search.oninput = () => {
+          if (!nested) clearSub()
+          const query = search.value.trim().toLowerCase()
+          let matches = 0
+          for (const row of panel.querySelectorAll('[data-folder]')) {
+            row.hidden = query ? !row.dataset.folder.includes(query) : !!row.dataset.extra
+            if (!row.hidden) matches++
+          }
+          panel.querySelectorAll('[data-idle]').forEach((row) => row.hidden = !!query)
+          heading.textContent = query ? (matches ? '搜索结果' : '未找到已打开的文件夹') : item.search
+          const browse = panel.querySelector('[data-a=openlocalfolder]')
+          browse.dataset.v = search.value.trim()
+          browse.querySelector('.menu-copy > span').textContent = query ? '在本机搜索…' : browse.dataset.label
+          placeMenu(panel, owner, nested)
         }
-        panel.append(group)
+        search.onkeydown = (e) => {
+          if (e.isComposing) { e.stopPropagation(); return }
+          if (e.key === 'Enter') {
+            e.preventDefault()
+            const first = panel.querySelector('[data-folder]:not([hidden])')
+            ;(first || panel.querySelector('[data-a=openlocalfolder]')).click()
+          }
+          if (!['ArrowDown','ArrowUp','Escape'].includes(e.key)) e.stopPropagation()
+        }
         continue
       }
       if (item.divider) {
@@ -75,6 +118,14 @@ function openMenu(items, anchor, kind = '') {
       const checked = item.checked ?? (item.icon === 'check' ? true : undefined)
       row.setAttribute('role', checked == null ? 'menuitem' : 'menuitemcheckbox')
       if (checked != null) row.setAttribute('aria-checked', String(checked))
+      if (kind === 'model-menu' && item.action === 'model') row.title = item.label
+      if (item.idle) row.dataset.idle = '1'
+      if (item.folder) {
+        row.dataset.folder = (item.label + ' ' + item.folder).toLowerCase()
+        row.title = item.folder
+        if (item.extra) { row.dataset.extra = '1'; row.hidden = true }
+      }
+      if (item.action === 'openlocalfolder') row.dataset.label = item.label
       if (item.sessionId) row.dataset.target = item.sessionId
       row.innerHTML = (item.icon && item.icon !== 'check' ? icon(item.icon) : '') +
         '<span class="menu-copy"><span>' + esc(item.label) + '</span>' +
@@ -90,10 +141,18 @@ function openMenu(items, anchor, kind = '') {
             menu.parent = row
             row.setAttribute('aria-expanded', 'true')
             menu.sub = render(item.children, row, true)
+            // A narrow window needs a deliberate click before replacing the parent menu.
+            if (!focus && menu.sub.classList.contains('stacked')) clearSub()
           }
-          if (focus) menu.sub.querySelector('button:not(:disabled)')?.focus()
+          if (focus) {
+            const first = menu.sub.querySelector('input') || menu.sub.querySelector('[aria-checked=true]') ||
+              menu.sub.querySelector('button:not(.menu-back):not(:disabled):not([hidden])')
+            first?.focus({ preventScroll: true })
+          }
         }
-        row.onmouseenter = () => expand(false)
+        row.onpointerenter = (event) => {
+          if (event.pointerType === 'mouse') expand(false)
+        }
         row.onclick = () => expand(true)
         row.onkeydown = (e) => {
           if (e.key === 'ArrowRight') { e.preventDefault(); expand(true) }
@@ -111,12 +170,12 @@ function openMenu(items, anchor, kind = '') {
     panel.onkeydown = (e) => {
       if (nested && e.key === 'ArrowLeft') {
         e.preventDefault()
-        menu.parent.focus()
         clearSub()
+        owner.focus({ preventScroll: true })
       }
       if (!['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(e.key)) return
       e.preventDefault()
-      const rows = [...panel.querySelectorAll('button:not(:disabled)')]
+      const rows = [...panel.querySelectorAll('button:not(:disabled):not([hidden])')].filter((row) => row.offsetWidth)
       const index = rows.indexOf(document.activeElement)
       const next = e.key === 'Home' ? 0 : e.key === 'End' ? rows.length - 1 : index + (e.key === 'ArrowUp' ? -1 : 1)
       rows[(next + rows.length) % rows.length]?.focus()
@@ -125,10 +184,49 @@ function openMenu(items, anchor, kind = '') {
     document.body.append(panel)
     localIcons(panel)
     placeMenu(panel, owner, nested)
+    if (panel.classList.contains('stacked')) placeMenu(panel, owner, nested)
     return panel
   }
   menu.root = render(items, anchor)
-  menu.root.querySelector('button:not(:disabled)')?.focus({ preventScroll: true })
+  const selected = kind === 'model-menu' && menu.root.querySelector('[aria-checked=true]')
+  const initial = selected || menu.root.querySelector('input, button:not(:disabled):not([hidden])')
+  if (selected && selected.offsetTop + selected.offsetHeight > menu.root.clientHeight - 40)
+    menu.root.scrollTop = selected.offsetTop - menu.root.clientHeight / 2
+  initial?.focus({ preventScroll: true })
+}
+function folderPicker(anchor) {
+  const recent = new Map()
+  for (const item of data.sessions) {
+    if (!item.deletedAt) recent.set(item.cwd, Math.max(recent.get(item.cwd) || 0, item.activityAt || item.createdAt || 0))
+  }
+  const folders = new Map(data.projects.filter((p) => p.cwd !== data.scratchCwd).map((p) => [p.cwd, p]))
+  if (s.cwd && s.cwd !== data.scratchCwd && !folders.has(s.cwd)) folders.set(s.cwd, project(s.cwd))
+  const all = [...folders.values()].sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'))
+  const row = (p) => ({ label: p.name, icon: 'folder', folder: p.cwd, action: 'choosecwd',
+    checked: p.cwd === s.cwd, value: p.cwd, detail: all.some((x) => x !== p && x.name === p.name) ? p.cwd : '' })
+  const latest = [...all].sort((a, b) => Number(b.cwd === s.cwd) - Number(a.cwd === s.cwd) ||
+    (recent.get(b.cwd) || 0) - (recent.get(a.cwd) || 0))
+  openMenu([
+    { search: '最近使用' },
+    { label: '从头开始', icon: 'square-pen', action: 'scratchchat', checked: s.cwd === data.scratchCwd, idle: true },
+    ...latest.map((p, i) => ({ ...row(p), extra: i >= 4 || (p.cwd !== s.cwd && !recent.has(p.cwd)) })),
+    { divider: true },
+    { label: '文件夹', icon: 'folder', idle: true, children: [
+      { search: '本机文件夹' }, ...all.map(row),
+      ...(all.length ? [{ divider: true }] : []),
+      { label: '打开本机文件夹…', icon: 'folder-open', action: 'openlocalfolder' },
+    ] },
+    { label: '更改文件夹…', icon: 'folder-search', action: 'openlocalfolder' },
+    ...(!draft ? [
+      { label: '复制当前路径', icon: 'copy', action: 'copycwd', idle: true },
+      { label: '在终端打开', icon: 'terminal', action: 'terminalworkspace', value: s.cwd, idle: true }] : []),
+  ], anchor, 'workspace-menu')
+}
+function branchChoices(sessionId) {
+  return [
+    { label: '空白分支', detail: '在当前目录开始新对话', icon: 'square-pen', action: 'forksession', sessionId, value: 'blank' },
+    { label: '继承完整对话', detail: '保留当前消息和工具记录', icon: 'git-fork', action: 'forksession', sessionId, value: 'full' },
+  ]
 }
 function sessionMenu(sessionId, anchor) {
   const item = data.sessions.find((s) => s.id === sessionId && !s.deletedAt)
@@ -140,7 +238,7 @@ function sessionMenu(sessionId, anchor) {
     ...(item.parent ? [] : [{ label: item.pinnedAt ? '取消置顶' : '置顶', icon: 'pin', action: 'pinsession', value: sessionId }]),
     ...(!item.parent && sections.length ? [{ label: '移动到分区', icon: 'folder-input', children: [
       { label: '按工作区显示', action: 'movetosection', value: '', sessionId, checked: !item.sectionId }, ...sections] }] : []),
-    { label: '创建会话分支', icon: 'git-branch', action: 'forksession', value: sessionId },
+    ...(item.archivedAt ? [] : [{ label: '创建会话分支', icon: 'git-branch', children: branchChoices(sessionId) }]),
     { label: '复制会话 ID', icon: 'copy', action: 'copysessionid', value: sessionId },
     { label: '导出会话', icon: 'download', action: 'exportsession', value: sessionId },
     { divider: true },
@@ -234,28 +332,53 @@ function renderMailbox(view) {
     if (!peers.has(other)) peers.set(other, { id: other, title: mine ? m.toTitle : m.fromTitle,
       kind: mine ? m.toKind : m.fromKind, inactive: true })
   }
-  const contacts = [...peers.values()]
+  // Delegation and its result are task history, distinct from sent/received mail.
+  if (!source.parent) {
+    for (const child of [...(source.children || [])].reverse()) {
+      const contact = peers.get(child.id)
+      if (child.runId && !contact) continue
+      peers.set(child.id, { id: child.id, kind: 'child', title: childName(child), child,
+        running: !!contact?.running, inactive: !contact || !!contact.inactive })
+    }
+  }
+  const contacts = [...peers.values()].sort((a, b) => Number(!!a.inactive) - Number(!!b.inactive)
+    || Number(!!b.child) - Number(!!a.child))
   const kinds = { main: '主对话', branch: '分支', child: '子代理' }
-  if (!peers.has(view.peer)) view.peer = contacts.find((p) => unreadMail(source, p.id))?.id || contacts[0]?.id
+  if (!peers.has(view.peer)) {
+    if (view.peer) view.drafts.set(view.peer, view.input.value)
+    view.peer = contacts.find((p) => unreadMail(source, p.id))?.id || contacts[0]?.id
+    view.input.value = view.drafts.get(view.peer) || ''
+  }
   view.list.innerHTML = contacts.map((peer) => {
     const count = unreadMail(source, peer.id)
     return '<button type="button" data-peer="' + esc(peer.id) + '" aria-pressed="' + (view.peer === peer.id) +
       '" title="' + esc(peer.title) + '"><span class="ellipsis">' + esc(peer.title) + '</span>' +
       (count ? '<b>' + count + '</b>' : '') + '<small>' + kinds[peer.kind] +
-      (peer.inactive ? ' · 已结束' : peer.running ? ' · 运行中' : '') + '</small></button>'
+      (peer.child ? ' · ' + esc(childInfo(peer.child)) : peer.inactive ? ' · 已结束' : peer.running ? ' · 运行中' : '') + '</small></button>'
   }).join('') || '<p>暂无联系人</p>'
   const peer = peers.get(view.peer)
   const messages = mail.filter((m) => m.from === view.peer || m.to === view.peer)
+  const child = peer?.child
+  if (child) {
+    messages.push({ caption: '委派任务', text: child.title, time: child.startedAt })
+    if (child.status !== 'in_progress' && child.log)
+      messages.push({ caption: child.status === 'completed' ? '任务结果' : '运行记录',
+        text: child.log, time: child.finishedAt || child.startedAt })
+    messages.sort((a, b) => a.time - b.time)
+  }
+  view.heading.textContent = peer ? peer.title + ' · ' + kinds[peer.kind] + ' · ' + peer.id.slice(0, 6) : ''
+  view.heading.hidden = !peer
+  view.input.hidden = view.send.hidden = !peer || !!peer.inactive
   const near = view.thread.scrollHeight - view.thread.clientHeight - view.thread.scrollTop < 44
-  view.thread.innerHTML = messages.map((m) => '<div class="mail-line' + (m.from === source.id ? ' mine' : '') +
-    '"><small>' + esc(m.from === source.id ? '我' : m.fromTitle) + ' · ' + esc(new Date(m.time).toLocaleString('zh-CN', {
+  view.thread.innerHTML = messages.map((m) => '<div class="mail-line' + (m.caption ? ' task-record' : m.from === source.id ? ' mine' : '') +
+    '"><small>' + esc(m.caption || (m.from === source.id ? '我' : peer.title)) + ' · ' + esc(new Date(m.time).toLocaleString('zh-CN', {
       month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })) + '</small><div>' + esc(m.text) + '</div></div>').join('') ||
     '<p class="mail-empty">' + (!peer ? (source.parent ? '所属主对话当前不可用。' : '新建其他主对话、创建分支或启动子代理后，就能在这里联系。') :
       '与「' + esc(peer.title) + '」还没有消息。') + '</p>'
   if (near || view.lastPeer !== view.peer) view.thread.scrollTop = view.thread.scrollHeight
   view.lastPeer = view.peer
   view.input.disabled = view.send.disabled = !peer || !!peer.inactive || !!view.sending
-  view.hint.textContent = !peer ? '' : peer.inactive ? '当前只能查看记录' :
+  view.hint.textContent = !peer ? '' : peer.inactive ? (child ? '任务已结束，保留任务和消息记录' : '当前只能查看记录') :
     peer.running ? '对方正在运行，可在本轮读取' : '消息会留在收件箱，等待对方下次运行时读取'
   const last = messages.findLast((m) => m.to === source.id && !m.seen)
   if (last && !document.hidden && view.marking !== last.id) {
@@ -268,7 +391,7 @@ async function openMailbox(preferred) {
   const peers = await api('list_peers')
   if (owner !== id || modal.open) return
   show('会话消息', '<div class="mail-layout"><div class="mail-contacts"></div><div class="mail-body">' +
-    '<div class="mail-thread" role="log"></div><textarea rows="3" maxlength="8000" aria-label="消息正文" placeholder="输入消息，Ctrl + Enter 发送"></textarea>' +
+    '<strong class="mail-heading ellipsis"></strong><div class="mail-thread" role="log"></div><textarea rows="3" maxlength="8000" aria-label="消息正文" placeholder="输入消息，Ctrl + Enter 发送"></textarea>' +
     '<div class="row"><small class="grow"></small><button class="primary">发送</button></div></div></div>', null,
     async () => {
       if (!view.peer || view.sending || view.send.disabled || !view.input.value.trim()) return false
@@ -289,7 +412,7 @@ async function openMailbox(preferred) {
       return false
     })
   const view = activeMailbox = { owner, peers, peer: preferred, drafts: new Map(), seq: 0,
-    list: $('.mail-contacts'), thread: $('.mail-thread'), input: $('.mail-body textarea'),
+    list: $('.mail-contacts'), heading: $('.mail-heading'), thread: $('.mail-thread'), input: $('.mail-body textarea'),
     hint: $('.mail-body .row small'), send: $('.mail-body .primary') }
   view.list.onclick = (event) => {
     const target = event.target.closest('[data-peer]')
@@ -342,6 +465,10 @@ function openLocalFolder(initial, intent = 'switch', query = '') {
     try {
       const result = await api('folder_list', { path: directory, hidden: hidden.checked, query: filter })
       if (serial !== request || !dialog.open) return
+      if (base && result.cwd !== base && !result.cwd.startsWith(base === '/' ? '/' : base + '/')) {
+        list.textContent = '请选择仓库内部的文件夹，点击主页图标可返回仓库根目录。'
+        return
+      }
       cwd = path.value = result.cwd
       path.title = cwd
       path.scrollLeft = path.scrollWidth
@@ -415,5 +542,6 @@ function openLocalFolder(initial, intent = 'switch', query = '') {
   localIcons(dialog)
   dialog.showModal()
   search.focus()
-  void browse(initial || (source.cwd === data.scratchCwd ? '~' : source.cwd || '~'), query)
+  const start = source.cwd === data.scratchCwd ? '~' : source.cwd || '~'
+  void browse(initial || (intent === 'add' || intent === 'project' ? '~' : start), query)
 }

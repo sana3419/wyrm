@@ -1,19 +1,55 @@
-import "./brand.mjs"
 import fs from 'node:fs'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
-for (const pkg of ['schema', 'telemetry', 'tui', 'mcp', 'ai', 'agent', 'coding-agent']) {
-  const dir = path.resolve('packages', pkg)
-  // Avoid stale compiled entry points when a module is removed.
-  fs.rmSync(path.join(dir, 'dist'), { recursive: true, force: true })
-  execFileSync(
-    process.execPath,
-    ['node_modules/typescript/bin/tsc', '--project', path.join(dir, 'tsconfig.json')],
-    { stdio: 'inherit' },
+
+const root = path.resolve(import.meta.dirname, '..')
+const packages = ['schema', 'telemetry', 'tui', 'mcp', 'ai', 'agent', 'coding-agent']
+const stage = fs.mkdtempSync(path.join(root, '.wyrm-build-'))
+const installed = []
+let preserve = false
+try {
+  // Finish all compilers and asset copies before touching the previous build.
+  for (const pkg of packages) {
+    const dir = path.join(root, 'packages', pkg)
+    const out = path.join(stage, pkg)
+    execFileSync(
+      process.execPath,
+      ['node_modules/typescript/bin/tsc', '--project', path.join(dir, 'tsconfig.json'), '--outDir', out],
+      { cwd: root, stdio: 'inherit' },
+    )
+    fs.cpSync(path.join(dir, 'src'), out, {
+      recursive: true,
+      filter: (file) => !file.endsWith('.ts'),
+    })
+  }
+  fs.chmodSync(path.join(stage, 'coding-agent/cli.js'), 0o755)
+  fs.accessSync(path.join(stage, 'coding-agent/core/workbench/http.mjs'))
+  // Build identity for the workbench snapshot: the frontend compares this with
+  // its own version and warns once when the running server is an older build.
+  fs.writeFileSync(
+    path.join(stage, 'coding-agent/build-info.json'),
+    JSON.stringify({ version: JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).version, builtAt: Date.now() }, null, 2),
   )
-  fs.cpSync(path.join(dir, 'src'), path.join(dir, 'dist'), {
-    recursive: true,
-    filter: (p) => !p.endsWith('.ts'),
-  })
+  await import('./brand.mjs')
+
+  for (const pkg of packages) {
+    const dest = path.join(root, 'packages', pkg, 'dist')
+    const previous = fs.existsSync(dest) ? path.join(stage, pkg + '.previous') : null
+    if (previous) fs.renameSync(dest, previous)
+    installed.push({ pkg, dest, previous })
+    fs.renameSync(path.join(stage, pkg), dest)
+  }
+} catch (error) {
+  for (const { pkg, dest, previous } of installed.reverse()) {
+    try {
+      if (fs.existsSync(dest)) fs.renameSync(dest, path.join(stage, pkg))
+      if (previous) fs.renameSync(previous, dest)
+    } catch (rollbackError) {
+      preserve = true
+      console.error('无法自动恢复 ' + pkg + '，已保留构建目录 ' + stage, rollbackError)
+    }
+  }
+  throw error
+} finally {
+  if (!preserve) fs.rmSync(stage, { recursive: true, force: true })
 }
-fs.chmodSync('packages/coding-agent/dist/cli.js', 0o755)
