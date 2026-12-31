@@ -2755,3 +2755,9 @@ button.danger:hover { background: #da383814 }
 /* 完全访问权限提示色 */
 .permission-picker.full-access { background: #fff0d9; color: #884207; border-color: #eacb9e }
 :root[data-theme="dark"] .permission-picker.full-access { background: #392e23; color: #ffd19c; border-color: #644c35 }
+
+/* 模型思考档位配置 */
+.effort-config { display: flex; flex-direction: column; gap: 4px; padding: 4px 0; }
+.effort-row { display: grid; grid-template-columns: 110px minmax(0, 1fr); gap: 8px; align-items: center; }
+.effort-row label { display: flex; align-items: center; gap: 5px; font-size: 13px; }
+.effort-row input[type=text], .effort-row input:not([type]) { font-size: 12px; padding: 4px 7px; }

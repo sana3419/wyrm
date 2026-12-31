@@ -2763,8 +2763,8 @@ document.onclick = async (e) => {
       openMenu([
         ...data.models.map((m) => ({ label: m.label, detail: m.description !== m.label ? m.description : '',
           checked: m.key === s.model, action: 'model', value: m.key })),
-        ...(levels.length > 1 ? [{ label: '思考强度', action: 'seteffort', value: effort,
-          choices: levels.map((value) => ({ value, label: effortNames[value] || value })) }] : []),
+        ...(levels.length > 1 ? [{ label: '推理力度', icon: 'brain', detail: effortNames[effort] || effort,
+          children: levels.map((value) => ({ label: effortNames[value] || value, checked: value === effort, action: 'seteffort', value })) }] : []),
         ...(!data.models.length ? [{ label: '尚未配置模型', detail: '请前往设置中的「模型与供应商」添加。', icon: 'info' }] : []),
       ], b, 'model-menu')
       break
@@ -2886,12 +2886,25 @@ document.onclick = async (e) => {
       if (modal.querySelector('[name=modelInputText]').checked) input.push('text')
       if (modal.querySelector('[name=modelInputImage]').checked) input.push('image')
       const sampling = modal.querySelector('[name=modelSampling]').value.trim()
+      const effortMap = {}
+      let effortCustomized = false
+      for (const level of ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']) {
+        const cb = modal.querySelector('[name=effort_' + level + ']')
+        if (!cb) continue
+        const val = modal.querySelector('[name=effortmap_' + level + ']').value.trim()
+        const defSupported = !['xhigh', 'max'].includes(level)
+        if (cb.checked) {
+          if (val) { effortMap[level] = val; effortCustomized = true }
+          else if (!defSupported) { effortMap[level] = level; effortCustomized = true }
+        } else { effortMap[level] = null; effortCustomized = true }
+      }
       Object.assign(model, {
         name: modal.querySelector('[name=modelName]').value.trim(),
         contextWindow: Number(modal.querySelector('[name=modelContext]').value) || undefined,
         maxTokens: Number(modal.querySelector('[name=modelMaxOutput]').value) || undefined,
         reasoning: modal.querySelector('[name=modelReasoning]').checked,
         input: input.length ? input : ['text'],
+        thinkingLevelMap: effortCustomized ? effortMap : undefined,
         ...(sampling ? { samplingParams: sampling } : {}),
       })
       providerEditingModel = null

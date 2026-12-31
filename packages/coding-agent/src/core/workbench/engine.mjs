@@ -172,6 +172,7 @@ export async function engine(home, workflows, registry) {
         contextWindow: m.contextWindow,
         maxTokens: m.maxTokens,
         input: m.input,
+        thinkingLevelMap: m.thinkingLevelMap,
         hasSamplingParams: !!m.samplingParams && Object.keys(m.samplingParams).length > 0,
       })),
     }))

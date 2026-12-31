@@ -195,6 +195,15 @@ function providerModelEditor() {
     '<div class="row"><label><input type="checkbox" name="modelReasoning" ' + (m.reasoning ? 'checked' : '') + '> 支持推理</label>' +
     '<label><input type="checkbox" name="modelInputText" ' + (input.includes('text') ? 'checked' : '') + '> 文本输入</label>' +
     '<label><input type="checkbox" name="modelInputImage" ' + (input.includes('image') ? 'checked' : '') + '> 图片输入</label></div>' +
+    '<details class="advanced-settings"><summary>思考档位（按模型能力）</summary><div class="effort-config">' +
+      ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].map((level) => {
+        const map = m.thinkingLevelMap || {}
+        const supported = map[level] === undefined ? !['xhigh', 'max'].includes(level) : map[level] !== null
+        const val = typeof map[level] === 'string' ? map[level] : ''
+        return '<div class="effort-row"><label><input type="checkbox" name="effort_' + level + '" ' + (supported ? 'checked' : '') + '> ' + (effortNames[level] || level) + '</label>' +
+          '<input name="effortmap_' + level + '" value="' + esc(val) + '" placeholder="映射值，空=默认"></div>'
+      }).join('') +
+      '<p class="hint">勾选=支持该档位，取消=隐藏。超高/最高需显式映射才出现；映射值留空用档位名。仅「支持推理」开启时生效。</p></div></details>' +
     '<details class="advanced-settings"><summary>高级设置</summary><label>采样参数（JSON，仅 OpenAI 兼容接口）</label><textarea name="modelSampling" rows="3" placeholder="{}">' + (m.hasSamplingParams ? '' : '') + '</textarea>' + (m.hasSamplingParams ? '<p class="hint">已配置采样参数；留空保留，输入 {} 可清除。</p>' : '') + '</details>' +
     '<div class="row"><button class="primary" data-a="savemodel">保存模型详情</button>' + btn('cancelmodel', '取消', 'outline tiny') + '</div></div>'
 }
