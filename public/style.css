@@ -2704,3 +2704,50 @@ button.danger:hover { background: #da383814 }
 .branch-toggle { display: inline-flex; align-items: center; gap: 4px; background: none; border: 0; color: var(--muted); font-size: 11px; cursor: pointer; padding: 2px 4px; }
 .branch-toggle:hover { color: var(--ink); }
 .branch-toggle svg { width: 13px; height: 13px; }
+/* Conversation families and local messages */
+#sidebar .family-head {
+  grid-template-columns: minmax(0, max-content) 24px minmax(26px, 1fr);
+}
+#sidebar .family-head .session-menu-btn { grid-column: 3; justify-self: end }
+#sidebar .family-head .family-toggle { grid-column: 2; grid-row: 1; padding: 4px }
+#sidebar .family-head .family-toggle svg { width: 14px; height: 14px }
+#sidebar .family-head .session-meta { grid-column: 1 / 3 }
+#sidebar .branch-list { margin: 1px 0 5px 30px; padding-left: 6px; border-left: 1px solid var(--rule) }
+#sidebar .branch-list :is(.session,.session-meta) { padding-left: 9px }
+#sidebar .session-row:focus-within .session-menu-btn { opacity: 1 }
+.mail-button { position: relative }
+.mail-badge:not(:empty), .mail-contacts b {
+  font-size: 10px;
+  line-height: 15px;
+  padding-inline: 4px;
+  min-width: 15px;
+  text-align: center;
+  border-radius: 12px;
+  color: white;
+  background: #6951df;
+}
+.mail-badge:not(:empty) { position: absolute; top: -2px; right: -3px }
+.mail-badge:empty { display: none }
+#modal:has(.mail-layout) { width: min(740px, 94vw); padding: 20px }
+.mail-layout { display: grid; grid-template-columns: minmax(140px, 30%) minmax(0, 1fr); gap: 16px; height: min(510px, 61dvh) }
+.mail-contacts, .mail-thread { overflow: auto; min-height: 0; scrollbar-width: thin }
+.mail-contacts { border-right: 1px solid var(--rule); padding-right: 9px }
+.mail-contacts button { display: grid; width: 100%; grid-template-columns: minmax(0, 1fr) auto; gap: 2px; text-align: left; padding: 9px 10px; font-size: 13px }
+.mail-contacts small { grid-column: 1 / -1; font-size: 11px }
+.mail-contacts button:hover { background: var(--bg) }
+.mail-contacts button[aria-pressed=true] { background: var(--soft); color: var(--ink) }
+.mail-body { display: flex; flex-direction: column; gap: 10px; min-width: 0; min-height: 0 }
+.mail-thread { flex: 1; padding-right: 4px }
+.mail-line { margin-bottom: 14px; overflow-wrap: anywhere }
+.mail-line small { display: block; margin-bottom: 4px; font-size: 11px }
+.mail-line > div { white-space: pre-wrap; width: fit-content; max-width: 92%; padding: 8px 12px; border-radius: 12px; background: var(--bg) }
+.mail-line.mine small { text-align: right }
+.mail-line.mine > div { margin-left: auto; background: var(--soft) }
+.mail-empty { text-align: center; padding: 14% 8%; overflow-wrap: anywhere }
+#modal .mail-body textarea { min-height: 58px; max-height: 26vh; resize: none }
+.mail-body .primary { padding: 7px 15px }
+@media (max-width: 580px) {
+  .mail-layout { grid-template-columns: 1fr; grid-template-rows: auto 1fr; gap: 8px; height: 65dvh }
+  .mail-contacts { display: flex; padding: 0 0 6px; border: 0; border-bottom: 1px solid var(--rule); max-height: 80px }
+  .mail-contacts button { width: 134px; flex: none }
+}

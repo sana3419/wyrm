@@ -137,8 +137,8 @@ function sessionMenu(sessionId, anchor) {
     ({ label: section.name, icon: 'folder', action: 'movetosection', sessionId, value: section.id, checked: item.sectionId === section.id }))
   openMenu([
     { label: '重命名', icon: 'pencil', action: 'renamesession', value: sessionId },
-    { label: item.pinnedAt ? '取消置顶' : '置顶', icon: 'pin', action: 'pinsession', value: sessionId },
-    ...(sections.length ? [{ label: '移动到分区', icon: 'folder-input', children: [
+    ...(item.parent ? [] : [{ label: item.pinnedAt ? '取消置顶' : '置顶', icon: 'pin', action: 'pinsession', value: sessionId }]),
+    ...(!item.parent && sections.length ? [{ label: '移动到分区', icon: 'folder-input', children: [
       { label: '按工作区显示', action: 'movetosection', value: '', sessionId, checked: !item.sectionId }, ...sections] }] : []),
     { label: '创建会话分支', icon: 'git-branch', action: 'forksession', value: sessionId },
     { label: '复制会话 ID', icon: 'copy', action: 'copysessionid', value: sessionId },
@@ -180,6 +180,132 @@ function renameSessionDialog(sessionId) {
 }
 document.addEventListener('dblclick', (e) => {
   const row = e.target.closest('[data-session-id]')
-  if (row && !e.target.closest('.session-menu-btn')) renameSessionDialog(row.dataset.sessionId)
+  if (row && !e.target.closest('.session-menu-btn, .family-toggle')) renameSessionDialog(row.dataset.sessionId)
   else if (e.target.closest('#top h1') && !draft && mode === 'chat') renameSessionDialog(id)
 })
+// The editor and the human reader have independent read cursors. Reading
+// a conversation here must not consume messages addressed to the model.
+let activeMailbox = null
+function unreadMail(session, peer) {
+  return (session?.mail || []).filter((m) => m.to === session.id && !m.seen && (!peer || m.from === peer)).length
+}
+function patchMail({ sessionId, type, payload }) {
+  const target = data?.sessions.find((item) => item.id === sessionId)
+  if (!target) return
+  const mail = (target.mail ??= [])
+  if (type === 'mail_received') {
+    if (mail.some((m) => m.id === payload.entry.id)) return
+    mail.push(payload.entry)
+    if (payload.entry.to === sessionId && !activeMailbox && data.settings?.notifications?.completion !== false)
+      toast(payload.entry.fromTitle + ' → ' + target.title + ' 有新消息')
+  } else {
+    const ids = new Set(payload.ids)
+    for (const m of mail) if (ids.has(m.id)) m[payload.agent ? 'agentRead' : 'seen'] = true
+  }
+  if (id === sessionId) {
+    const badge = $('#top .mail-badge')
+    if (badge) badge.textContent = unreadMail(target) || ''
+    if (activeMailbox?.owner === id && !payload.agent) renderMailbox(activeMailbox)
+  }
+  sidebar()
+}
+async function updateContacts(view) {
+  const seq = ++view.seq
+  try {
+    const peers = await api('list_peers', { id: view.owner })
+    if (seq !== view.seq || view !== activeMailbox) return
+    view.peers = peers
+    renderMailbox(view)
+  } catch (error) {
+    if (view === activeMailbox) toast(error.message)
+  }
+}
+function renderMailbox(view) {
+  if (!view.list.isConnected || activeMailbox !== view) return
+  const source = data.sessions.find((item) => item.id === view.owner)
+  if (!source || source.deletedAt || source.archivedAt || id !== view.owner) { modal.close(); return }
+  const mail = source.mail || []
+  const peers = new Map(view.peers.map((p) => [p.id, p]))
+  // Keep the transcript readable after a child finishes. It is no longer a
+  // valid destination, even if this dialog was open when it finished.
+  for (const m of mail) {
+    const mine = m.from === source.id
+    const other = mine ? m.to : m.from
+    if (!peers.has(other)) peers.set(other, { id: other, title: mine ? m.toTitle : m.fromTitle,
+      kind: mine ? m.toKind : m.fromKind, inactive: true })
+  }
+  const contacts = [...peers.values()]
+  const kinds = { main: '主对话', branch: '分支', child: '子代理' }
+  if (!peers.has(view.peer)) view.peer = contacts.find((p) => unreadMail(source, p.id))?.id || contacts[0]?.id
+  view.list.innerHTML = contacts.map((peer) => {
+    const count = unreadMail(source, peer.id)
+    return '<button type="button" data-peer="' + esc(peer.id) + '" aria-pressed="' + (view.peer === peer.id) +
+      '" title="' + esc(peer.title) + '"><span class="ellipsis">' + esc(peer.title) + '</span>' +
+      (count ? '<b>' + count + '</b>' : '') + '<small>' + kinds[peer.kind] +
+      (peer.inactive ? ' · 已结束' : peer.running ? ' · 运行中' : '') + '</small></button>'
+  }).join('') || '<p>暂无联系人</p>'
+  const peer = peers.get(view.peer)
+  const messages = mail.filter((m) => m.from === view.peer || m.to === view.peer)
+  const near = view.thread.scrollHeight - view.thread.clientHeight - view.thread.scrollTop < 44
+  view.thread.innerHTML = messages.map((m) => '<div class="mail-line' + (m.from === source.id ? ' mine' : '') +
+    '"><small>' + esc(m.from === source.id ? '我' : m.fromTitle) + ' · ' + esc(new Date(m.time).toLocaleString('zh-CN', {
+      month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })) + '</small><div>' + esc(m.text) + '</div></div>').join('') ||
+    '<p class="mail-empty">' + (!peer ? (source.parent ? '所属主对话当前不可用。' : '新建其他主对话、创建分支或启动子代理后，就能在这里联系。') :
+      '与「' + esc(peer.title) + '」还没有消息。') + '</p>'
+  if (near || view.lastPeer !== view.peer) view.thread.scrollTop = view.thread.scrollHeight
+  view.lastPeer = view.peer
+  view.input.disabled = view.send.disabled = !peer || !!peer.inactive || !!view.sending
+  view.hint.textContent = !peer ? '' : peer.inactive ? '当前只能查看记录' :
+    peer.running ? '对方正在运行，可在本轮读取' : '消息会留在收件箱，等待对方下次运行时读取'
+  const last = messages.findLast((m) => m.to === source.id && !m.seen)
+  if (last && !document.hidden && view.marking !== last.id) {
+    view.marking = last.id
+    void api('mail_seen', { id: source.id, peerId: view.peer, through: last.id }).catch(() => { view.marking = null })
+  }
+}
+async function openMailbox(preferred) {
+  const owner = id
+  const peers = await api('list_peers')
+  if (owner !== id || modal.open) return
+  show('会话消息', '<div class="mail-layout"><div class="mail-contacts"></div><div class="mail-body">' +
+    '<div class="mail-thread" role="log"></div><textarea rows="3" maxlength="8000" aria-label="消息正文" placeholder="输入消息，Ctrl + Enter 发送"></textarea>' +
+    '<div class="row"><small class="grow"></small><button class="primary">发送</button></div></div></div>', null,
+    async () => {
+      if (!view.peer || view.sending || view.send.disabled || !view.input.value.trim()) return false
+      view.sending = true
+      view.input.disabled = view.send.disabled = true
+      try {
+        await api('send_message', { id: owner, to: view.peer, text: view.input.value })
+        view.drafts.delete(view.peer)
+        view.input.value = ''
+      } catch (error) {
+        toast(error.message)
+        void updateContacts(view)
+      } finally {
+        view.sending = false
+        renderMailbox(view)
+        view.input.focus()
+      }
+      return false
+    })
+  const view = activeMailbox = { owner, peers, peer: preferred, drafts: new Map(), seq: 0,
+    list: $('.mail-contacts'), thread: $('.mail-thread'), input: $('.mail-body textarea'),
+    hint: $('.mail-body .row small'), send: $('.mail-body .primary') }
+  view.list.onclick = (event) => {
+    const target = event.target.closest('[data-peer]')
+    if (!target || view.sending) return
+    view.drafts.set(view.peer, view.input.value)
+    view.peer = target.dataset.peer
+    view.input.value = view.drafts.get(view.peer) || ''
+    renderMailbox(view)
+    view.input.focus()
+  }
+  view.input.onkeydown = (event) => {
+    if (event.key === 'Enter' && !event.isComposing && (event.ctrlKey || event.metaKey)) {
+      event.preventDefault()
+      view.input.form.requestSubmit()
+    }
+  }
+  renderMailbox(view)
+  view.input.focus()
+}

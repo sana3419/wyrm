@@ -44,30 +44,40 @@ function sidebarGroups(list) {
   for (const s of list) if (!groups.some((g) => g.items.includes(s))) groups.push({ cwd: s.cwd, name: s.title, items: [s] })
   return groups.filter((g) => g.items.length || data.ui?.showEmpty).map((g) => [g.name, sidebarSorted(g.items), g.cwd])
 }
-function sessionTree(list) {
-  const ids = new Set(list.map((s) => s.id))
-  const kids = new Map()
-  for (const s of list) if (s.parent && ids.has(s.parent)) {
-    if (!kids.has(s.parent)) kids.set(s.parent, [])
-    kids.get(s.parent).push(s)
+function rootOf(item) {
+  const seen = new Set()
+  while (item?.parent) {
+    if (item.rootId) return item.rootId
+    if (seen.has(item.id)) return null
+    seen.add(item.id)
+    const parent = data.sessions.find((x) => x.id === item.parent)
+    if (!parent) return item.parent
+    item = parent
   }
-  const roots = list.filter((s) => !(s.parent && ids.has(s.parent)))
-  const walk = (s, depth) => {
-    const children = sidebarSorted(kids.get(s.id) || [])
-    const foldKey = 'br:' + s.id
-    const collapsed = folded.has(foldKey)
-    let html = sessionRow(s, children.length ? { collapsed, foldKey } : null)
-    if (children.length && !collapsed) html += '<div class="branch-children">' + children.map((c) => walk(c, depth + 1)).join('') + '</div>'
-    return html
+  return item?.id
+}
+function sidebarTree(list) {
+  const present = new Set(list.map((x) => x.id))
+  const children = groupBy(list.filter((x) => x.parent), rootOf)
+  const roots = list.filter((x) => !x.parent || !present.has(rootOf(x)))
+  const row = (item) => {
+    const branches = children.get(item.id) || []
+    if (!branches.length) return sessionRow(item)
+    const closed = folded.has('branch:' + item.id)
+    const unread = closed && branches.some((x) => unreadMail(x) || x.resultRevision > x.readRevision)
+    return '<div class="session-family">' + sessionRow(item, { closed, unread }) +
+      (closed ? '' : '<div class="branch-list">' + sidebarSorted(branches).map((x) => sessionRow(x, null, true)).join('') + '</div>') + '</div>'
   }
-  return roots.map((r) => walk(r, 0)).join('')
+  return { roots, row }
 }
 function renderSidebar() {
   const ui = data.ui || {}
   const all = sidebarSessions()
-  const active = all.filter((s) => !s.archivedAt)
+  const tree = sidebarTree(all.filter((s) => !s.archivedAt))
+  const active = tree.roots
   const pinned = sidebarSorted(active.filter((s) => s.pinnedAt)).sort((a, b) => (a.pinOrder ?? 0) - (b.pinOrder ?? 0))
   const archived = sidebarSorted(all.filter((s) => s.archivedAt))
+  const archivedTree = sidebarTree(archived)
   const trash = sidebarSorted(data.sessions.filter((s) => s.deletedAt))
   const sectionSessions = (id) => sidebarSorted(active.filter((s) => s.sectionId === id))
   const workspaceList = active.filter((s) => !s.pinnedAt && !s.sectionId)
@@ -85,10 +95,10 @@ function renderSidebar() {
       nav('flows', 'workflow', '工作流', '', mode === 'flows') +
     '</div>' +
     '<div class="projectList">' +
-      (pinned.length ? sessionGroup('已置顶', pinned) : '') +
+      (pinned.length ? sessionGroup('已置顶', pinned, tree.row) : '') +
       (data.sections || []).filter((sec) => !sec.hidden).map((sec) =>
         '<div class="sessionGroup custom-section" data-section="' + esc(sec.id) + '">' + sectionHeader(sec.name, 'sectionmenu', sec.id, sectionSessions(sec.id).length) +
-        (sec.collapsed ? '' : sectionSessions(sec.id).map(sessionRow).join('')) + '</div>').join('') +
+        (sec.collapsed ? '' : sectionSessions(sec.id).map(tree.row).join('')) + '</div>').join('') +
       '<div class="row sectionLabel"><span class="grow">会话</span>' +
         ib('addsection', 'plus', '新建分区', '', 'tiny') +
         ib('sidebaroptions', 'sliders-horizontal', '分组与排序', '', 'tiny') +
@@ -101,10 +111,10 @@ function renderSidebar() {
             btn('fold', icon(folded.has(foldedKey) ? 'chevron-right' : 'chevron-down') + icon('folder-closed') + '<span class="grow ellipsis">' + esc(name) + '</span>', 'workspace-label', foldedKey) +
             (cwd ? ib('workspacemenu', 'ellipsis', '工作区菜单', cwd, 'tiny') : '') +
           '</div>' +
-          (folded.has(foldedKey) ? '' : sessionTree(list)) +
+          (folded.has(foldedKey) ? '' : list.map(tree.row).join('')) +
           '</div>'
       }).join('') +
-      (archived.length ? '<div class="row sectionLabel archivedToggle">' + btn('archived', icon('archive') + (showArchived ? '隐藏归档' : '已归档 ' + archived.length), 'nav') + '</div>' + (showArchived ? sessionGroup('已归档', archived) : '') : '') +
+      (archived.length ? '<div class="row sectionLabel archivedToggle">' + btn('archived', icon('archive') + (showArchived ? '隐藏归档' : '已归档 ' + archived.length), 'nav') + '</div>' + (showArchived ? sessionGroup('已归档', archivedTree.roots, archivedTree.row) : '') : '') +
       (trash.length ? '<div class="row sectionLabel"><span class="grow">回收站</span><small>' + trash.length + '</small></div>' + trash.map(sessionRow).join('') : '') +
       (!active.length ? '<div class="empty"><p>没有可见会话</p>' + btn('new', icon('plus') + '新建会话', 'outline') + '</div>' : '') +
     '</div><div class="bottom">' +
@@ -118,7 +128,7 @@ function renderSidebar() {
       e.preventDefault()
       const dragged = e.dataTransfer.getData('text/session-id')
       const over = e.target.closest('[data-session-id]')?.dataset.sessionId
-      const ids = data.sessions.filter((s) => s.pinnedAt && !s.deletedAt).sort((a, b) => (a.pinOrder ?? 0) - (b.pinOrder ?? 0)).map((s) => s.id)
+      const ids = active.filter((s) => s.pinnedAt).sort((a, b) => (a.pinOrder ?? 0) - (b.pinOrder ?? 0)).map((s) => s.id)
       const from = ids.indexOf(dragged), to = ids.indexOf(over)
       if (from < 0 || to < 0 || from === to) return
       ids.splice(from, 1)

@@ -226,6 +226,13 @@ async function switchTo(next) {
   }
   panelMemory.set(id, panelMode)
   panelMode = panelMemory.get(next) || 'overview'
+  const selected = data.sessions.find((item) => item.id === next)
+  if (selected?.parent) {
+    const root = rootOf(selected)
+    folded.delete('branch:' + root)
+    const main = data.sessions.find((item) => item.id === root)
+    if (main) folded.delete(main.worktree?.root || main.cwd)
+  }
   searchHits = []
   searchCursor = null
   query = ''
@@ -252,27 +259,31 @@ async function switchTo(next) {
   closePanels()
   render()
 }
-function sessionRow(x, branch) {
+function sessionRow(x, family = null, nested = false) {
   const pending = data.pending.some((p) => p.session === x.id)
   const status = data.ui?.showStatus === false ? 'idle' : pending || x.planApproval?.state === 'awaiting' ? 'waiting' : data.busy.includes(x.id) ? 'running' : x.failed ? 'failed' : (x.readRevision || 0) < (x.resultRevision || 0) ? 'unread' : 'idle'
-  const statusIcon = status === 'waiting' ? '<b class="dot attention"></b>' : status === 'running' ? '<b class="dot"></b>' : status === 'failed' ? '<b class="dot error"></b>' : status === 'unread' ? '<b class="dot unread"></b>' : ''
+  const statusIcon = unreadMail(x) || family?.unread ? '<b class="dot unread" title="有未读消息"></b>' : status === 'waiting' ? '<b class="dot attention"></b>' : status === 'running' ? '<b class="dot"></b>' : status === 'failed' ? '<b class="dot error"></b>' : status === 'unread' ? '<b class="dot unread"></b>' : ''
   const meta = []
   if (data.ui?.showTime && x.activityAt) meta.push(new Date(x.activityAt).toLocaleDateString())
   if (data.ui?.showModel && x.model) meta.push(x.model.split('/').pop())
   if (data.ui?.showBranch && x.worktree?.branch) meta.push(x.worktree.branch)
   const main = btn(
     'switch',
-    (x.parent ? icon('git-branch') : '') +
+    (x.parent && !nested ? icon('git-branch') : '') +
       '<span class="grow ellipsis">' + esc(x.title) + '</span>' +
       statusIcon,
     'session ' + (x.id === id && mode === 'chat' ? 'selected' : ''),
     x.id,
     x.title,
   )
-  const chevron = branch ? btn('fold', icon(branch.collapsed ? 'chevron-right' : 'chevron-down'), 'branch-chevron', branch.foldKey) : ''
-  return '<div class="session-row" data-session-id="' + esc(x.id) + '"' + ' draggable="true">' + main + chevron + ib('sessionmenu', 'ellipsis', '会话操作', x.id, 'session-menu-btn') + (meta.length ? '<small class="session-meta">' + esc(meta.join(' · ')) + '</small>' : '') + '</div>'
+  const toggle = family ? '<button type="button" class="icon family-toggle" data-a="fold" data-v="branch:' +
+    esc(x.id) + '" aria-expanded="' + !family.closed + '" aria-label="' + (family.closed ? '展开分支' : '收起分支') + '">' +
+    icon(family.closed ? 'chevron-right' : 'chevron-down') + '</button>' : ''
+  return '<div class="session-row' + (family ? ' family-head' : '') + '" data-session-id="' + esc(x.id) +
+    '" draggable="' + !nested + '">' + main + toggle + ib('sessionmenu', 'ellipsis', '会话操作', x.id, 'session-menu-btn') +
+    (meta.length ? '<small class="session-meta">' + esc(meta.join(' · ')) + '</small>' : '') + '</div>'
 }
-function sessionGroup(title, list) {
+function sessionGroup(title, list, row) {
   if (!list.length) return ''
   return (
     '<div class="sessionGroup"><div class="row sectionLabel"><span>' +
@@ -280,7 +291,7 @@ function sessionGroup(title, list) {
     '</span><small>' +
     list.length +
     '</small></div>' +
-    list.map(sessionRow).join('') +
+    list.map(row).join('') +
     '</div>'
   )
 }
@@ -936,6 +947,7 @@ function childTree() {
       'child ' + c.status,
       c.id,
     ) +
+    (c.status === 'in_progress' && !s.parent && data.busy.includes(c.id) ? ib('mailbox', 'message-circle', '联系子代理', c.id, 'tiny') : '') +
     (c.status === 'in_progress' ? ib('stop', 'square', '停止子代理', c.id, 'tiny') : '') +
     '</div>' +
     (idx.byParent.get(c.id) || []).map((x) => render(x, depth + 1)).join('')
@@ -1432,6 +1444,8 @@ function render() {
     esc(draft ? '新会话' : s.title) +
     '</h1><span class="grow"></span>' +
     (flowSession ? ib('chat', 'messages-square', '返回会话') : draft ? '' : ib('fork', 'git-branch-plus', '创建分支')) +
+    (draft || s.archivedAt ? '' : btn('mailbox', icon('messages-square') + '<b class="mail-badge">' +
+      (unreadMail(s) || '') + '</b>', 'icon mail-button', '', '会话消息')) +
     (draft ? '' : ib('more', 'ellipsis', '会话选项')) +
     ib('right', 'panel-right', '显示检查器', '', layout.classList.contains('rightOff') ? '' : 'mobileOnly')
   const open = [...feed.querySelectorAll('details[open][data-detail]')].map((x) => x.dataset.detail)
@@ -1748,6 +1762,10 @@ let initialSnapshot = true
 events.onmessage = (e) => {
   online = true
   const event = JSON.parse(e.data)
+  if (event.type === 'mail_received' || event.type === 'mail_read') {
+    patchMail(event)
+    return
+  }
   if (initialSnapshot && event.type === 'snapshot') {
     initialSnapshot = false
     if (localStorage.wyrmStartup === 'draft') {
@@ -1778,6 +1796,7 @@ events.onmessage = (e) => {
   const previousId = id
   const currentChanged = event.sessionId === id
   data = event.payload
+  if (activeMailbox) void updateContacts(activeMailbox)
   if (!draft && previousId && !data.sessions.some((x) => x.id === previousId && !x.deletedAt && (showArchived || !x.archivedAt))) {
     const next = sidebarSorted(data.sessions.filter((x) => !x.archivedAt && !x.deletedAt))[0]
     void switchTo(next?.id)
@@ -2145,6 +2164,9 @@ document.onclick = async (e) => {
       await api('compact')
       toast('已压缩上下文，计划与审批状态保留')
       render()
+      break
+    case 'mailbox':
+      await openMailbox(v)
       break
     case 'sessionmenu':
       sessionMenu(v, b)
@@ -3228,6 +3250,7 @@ modal.oncancel = (event) => {
   if (modal.querySelector('form[data-submitting] #restore-mode')) event.preventDefault()
 }
 modal.onclose = () => {
+  activeMailbox = null
   modal.style.width = ''
   modal.classList.remove('settings-modal')
 }
