@@ -952,6 +952,7 @@ async function loadInspectorPanel() {
 async function sendTerminal(data) {
   if (!terminalId) terminalId = (await api('terminal_open', {})).terminalId
   await api('terminal_input', { terminalId, data: data + '\n' })
+  setTimeout(() => loadGitInfo(true), 400)
 }
 function terminalPatch(p) {
   if (p.terminalId !== terminalId) return
@@ -1416,8 +1417,9 @@ function notifyApprovals() {
   }
   for (const k of notifiedApprovals) if (!live.has(k)) notifiedApprovals.delete(k)
 }
-async function loadGitInfo() {
-  if (!s || gitCwd === s.cwd || s.cwd === data.scratchCwd) return
+async function loadGitInfo(force = false) {
+  if (!s || s.cwd === data.scratchCwd) return
+  if (!force && gitCwd === s.cwd) return
   const cwd = gitCwd = s.cwd
   gitInfo = { current: '', local: [] }
   try {
@@ -1428,6 +1430,9 @@ async function loadGitInfo() {
     if (!browsing()) renderWorkspace()
   } catch {}
 }
+// Branch display can go stale after terminal git ops or another session sharing
+// the directory switches branches; refresh on focus and after terminal input.
+window.addEventListener('focus', () => { if (data && s && !draft && !browsing()) loadGitInfo(true) })
 const permissionNames = { ask: '询问', read: '只读', plan: '先批准计划', full: '完全访问' }
 const permissionDescriptions = {
   ask: '按权限规则确认写入和命令执行。',
@@ -2196,17 +2201,31 @@ document.onclick = async (e) => {
     case 'terminalkey': {
       const sequence = { 'Ctrl+C': '', 'Ctrl+D': '', Tab: '\t', '↑': '[A', '↓': '[B' }[v] || ''
       await api('terminal_input', { terminalId, data: sequence })
+      setTimeout(() => loadGitInfo(true), 400)
       break
     }
     case 'runblock': {
       const { command } = JSON.parse(v)
-      const terminal = data.terminals?.find((t) => t.terminalId === terminalId)
+      // Lock the target terminal at confirmation time so a tab switch while the
+      // dialog is open cannot redirect the command to a different terminal.
+      const lockedId = terminalId || ''
+      const terminal = data.terminals?.find((t) => t.terminalId === lockedId)
       const cwd = terminal?.cwd || s.cwd
-      show('运行命令', '<p>目标目录</p><pre class="output">' + esc(cwd) + '</pre><p>完整命令</p><pre class="output">' + esc(command) + '</pre>', '运行', async () => {
-        if (!terminalId) terminalId = (await api('terminal_open', {})).terminalId
-        await sendTerminal(command)
+      const note = terminal
+        ? '命令发送到当前选中终端。下方是该终端的创建目录；若 shell 已 cd，实际执行目录以终端当前目录为准。'
+        : '将新建一个终端并在其中运行（创建目录如下）。'
+      show('运行命令', '<p>目标目录（终端创建目录）</p><pre class="output">' + esc(cwd) + '</pre><p class="hint">' + esc(note) + '</p><p>完整命令</p><pre class="output">' + esc(command) + '</pre>', '运行', async () => {
+        let target = lockedId
+        if (target) {
+          if (!data.terminals?.some((t) => t.terminalId === target)) throw Error('目标终端已退出，请重新选择终端后再运行。')
+        } else {
+          target = (await api('terminal_open', {})).terminalId
+          terminalId = target
+        }
+        await api('terminal_input', { terminalId: target, data: command + '\n' })
         panelMode = 'terminal'
         inspector()
+        setTimeout(() => loadGitInfo(true), 400)
       })
       break
     }
@@ -2280,8 +2299,13 @@ document.onclick = async (e) => {
       input.focus()
       break
     case 'diffcomment': {
-      const selected = window.getSelection()?.toString() || ''
+      const sel = window.getSelection()
+      const selected = sel?.toString() || ''
       if (!selected) return toast('请先在 Diff 中选中要评论的行')
+      // Scope the capture to this diff so selections elsewhere are not pulled in.
+      const diffEl = b.closest('.diff')
+      if (diffEl && sel.rangeCount && !diffEl.contains(sel.getRangeAt(0).commonAncestorContainer))
+        return toast('请在该 Diff 内选中要评论的行')
       input.value += (input.value ? '\n' : '') + '// ' + v + '\n' + selected
       input.focus()
       break

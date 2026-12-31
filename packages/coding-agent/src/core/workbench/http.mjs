@@ -538,7 +538,9 @@ function setupWorktree(s, requestedBranch) {
 function cleanupWorktree(s) {
   const w = s.worktree
   check(w?.creatorSessionId === s.id, '只能清理当前会话创建的工作目录')
-  check(!sessions.some((x) => x.id !== s.id && x.cwd === w.path), '其他会话仍在使用该目录')
+  const under = (cwd) => cwd === w.path || cwd.startsWith(w.path + path.sep)
+  check(!sessions.some((x) => x.id !== s.id && under(x.cwd)), '其他会话仍在使用该目录或其子目录')
+  check(![...terminals.terminals.values()].some((t) => under(t.cwd)), '该目录中仍有终端在运行，请先关闭相关终端')
   assertGitIdle(w.path)
   check(!gitOutput(w.path, ['status', '--porcelain']), '工作目录有未提交变更，拒绝清理')
   gitOutput(w.root, ['worktree', 'remove', w.path])
@@ -551,7 +553,7 @@ function cleanupWorktree(s) {
   s.cwd = w.root
   delete s.worktree
   // Drop the stale worktree project entry when no session references it anymore.
-  if (!sessions.some((x) => x.cwd === w.path)) {
+  if (!sessions.some((x) => under(x.cwd))) {
     const i = projects.findIndex((p) => p.cwd === w.path)
     if (i >= 0) projects.splice(i, 1)
   }
