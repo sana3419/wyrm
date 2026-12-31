@@ -667,7 +667,7 @@ function turnActions(m, i) {
   return (
     '<div class="turn-actions">' +
     m.actions.map((a) => btn(a.action, a.label, 'outline tiny', a.value || '')).join('') +
-    (usage?.total != null ? '<small>tokens ' + usage.total + '</small>' : '<small>用量未知</small>') +
+    (usage?.totalTokens != null ? '<small>tokens ' + usage.totalTokens + '</small>' : '<small>用量未知</small>') +
     ib('dismissactions', 'x', '关闭后续动作', m.turnId, 'tiny') +
     '</div>'
   )
@@ -940,7 +940,7 @@ function childTree() {
         esc(c.title) +
         '</span>' +
         badgeOf(c) +
-        (c.usage?.total ? '<small class="usage">' + c.usage.total + ' tok</small>' : '') +
+        (c.usage?.totalTokens ? '<small class="usage">' + c.usage.totalTokens + ' tok</small>' : '') +
         '<small>' +
         esc(label[c.status] || c.status) +
         '</small>',
@@ -1375,6 +1375,17 @@ function modelChoice() {
   const effort = [preference, data.settings?.defaultThinking].find((level) => levels.includes(level))
   return { model, levels, effort }
 }
+function contextUsage() {
+  const model = data.models.find((m) => m.key === s.model)
+  const window = model?.contextWindow || 0
+  const last = [...s.messages].reverse().find((m) => m.role === 'assistant' && m.usage?.totalTokens)
+  const tokens = last?.usage?.totalTokens || 0
+  return { tokens, window, percent: window > 0 ? Math.min(100, Math.round((tokens / window) * 100)) : null }
+}
+function contextRing() {
+  const { percent } = contextUsage()
+  return percent == null ? icon('circle-dashed') : '<span class="ctx-ring" style="--pct:' + percent + '" title="上下文已用 ' + percent + '%"></span>'
+}
 function modelControl() {
   const { model, levels, effort } = modelChoice()
   return '<span class="ellipsis">' + esc(model?.label || '未选择模型') + '</span>' +
@@ -1466,6 +1477,7 @@ function render() {
   $('#actions').innerHTML =
     ib('plus', 'plus', '添加与快捷操作') + '<span class="grow"></span>' +
     btn('models', modelControl(), 'toolbar-btn model-btn', '', '选择模型与思考强度') +
+    btn('context', contextRing(), 'toolbar-btn context-btn', '', '上下文用量') +
     (busy
       ? btn('steer', '插入指令', 'outline') +
         (data.queues?.find((q) => q.sessionId === id)?.count
@@ -2757,6 +2769,26 @@ document.onclick = async (e) => {
     case 'setpermission':
       if (draft) { draft.preferences.permissionMode = v; saveDraft(); inspector() }
       else await api('session_settings', { patch: { permissionMode: v } })
+      break
+    case 'context': {
+      const { tokens, window, percent } = contextUsage()
+      const fmt = (n) => (n >= 1000 ? (n / 1000).toFixed(1) + 'K' : String(n))
+      show('上下文用量', '<div class="ctx-panel">' +
+        (window > 0
+          ? '<div class="ctx-bar"><div style="width:' + percent + '%"></div></div>' +
+            '<p>已用 <b>' + fmt(tokens) + '</b> / ' + fmt(window) + '（' + percent + '%）· 剩余 ' + fmt(Math.max(0, window - tokens)) + '</p>'
+          : '<p class="hint">当前模型未配置上下文窗口，无法计算占比。请在「模型与供应商」的模型详情设置上下文窗口。</p>') +
+        '<p class="hint">按最近一轮真实用量估算。分类细分（对话/工具/系统提示词/技能/记忆等）需后续后端支持。</p>' +
+        '<div class="row">' + btn('compactnow', icon('archive') + '立即压缩', 'outline wide') + '</div></div>', null, null)
+      break
+    }
+    case 'compactnow':
+      if (data.busy.includes(id)) return toast('请等待当前任务完成')
+      await api('compact')
+      modal.close()
+      data = (await (await fetch('/state')).json()).payload
+      render()
+      toast('已压缩上下文')
       break
     case 'models': {
       const { levels, effort } = modelChoice()

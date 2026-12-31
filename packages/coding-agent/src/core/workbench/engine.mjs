@@ -97,6 +97,7 @@ export async function engine(home, workflows, registry) {
       label: ids.get(display(m)) > 1 ? display(m) + ' · ' + m.provider : display(m),
       description: display(m) !== m.id ? m.id : '',
       efforts: getSupportedThinkingLevels(m),
+      contextWindow: m.contextWindow,
     }))
     runtime = next
   }

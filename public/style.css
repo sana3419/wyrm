@@ -2761,3 +2761,10 @@ button.danger:hover { background: #da383814 }
 .effort-row { display: grid; grid-template-columns: 110px minmax(0, 1fr); gap: 8px; align-items: center; }
 .effort-row label { display: flex; align-items: center; gap: 5px; font-size: 13px; }
 .effort-row input[type=text], .effort-row input:not([type]) { font-size: 12px; padding: 4px 7px; }
+
+/* 上下文用量环形指示器与面板 */
+.context-btn { padding: 4px 6px; }
+.ctx-ring { display: inline-block; width: 16px; height: 16px; border-radius: 50%; background: conic-gradient(var(--violet) calc(var(--pct) * 1%), var(--rule) 0); -webkit-mask: radial-gradient(circle 5px at center, transparent 98%, #000 100%); mask: radial-gradient(circle 5px at center, transparent 98%, #000 100%); }
+.ctx-panel { display: flex; flex-direction: column; gap: 8px; }
+.ctx-bar { height: 8px; border-radius: 4px; background: var(--rule); overflow: hidden; }
+.ctx-bar > div { height: 100%; background: var(--violet); }
