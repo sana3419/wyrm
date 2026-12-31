@@ -579,12 +579,30 @@ function safeWorkspacePath(s, relative = '.') {
   return target
 }
 function mimeFor(file) {
+  const base = path.basename(file).toLowerCase()
+  const byName = {
+    dockerfile: 'text/x-dockerfile', makefile: 'text/x-makefile', 'cmakelists.txt': 'text/plain',
+    '.gitignore': 'text/plain', '.gitattributes': 'text/plain', '.editorconfig': 'text/plain',
+    '.env': 'text/plain', '.npmrc': 'text/plain', '.bashrc': 'text/plain', '.zshrc': 'text/plain',
+    '.prettierrc': 'application/json', '.eslintrc': 'application/json', license: 'text/plain',
+  }
+  if (byName[base]) return byName[base]
   const ext = path.extname(file).toLowerCase()
   return (
     {
-      '.md': 'text/markdown', '.txt': 'text/plain', '.js': 'text/javascript', '.mjs': 'text/javascript',
-      '.ts': 'text/typescript', '.json': 'application/json', '.html': 'text/html', '.css': 'text/css',
-      '.py': 'text/x-python', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
+      '.md': 'text/markdown', '.markdown': 'text/markdown', '.txt': 'text/plain', '.log': 'text/plain',
+      '.csv': 'text/csv', '.tsv': 'text/plain', '.ini': 'text/plain', '.cfg': 'text/plain', '.conf': 'text/plain',
+      '.js': 'text/javascript', '.mjs': 'text/javascript', '.cjs': 'text/javascript', '.jsx': 'text/javascript',
+      '.ts': 'text/typescript', '.tsx': 'text/typescript', '.mts': 'text/typescript', '.cts': 'text/typescript',
+      '.json': 'application/json', '.jsonc': 'application/json', '.html': 'text/html', '.htm': 'text/html',
+      '.vue': 'text/html', '.svelte': 'text/html', '.css': 'text/css', '.scss': 'text/css', '.less': 'text/css',
+      '.py': 'text/x-python', '.pyi': 'text/x-python', '.go': 'text/x-go', '.rs': 'text/x-rust',
+      '.sh': 'text/x-shellscript', '.bash': 'text/x-shellscript', '.zsh': 'text/x-shellscript',
+      '.yaml': 'text/yaml', '.yml': 'text/yaml', '.toml': 'text/toml', '.xml': 'application/xml',
+      '.sql': 'text/x-sql', '.c': 'text/x-c', '.h': 'text/x-c', '.cpp': 'text/x-c', '.hpp': 'text/x-c', '.cc': 'text/x-c',
+      '.java': 'text/x-java', '.kt': 'text/x-java', '.kts': 'text/x-java', '.rb': 'text/x-ruby', '.php': 'text/x-php',
+      '.swift': 'text/x-swift', '.lua': 'text/x-lua', '.r': 'text/plain', '.pl': 'text/plain', '.gradle': 'text/plain',
+      '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp',
       '.svg': 'image/svg+xml', '.pdf': 'application/pdf', '.zip': 'application/zip',
     }[ext] || 'application/octet-stream'
   )
@@ -593,12 +611,25 @@ function sessionArtifacts(s) {
   const items = []
   const seen = new Set()
   const add = (artifact, runId, nodeId) => {
-    if (!artifact?.id || seen.has(artifact.id)) return
-    seen.add(artifact.id)
-    items.push({ ...artifact, key: [s.id, runId || '', nodeId || '', artifact.id].join(':'), runId, nodeId })
+    if (!artifact?.id) return
+    // Dedup by run+node+id, not bare id: the same artifact id in different runs
+    // is a distinct artifact and must not be collapsed.
+    const key = [s.id, runId || '', nodeId || '', artifact.id].join(':')
+    if (seen.has(key)) return
+    seen.add(key)
+    items.push({ ...artifact, key, runId, nodeId })
   }
-  for (const m of s.messages || []) if (m.artifact) add(m.artifact)
-  if (s.lastRun?.nodes) for (const n of s.lastRun.nodes) if (n.artifact) add(n.artifact, s.lastRun.id, n.id)
+  for (const m of s.messages || []) if (m.artifact) add(m.artifact, m.runId || m.artifact?.meta?.runId)
+  // Aggregate historical runs' node artifacts, not just the latest run.
+  const runs = new Map()
+  if (s.lastRun?.nodes) runs.set(s.lastRun.id, s.lastRun.nodes)
+  for (const r of s.runs || []) {
+    const id = r.id ?? r
+    if (runs.has(id) || !/^[a-f0-9-]{36}$/.test(id)) continue
+    const run = load(path.join(home, 'runs', id, 'run.json'), null)
+    if (run?.nodes) runs.set(id, run.nodes)
+  }
+  for (const [runId, nodes] of runs) for (const n of nodes) if (n.artifact) add(n.artifact, runId, n.id)
   return items
 }
 function ask(s, e, signal) {
@@ -1482,9 +1513,8 @@ async function action(p) {
       const file = safeWorkspacePath(s, p.relativePath)
       const stat = fs.statSync(file)
       check(stat.isFile(), '目标不是普通文件')
-      const mime = mimeFor(file)
-      const textLike = /^text\//.test(mime) || /json|javascript|typescript|xml|python/.test(mime)
-      if (!textLike) return { path: p.relativePath, mime, size: stat.size, binary: true }
+      let mime = mimeFor(file)
+      const explicitlyBinary = /^(image\/(?!svg\+xml)|application\/(pdf|zip))/.test(mime)
       const fd = fs.openSync(file, 'r')
       const buffer = Buffer.alloc(Math.min(stat.size, 2 * 1024 * 1024))
       try {
@@ -1492,8 +1522,13 @@ async function action(p) {
       } finally {
         fs.closeSync(fd)
       }
+      // Content-based fallback: an unknown extension with no NUL bytes is text,
+      // so code/config files beyond the known map still preview correctly.
+      const hasNull = buffer.includes(0)
+      if (explicitlyBinary || hasNull) return { path: p.relativePath, mime, size: stat.size, binary: true }
+      if (mime === 'application/octet-stream') mime = 'text/plain'
       const content = buffer.toString('utf8')
-      return { path: p.relativePath, mime, size: stat.size, content, truncated: stat.size > buffer.length, binary: buffer.includes(0) }
+      return { path: p.relativePath, mime, size: stat.size, content, truncated: stat.size > buffer.length, binary: false }
     }
     case 'list_peers':
       return mailbox.peers(s.id)
@@ -1571,7 +1606,7 @@ async function action(p) {
     }
     case 'export_session': {
       const format = p.format === 'jsonl' ? 'jsonl' : 'markdown'
-      const includeTools = p.includeTools === true
+      const includeTools = p.includeTools === true || p.includeTools === 'on'
       const records = []
       for (const m of s.messages || []) {
         const record = { id: m.id, time: m.time, role: m.role, text: m.text || '' }
