@@ -739,7 +739,7 @@ function inspector() {
   const effective = sessionConfig()
   const permission = '<div class="permission-line">' + icon('shield-check') +
     '<span class="grow">权限模式</span>' +
-    btn('permissionpick', esc(permissionNames[effective.mode] || '询问') + icon('chevron-down'), 'permission-picker', '', '切换当前会话的权限模式') + '</div>'
+    btn('permissionpick', esc(permissionNames[effective.mode] || '询问') + icon('chevron-down'), 'permission-picker' + (effective.mode === 'full' ? ' full-access' : ''), '', '切换当前会话的权限模式') + '</div>'
   const pending = data.pending.find((x) => x.session === id)
   $('#inspector').innerHTML =
     '<div class="bar"><span class="grow">' +
@@ -1701,6 +1701,13 @@ function patch({ type, sessionId, payload: p }) {
         refreshModelControl()
         const picker = $('#inspector .permission-picker')
         if (picker) {
+          const full = sessionConfig().mode === 'full'
+          if (full !== picker.classList.contains('full-access')) {
+            fileItems = filePreview = null
+            filePath = ''
+            if (panelMode === 'files') void loadInspectorPanel()
+          }
+          picker.classList.toggle('full-access', full)
           picker.innerHTML = esc(permissionNames[sessionConfig().mode]) + icon('chevron-down')
           localIcons(picker)
         }

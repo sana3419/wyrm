@@ -2751,3 +2751,7 @@ button.danger:hover { background: #da383814 }
   .mail-contacts { display: flex; padding: 0 0 6px; border: 0; border-bottom: 1px solid var(--rule); max-height: 80px }
   .mail-contacts button { width: 134px; flex: none }
 }
+
+/* 完全访问权限提示色 */
+.permission-picker.full-access { background: #fff0d9; color: #884207; border-color: #eacb9e }
+:root[data-theme="dark"] .permission-picker.full-access { background: #392e23; color: #ffd19c; border-color: #644c35 }
