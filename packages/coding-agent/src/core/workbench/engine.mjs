@@ -264,6 +264,9 @@ export async function engine(home, workflows, registry) {
     delete cfg.providers[id].enabled
     delete cfg.providers[id].options
     if (!key) delete cfg.providers[id].apiKey
+    // ...old carries previous headers; drop them when extras decided not to keep
+    // them (e.g. endpoint origin/protocol changed) so old auth never leaks.
+    if (!extras.headers) delete cfg.providers[id].headers
     await commitProviders(previous, cfg, id)
     return providerList().find((p) => p.id === id)
   }

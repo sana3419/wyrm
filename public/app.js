@@ -3202,6 +3202,10 @@ document.onclick = async (e) => {
     case 'fetchprovider': {
       const form = Object.fromEntries(new FormData(modal.querySelector('form')))
       const saved = (data.providers || []).find((p) => p.id === form.providerId)
+      // Guard against a slow old request overwriting results after the user
+      // switched provider/editing target.
+      const seq = ++providerFetchSeq
+      const editing = settingsEditingProvider
       const list = await api('provider_models', {
         ...(saved ? { id: saved.id } : { id: null }),
         baseUrl: form.providerUrl,
@@ -3209,6 +3213,7 @@ document.onclick = async (e) => {
         key: form.providerKey,
         headers: form.providerHeaders || undefined,
       })
+      if (seq !== providerFetchSeq || settingsEditingProvider !== editing || !modal.open) return
       const known = new Map(providerDraftModels.map((m) => [m.id, m]))
       for (const id of list) if (!known.has(id)) providerDraftModels.push({ id })
       modal.querySelector('#providerModelArea').innerHTML = providerModelRows()

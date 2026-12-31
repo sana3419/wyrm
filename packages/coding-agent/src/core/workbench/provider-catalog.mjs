@@ -61,9 +61,19 @@ function jsonObject(value, label, allowScalars = false) {
 }
 
 export function providerExtras(input, saved) {
-  return {
-    headers: jsonObject(input.headers, '自定义请求头') ?? saved?.headers,
-  }
+  const custom = jsonObject(input.headers, '自定义请求头')
+  if (custom) return { headers: custom }
+  // No new headers supplied: only keep saved headers when both the endpoint
+  // origin and protocol are unchanged, so a previous provider's auth headers
+  // can never leak to a different address (mirrors the API-key origin guard).
+  if (!saved?.headers) return { headers: undefined }
+  let unchanged = false
+  try {
+    const api = input.api || saved.api
+    const next = providerAddress(input.baseUrl ?? saved.baseUrl, api)
+    unchanged = !!saved.baseUrl && api === saved.api && new URL(saved.baseUrl).origin === new URL(next).origin
+  } catch {}
+  return { headers: unchanged ? saved.headers : undefined }
 }
 
 export async function discoverProviderModels(input, saved) {

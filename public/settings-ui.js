@@ -7,6 +7,7 @@ let providerModelQuery = ''
 let providerEditingModel = null
 let providerDraftId = ''
 let providerClearKey = false
+let providerFetchSeq = 0
 let searchClearKeys = []
 const settingsCategories = [
   ['general', '常规', 'settings-2'], ['appearance', '外观', 'palette'], ['models', '模型与供应商', 'cpu'],
@@ -79,6 +80,15 @@ function renderSettingsPanel() {
   draw()
   modal.querySelector('.settings-nav .active')?.scrollIntoView({block:'nearest',inline:'nearest'})
 }
+// Default thinking options derive from the union of configured models' actual
+// capabilities, not a fixed range; clamped per model at request time.
+function defaultThinkingOptions() {
+  const order = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
+  const avail = new Set()
+  for (const m of data.models || []) for (const e of m.efforts || []) avail.add(e)
+  const opts = order.filter((l) => avail.has(l)).map((l) => [l, effortNames[l] || l])
+  return opts.length ? opts : [['medium', effortNames.medium || 'Medium']]
+}
 function settingsCategoryContent() {
   const cfg = data.config, st = data.settings || {}
   if (settingsCategory === 'general') return '<h3>常规</h3>' +
@@ -102,7 +112,7 @@ function settingsCategoryContent() {
     if (settingsEditingProvider) return providerEditForm(settingsEditingProvider)
     return '<div class="row"><h3 class="grow">模型与供应商</h3>' + btn('addprovider', icon('plus') + '添加供应商', 'primary') + '</div>' +
       settingsRow('默认模型', settingsSelect('defaultModel', st.defaultModel || '', [['', '未设置'], ...(data.models || []).map((m) => [m.key, m.label])])) +
-      settingsRow('默认推理力度', settingsSelect('defaultThinking', st.defaultThinking || 'medium', [['off', 'Off'], ['minimal', 'Minimal'], ['low', 'Low'], ['medium', 'Medium'], ['high', 'High'], ['xhigh', 'Extra']])) +
+      settingsRow('默认推理力度', settingsSelect('defaultThinking', st.defaultThinking || 'medium', defaultThinkingOptions())) +
       btn('savedefaultmodel', '保存默认模型', 'outline') +
       (data.providers || []).map((p) => '<div class="provider-row"><div class="grow"><b>' + esc(p.name) + '</b><small>' + esc(p.id) + ' · ' + esc(p.api) + ' · ' + p.models.length + ' 个模型</small></div>' +
         btn('editprovider', '编辑', 'outline tiny', p.id) + btn('deleteprovider', '删除', 'outline tiny danger', p.id) + '</div>').join('') +
