@@ -9,6 +9,15 @@ export { createMailbox, conversationRoot } from './mailbox.mjs';
 export * from "./plan.js";
 export { risk, Scheduler };
 export { loadHooks, runHooks } from './hooks.mjs';
+// Shared child execution policy: `permission` is the effective permission already
+// computed by dispatch (read when read-only / plan unapproved / requested read).
+// Both the SDK child path and the workbench offline child path use this so a
+// writable subagent can never be forced read-only on one path but not the other.
+export function childExecution(permission, parentMode, web) {
+    const writable = !web && (permission === 'ask' || permission === 'full');
+    const mode = !writable ? 'read' : permission === 'full' && parentMode === 'full' ? 'full' : 'ask';
+    return { writable, mode };
+}
 export class EventBus {
     sequence = 0;
     listeners = new Set();

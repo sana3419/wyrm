@@ -24,6 +24,7 @@ import {
   fork,
   workflowStore,
   loadHooks,
+  childExecution,
 } from '@wyrm/agent-core/runtime'
 import { engine, branchSession, branchBefore, prepareConversationRewind, turnCheckpoint, createReadTool, extract, SessionManager, localPlan, executeChildTask } from './engine.mjs'
 import { blank, example } from './sample.mjs'
@@ -135,6 +136,25 @@ for (const s of sessions) {
     }
   }
   if (s.lastRun?.status === 'in_progress') s.lastRun.status = 'interrupted'
+  // Close plan steps bound to now-interrupted subagents so they cannot occupy
+  // a step forever. Persist the correction into the branch transcript.
+  const interrupted = new Set((s.children || []).filter((c) => c.status === 'interrupted').map((c) => c.id))
+  if (interrupted.size) {
+    const stale = (st) => st.subagent_id && interrupted.has(st.subagent_id) && st.status === 'in_progress'
+    const fix = (plan) => plan.map((st) => (stale(st) ? { ...st, status: 'failed' } : st))
+    if (s.file && fs.existsSync(s.file)) {
+      const manager = SessionManager.open(s.file, path.dirname(s.file))
+      const state = readPlan(manager)
+      if (state.found && state.plan.some(stale)) {
+        persistPlan(manager, fix(state.plan))
+        const next = readPlan(manager)
+        s.plan = next.plan
+        s.planRevision = next.revision
+      }
+    } else if ((s.plan || []).some(stale)) {
+      s.plan = fix(s.plan)
+    }
+  }
 }
 const touchActivity = (s) => {
   s.activityAt = Date.now()
@@ -176,7 +196,9 @@ function pruneRuns() {
   })
   if (removed) console.log('已清理旧运行记录 ' + removed + ' 个')
 }
-pruneRuns()
+// Never prune history when starting empty from corrupted state: session
+// references are gone, so retention would mistake every old run for unreferenced.
+if (recoveryNotice?.kind !== 'lost') pruneRuns()
 // A persisted in_progress run with no live job is an interrupted run, never an
 // automatic replay. Keep its snapshot intact so the user can inspect/resume.
 function recoverInterrupted() {
@@ -356,6 +378,7 @@ function runStateDelta(s, from) {
     executing: [...jobs].filter(([, job]) => job.tools?.size || job.workflow).map(([id]) => id),
     failed: !!s.failed,
     stopped: !!s.stopped,
+    title: s.title,
     from,
     messages: s.messages.slice(from),
   }
@@ -470,20 +493,21 @@ function gitRootOf(cwd) {
   }
 }
 // Shared-worktree occupancy: different subdirectories can belong to the same
-// Git worktree, so compare resolved repository roots, not cwd strings. Reads
-// and views are never blocked — only branch switches and worktree mutations.
-function assertGitIdle(cwd, exceptId) {
+// Git worktree, so compare resolved repository roots, not cwd strings. Any
+// session running or queued in this worktree blocks the mutation — including
+// the initiating session itself. Reads and views are never blocked.
+function assertGitIdle(cwd) {
   const root = gitRootOf(cwd)
   if (!root) return
   for (const other of sessions) {
-    if (other.id === exceptId || !jobs.has(other.id)) continue
+    if (!jobs.has(other.id) && !runQueue.get(other.id)?.length) continue
     if (gitRootOf(other.cwd) === root)
-      throw Error('同一 Git 工作目录中还有会话正在执行任务，暂时不能切换分支或变更工作目录')
+      throw Error('同一 Git 工作目录中还有会话正在执行或排队任务，暂时不能切换分支或变更工作目录')
   }
 }
 const protectedBranches = () => state.settings.protectedBranches || ['main', 'master']
 function setupWorktree(s, requestedBranch) {
-  assertGitIdle(s.cwd, s.id)
+  assertGitIdle(s.cwd)
   const root = fs.realpathSync(gitOutput(s.cwd, ['rev-parse', '--show-toplevel']))
   const baseCommit = gitOutput(root, ['rev-parse', 'HEAD'])
   const id = s.id.replace(/[^a-z0-9-]/gi, '').slice(0, 12)
@@ -508,7 +532,7 @@ function cleanupWorktree(s) {
   const w = s.worktree
   check(w?.creatorSessionId === s.id, '只能清理当前会话创建的工作目录')
   check(!sessions.some((x) => x.id !== s.id && x.cwd === w.path), '其他会话仍在使用该目录')
-  assertGitIdle(w.path, s.id)
+  assertGitIdle(w.path)
   check(!gitOutput(w.path, ['status', '--porcelain']), '工作目录有未提交变更，拒绝清理')
   gitOutput(w.root, ['worktree', 'remove', w.path])
   // Protected branches are never deleted by Wyrm; switching/viewing stays free.
@@ -718,10 +742,14 @@ function localRuntime(s, job) {
     nodes: plugins.nodes,
     hooks: hooksConfig,
     // Workflow nodes spawn real model-backed subagents through ctx; offline
-    // sessions keep the built-in scan fallback. The executor is shared with
-    // the SDK child path (executeChildTask) so behavior cannot drift.
+    // sessions keep the built-in scan fallback. The executor mirrors the SDK
+    // child path: info.permission is already the effective permission computed
+    // by dispatch (read when mode=read / plan unapproved / requested read), so
+    // a writable child must NOT be forced read-only here.
     child: s.model
       ? async (task, signal, delta, info) => {
+          const parentMode = resolveSessionOptions(s, config).mode
+          const { writable, mode } = childExecution(info.permission, parentMode, info.web)
           const childS = {
             id: info.id,
             cwd: s.cwd,
@@ -731,8 +759,15 @@ function localRuntime(s, job) {
             children: [],
             messages: [],
             runs: [],
+            preferences: { permissionMode: mode },
           }
-          const agent = await backend.open(childS, bindings(s, job), info.web ? 'web' : true)
+          const childBindings = {
+            ...bindings(s, job),
+            config: { ...resolveSessionOptions(s, config), mode, thinkingLevel: effectiveEffort(s) },
+            // Route the child's approvals back to the owning session, labelled.
+            ask: (e, sig) => (job.controller.signal.aborted ? false : ask(s, { ...e, childName: info.name }, sig)),
+          }
+          const agent = await backend.open(childS, childBindings, info.web ? 'web' : !writable)
           return executeChildTask(agent, task, signal, delta, info.report, s.model, !!info.web)
         }
       : undefined,
@@ -907,7 +942,7 @@ async function run(s, input, delegated = false, reviewOptions = {}, woken = fals
     }
     if (jobs.get(s.id) === job) {
       finishTopLevel(s)
-      changed('session_updated', s.id, { resultRevision: s.resultRevision, activityAt: s.activityAt })
+      changed('session_updated', s.id, { resultRevision: s.resultRevision, activityAt: s.activityAt, failed: !!s.failed, stopped: !!s.stopped, title: s.title })
       jobs.delete(s.id)
       emitRunState('run_finished', s, turnStart)
       drainQueue(s)
@@ -927,7 +962,7 @@ async function startRun(s, p) {
   } finally {
     if (jobs.get(s.id) === job) {
       finishTopLevel(s)
-      changed('session_updated', s.id, { resultRevision: s.resultRevision, activityAt: s.activityAt })
+      changed('session_updated', s.id, { resultRevision: s.resultRevision, activityAt: s.activityAt, failed: !!s.failed, stopped: !!s.stopped, title: s.title })
       jobs.delete(s.id)
       emitRunState('run_finished', s, turnStart)
       drainQueue(s)
@@ -1009,6 +1044,20 @@ function normalizeEffort(item) {
   const level = effectiveEffort(item)
   if (level) item.preferences.thinkingLevel = level
   else delete item.preferences.thinkingLevel
+}
+// After a provider/model change, drop references that can no longer load: the
+// default model and any per-session thinking level tied to a now-missing model.
+// Session model keys are preserved (the user re-selects); the UI marks them invalid.
+function refreshModelRefs() {
+  const available = new Set(backend.models.map((m) => m.key))
+  if (state.settings.defaultModel && !available.has(state.settings.defaultModel)) state.settings.defaultModel = ''
+  for (const s of sessions) {
+    if (!s.model || available.has(s.model)) continue
+    if (s.preferences?.thinkingLevel != null) {
+      delete s.preferences.thinkingLevel
+      changed('session_updated', s.id, { preferences: structuredClone(s.preferences) })
+    }
+  }
 }
 function createConversationBranch(source, mode = 'full', title) {
   check(!source.deletedAt && !source.archivedAt && !source.parentAgent, '请先恢复主会话')
@@ -1159,7 +1208,7 @@ async function action(p) {
       const cwd = fs.realpathSync(p.cwd || s.cwd)
       const name = String(p.name || '').trim()
       check(/^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,80}$/.test(name), '分支名无效')
-      assertGitIdle(cwd, p.id)
+      assertGitIdle(cwd)
       gitOutput(cwd, ['checkout', '-b', name])
       return { current: name }
     }
@@ -1167,7 +1216,7 @@ async function action(p) {
       check(real && !jobs.has(real.id), '运行中的会话不能切换分支')
       const name = String(p.name || '').trim()
       check(/^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,80}$/.test(name), '分支名无效')
-      assertGitIdle(real.cwd, real.id)
+      assertGitIdle(real.cwd)
       gitOutput(real.cwd, ['checkout', name])
       changed('session_updated', real.id, { cwd: real.cwd })
       return { current: name }
@@ -1218,15 +1267,13 @@ async function action(p) {
       return backend.providers
     case 'provider_save': {
       const result = await backend.saveProvider(p)
+      refreshModelRefs()
       changed('providers_updated')
       return result
     }
     case 'provider_delete': {
       const result = await backend.deleteProvider(p.id)
-      // A deleted provider must not leave the default model pointing at a key
-      // that can no longer load; existing sessions keep their reference and
-      // surface "请选择已配置的模型" honestly when run.
-      if (state.settings.defaultModel?.split('/')[0] === p.id) state.settings.defaultModel = ''
+      refreshModelRefs()
       changed('providers_updated')
       return result
     }
@@ -1253,7 +1300,7 @@ async function action(p) {
       if (p.independent) setupWorktree(item, p.branch)
       else if (p.branch) {
         check(/^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,80}$/.test(p.branch), '分支名无效')
-        assertGitIdle(cwd, null)
+        assertGitIdle(cwd)
         gitOutput(cwd, p.createBranch ? ['switch', '-c', p.branch] : ['switch', '--no-guess', p.branch])
       }
       if (!projects.some((x) => x.cwd === item.cwd)) projects.push({ name: item.cwd === scratchCwd ? '临时工作区' : path.basename(item.cwd), cwd: item.cwd, ...(item.worktree ? { parentRoot: item.worktree.root, worktree: true } : {}) })
@@ -1936,7 +1983,7 @@ async function action(p) {
           } finally {
             if (jobs.get(s.id) === job) {
               finishTopLevel(s)
-              changed('session_updated', s.id, { resultRevision: s.resultRevision, activityAt: s.activityAt })
+              changed('session_updated', s.id, { resultRevision: s.resultRevision, activityAt: s.activityAt, failed: !!s.failed, stopped: !!s.stopped, title: s.title })
               jobs.delete(s.id)
               emitRunState('run_finished', s, turnStart)
               drainQueue(s)

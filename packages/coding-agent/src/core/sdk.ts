@@ -23,7 +23,7 @@ import { getBranchSelection } from "./virtual-models.ts";
 // or invoke low-level agent loops without supplying streamFn. Agent core remains
 // provider-agnostic and does not import pi-ai/compat itself.
 setDefaultStreamFn(streamSimple);
-import { AgentRuntime } from "@wyrm/agent-core/runtime";
+import { AgentRuntime, childExecution } from "@wyrm/agent-core/runtime";
 import { registry, businessFactories } from "./business/registry.mjs";
 import { providerGate } from "./provider-gate.js";
 // Re-exports
@@ -326,9 +326,7 @@ export async function createAgentSession(options = {}) {
             const current = session.model;
             if (!current)
                 throw Error("子代理需要已配置的模型");
-            const writable = !info.web && !runtime.readOnly && runtime.planApproved()
-                && runtime.options.policy?.mode !== "read" && ["ask", "full"].includes(info.permission);
-            const mode = !writable ? "read" : info.permission === "full" && runtime.options.policy?.mode === "full" ? "full" : "ask";
+            const { writable, mode } = childExecution(info.permission, runtime.options.policy?.mode, info.web);
             const { session: child } = await createAgentSession({
                 cwd,
                 agentDir,

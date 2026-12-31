@@ -1456,7 +1456,8 @@ function contextRing() {
 }
 function modelControl() {
   const { model, levels, effort } = modelChoice()
-  return '<span class="ellipsis">' + esc(model?.label || '未选择模型') + '</span>' +
+  const label = model?.label || (s.model ? '模型已失效，请重选' : '未选择模型')
+  return '<span class="ellipsis">' + esc(label) + '</span>' +
     (levels.length > 1 ? '<span class="effort-value">思考 · ' + esc(effortNames[effort] || effort || '默认') + '</span>' : '') +
     icon('chevron-down')
 }
@@ -1737,9 +1738,13 @@ function patch({ type, sessionId, payload: p }) {
   const target = data?.sessions.find((x) => x.id === sessionId)
   // Global approval delta has no sessionId; handle before the per-session guard.
   if (type === 'approvals_updated') {
+    const had = (data.pending || []).some((x) => x.session === id)
     data.pending = p.pending
+    const has = p.pending.some((x) => x.session === id)
     notifyApprovals()
-    if (!browsing() && (sessionId === id || p.pending.some((x) => x.session === id))) inspector()
+    // Refresh when the current session gains OR loses an approval, so the last
+    // processed card never lingers in #approval.
+    if (!browsing() && (had || has)) inspector()
     sidebar()
     return
   }
@@ -1788,6 +1793,7 @@ function patch({ type, sessionId, payload: p }) {
     data.executing = p.executing
     target.failed = p.failed
     target.stopped = p.stopped
+    if (p.title != null) target.title = p.title
     // Reconcile only this turn's messages (final state incl. results/errors),
     // never the whole history or other sessions.
     if (Array.isArray(p.messages)) {
@@ -1817,7 +1823,7 @@ function patch({ type, sessionId, payload: p }) {
   if (type === 'session_updated') {
     const priorRevision = target.resultRevision || 0
     const cwdChanged = Object.hasOwn(p, 'cwd') && p.cwd !== target.cwd
-    for (const key of ['pinnedAt', 'pinOrder', 'sectionId', 'archivedAt', 'activityAt', 'resultRevision', 'readRevision', 'preferences', 'title', 'model', 'cwd', 'worktree'])
+    for (const key of ['pinnedAt', 'pinOrder', 'sectionId', 'archivedAt', 'activityAt', 'resultRevision', 'readRevision', 'preferences', 'title', 'model', 'cwd', 'worktree', 'failed', 'stopped'])
       if (Object.hasOwn(p, key)) target[key] = p[key]
     if (cwdChanged && target === s) {
       gitCwd = ''
@@ -1826,9 +1832,9 @@ function patch({ type, sessionId, payload: p }) {
       fileItems = null
       panelArtifacts = []
     }
-    if ((target.resultRevision || 0) > priorRevision && target !== s) {
+    if ((target.resultRevision || 0) > priorRevision && target !== s && !target.stopped) {
       // Failure and completion use their own switches; never report a failed
-      // task as a completed one.
+      // task as completed, and stay quiet for user-initiated stops.
       const key = target.failed ? 'failure' : 'completion'
       if (data.settings?.notifications?.[key] !== false)
         toast('「' + target.title + '」' + (target.failed ? '执行失败' : '有新结果'))

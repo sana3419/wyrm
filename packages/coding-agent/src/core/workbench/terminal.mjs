@@ -21,23 +21,28 @@ export class TerminalManager {
     })
     const terminal = { id, sessionId, cwd, child, buffer: '', closed: false, cols: 100, rows: 30,
       // Multibyte UTF-8 characters can split across chunks; decode incrementally.
-      outDecoder: new StringDecoder('utf8'), errDecoder: new StringDecoder('utf8') }
+      outDecoder: new StringDecoder('utf8'), errDecoder: new StringDecoder('utf8'),
+      lastOutput: 0, pending: null, idleTimer: null }
     this.terminals.set(id, terminal)
     child.stdout.on('data', (chunk) => {
       if (terminal.closed) return
+      terminal.lastOutput = Date.now()
       const text = terminal.outDecoder.write(chunk)
       if (!text) return
       terminal.buffer = (terminal.buffer + text).slice(-CAP)
       onOutput?.(id, text)
+      if (terminal.pending) this._scheduleResize(terminal)
     })
     child.stderr.on('data', (chunk) => {
       if (terminal.closed) return
+      terminal.lastOutput = Date.now()
       const text = terminal.errDecoder.write(chunk)
       if (text) terminal.buffer = (terminal.buffer + text).slice(-CAP)
     })
     const finish = (note) => {
       if (terminal.closed) return
       terminal.closed = true
+      if (terminal.idleTimer) clearTimeout(terminal.idleTimer)
       const tail = terminal.outDecoder.end() + terminal.errDecoder.end()
       if (tail) terminal.buffer = (terminal.buffer + tail).slice(-CAP)
       this.terminals.delete(id)
@@ -63,12 +68,27 @@ export class TerminalManager {
     const terminal = this.get(id, sessionId)
     const nextCols = Math.min(Math.max(Number(cols) || 100, 20), 300)
     const nextRows = Math.min(Math.max(Number(rows) || 30, 5), 200)
-    // Skip no-op resizes: injecting stty into a running program on every UI
-    // repaint would corrupt its input stream.
-    if (nextCols === terminal.cols && nextRows === terminal.rows) return
-    terminal.cols = nextCols
-    terminal.rows = nextRows
-    terminal.child.stdin.write(`stty rows ${terminal.rows} cols ${terminal.cols}\n`)
+    if (nextCols === terminal.cols && nextRows === terminal.rows && !terminal.pending) return
+    // Defer the stty injection until output settles: writing it into stdin while
+    // a program is actively producing output corrupts that program's input.
+    terminal.pending = { cols: nextCols, rows: nextRows }
+    this._scheduleResize(terminal)
+  }
+  _scheduleResize(terminal) {
+    if (terminal.idleTimer) clearTimeout(terminal.idleTimer)
+    const quiet = Date.now() - terminal.lastOutput
+    const wait = Math.max(20, 180 - quiet)
+    terminal.idleTimer = setTimeout(() => {
+      terminal.idleTimer = null
+      if (terminal.closed || !terminal.pending) return
+      // Still producing output? Keep waiting rather than inject mid-stream.
+      if (Date.now() - terminal.lastOutput < 160) return this._scheduleResize(terminal)
+      const { cols, rows } = terminal.pending
+      terminal.pending = null
+      terminal.cols = cols
+      terminal.rows = rows
+      try { terminal.child.stdin.write(`stty rows ${rows} cols ${cols}\n`) } catch {}
+    }, wait).unref()
   }
   read(id, sessionId, lines = 100) {
     const terminal = this.get(id, sessionId)

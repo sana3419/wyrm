@@ -349,6 +349,13 @@ function renderMailbox(view) {
     view.peer = contacts.find((p) => unreadMail(source, p.id))?.id || contacts[0]?.id
     view.input.value = view.drafts.get(view.peer) || ''
   }
+  // Switching contact must not carry the "request reply" toggle over — it could
+  // otherwise wake a different session and spend model quota by accident.
+  if (view.replyPeer !== view.peer) {
+    view.replyPeer = view.peer
+    const cb = view.reply?.querySelector('input')
+    if (cb) cb.checked = false
+  }
   // Contacts are grouped by relationship; empty groups stay hidden.
   const row = (peer) => {
     const count = unreadMail(source, peer.id)

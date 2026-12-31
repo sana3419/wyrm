@@ -297,12 +297,12 @@ export async function engine(home, workflows, registry) {
     const mailTools = mailbox ? ['list_peers', 'send_message', 'read_messages'] : []
     const readTools = ['read', 'grep', 'find', 'ls', 'search_workflows', ...mailTools]
     const settingsManager = SettingsManager.create(cwd, home, { projectTrusted: false })
-    // Read-only children are disposable: keep their transcripts in memory so
-    // months of subagent runs do not accumulate orphan session files.
+    // Children (read-only or writable) are disposable: keep their transcripts in
+    // memory so months of subagent runs do not accumulate orphan session files.
     const sessionManager =
       s.file && fs.existsSync(s.file)
         ? SessionManager.open(s.file, path.dirname(s.file))
-        : ro
+        : ro || s.parentAgent
           ? SessionManager.inMemory(cwd)
           : SessionManager.create(cwd, path.join(home, 'sessions'))
     if (turnMessage) turnMessage.checkpoint = turnCheckpoint(s, sessionManager)
