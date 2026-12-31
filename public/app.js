@@ -3094,6 +3094,7 @@ document.onclick = async (e) => {
       break
     }
     case 'settingsnav':
+      captureSettingsForm()
       settingsCategory = v
       settingsEditingProvider = null
       searchClearKeys = []
@@ -3132,6 +3133,7 @@ document.onclick = async (e) => {
       renderSettingsPanel()
       render()
       toast('设置已保存')
+      delete settingsDraft[settingsCategory]
       break
     }
     case 'settingsdefaultcwd':

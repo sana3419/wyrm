@@ -9,6 +9,26 @@ let providerDraftId = ''
 let providerClearKey = false
 let providerFetchSeq = 0
 let searchClearKeys = []
+// Unsaved edits per settings category survive tab switches (reproduced data-loss
+// bug); cleared on save and on a fresh open.
+const settingsDraft = {}
+function captureSettingsForm() {
+  const form = modal.querySelector('form')
+  if (!form || !settingsCategory) return
+  const draft = {}
+  for (const el of form.querySelectorAll('[name]')) draft[el.name] = el.type === 'checkbox' ? el.checked : el.value
+  settingsDraft[settingsCategory] = draft
+}
+function restoreSettingsForm() {
+  const draft = settingsDraft[settingsCategory]
+  const form = modal.querySelector('form')
+  if (!draft || !form) return
+  for (const el of form.querySelectorAll('[name]')) {
+    if (!(el.name in draft)) continue
+    if (el.type === 'checkbox') el.checked = draft[el.name]
+    else el.value = draft[el.name]
+  }
+}
 const settingsCategories = [
   ['general', '常规', 'settings-2'], ['appearance', '外观', 'palette'], ['models', '模型与供应商', 'cpu'],
   ['agent', 'Agent', 'bot'], ['permissions', '权限与安全', 'shield-check'], ['search', '联网搜索', 'globe'],
@@ -36,6 +56,7 @@ function applyAppearance() {
 function openSettingsPanel(category = 'general') {
   settingsCategory = category
   settingsEditingProvider = null
+  for (const k of Object.keys(settingsDraft)) delete settingsDraft[k]
   renderSettingsPanel()
   if (!modal.open) modal.showModal()
   modal.querySelector('.settings-nav .active')?.focus({ preventScroll: true })
@@ -77,6 +98,7 @@ function renderSettingsPanel() {
     }
     backendControl.onchange()
   }
+  if (!settingsEditingProvider) restoreSettingsForm()
   draw()
   modal.querySelector('.settings-nav .active')?.scrollIntoView({block:'nearest',inline:'nearest'})
 }
@@ -175,7 +197,8 @@ function settingsCategoryContent() {
       settingsRow('会话数量', '<span>' + data.sessions.filter((s) => !s.deletedAt).length + '</span>') +
       settingsRow('运行记录', '<span>' + data.sessions.reduce((n, s) => n + (s.runs?.length || 0), 0) + '</span>') +
       '<h3>已归档</h3>' + (archived.map((s) => '<div class="provider-row"><div class="grow">' + esc(s.title) + '</div>' + btn('restoresession', '恢复', 'outline tiny', s.id) + '</div>').join('') || '<p class="hint">无</p>') +
-      btn('backupconfig', '备份配置与数据目录', 'outline')
+      btn('backupconfig', '导出会话与设置（workspace.json）', 'outline') +
+      '<p class="hint">仅导出 workspace.json（会话文本、工具输出与设置）；不含模型密钥、技能、工作流模板与底层会话文件，不是完整数据目录备份。</p>'
   }
   return '<div class="about"><img src="/brand/wyrm.svg" width="64" height="64"><h2>Wyrm</h2><p>v' + esc(data.version || '') + '</p><p>独立 Agent 工作台 · Node.js · SQLite · HTTP/SSE</p><p>Fork 自 Pi v1.12.0，保留 MIT 许可与上游署名。</p><p class="hint">诊断信息：' + esc(data.home) + '</p></div>'
 }
