@@ -54,6 +54,11 @@ function renderSettingsPanel() {
         ? '<footer class="settings-footer"><button class="primary" data-a="savesettings">保存设置</button></footer>'
         : '') +
     '</section></form>'
+  const modeControl = modal.querySelector('select[name="mode"]')
+  if (modeControl && settingsCategory === 'permissions') {
+    modeControl.onchange = () => { modal.querySelector('.approval-options').hidden = modeControl.value === 'full' }
+    modeControl.onchange()
+  }
   const backendControl = modal.querySelector('select[name="searchBackend"]')
   if (backendControl && settingsCategory === 'search') {
     backendControl.onchange = () => {
@@ -99,13 +104,14 @@ function settingsCategoryContent() {
     settingsRow('子代理最大深度', '<input type="number" name="maxDepth" min="1" max="10" value="' + (st.maxDepth || 3) + '">') +
     settingsRow('工作流重试', '<input type="number" name="retry" min="0" max="5" value="' + (st.retry ?? 2) + '">')
   if (settingsCategory === 'permissions') return '<h3>权限与安全</h3>' +
-    settingsRow('默认权限模式', settingsSelect('mode', cfg.mode, [['ask', '按需审批'], ['read', '只读'], ['plan', '先批准计划']])) +
+    settingsRow('默认权限模式', settingsSelect('mode', cfg.mode, [['ask', '按需审批'], ['read', '只读'], ['plan', '先批准计划'], ['full', '完全访问']])) +
+    '<div class="approval-options">' +
     settingsRow('文件写入审批', '<input type="checkbox" name="write" ' + (cfg.write ? 'checked' : '') + '>') +
     settingsRow('Shell 命令审批', '<input type="checkbox" name="shell" ' + (cfg.shell ? 'checked' : '') + '>') +
     settingsRow('联网工具免审批', '<input type="checkbox" name="web" ' + (cfg.web ? 'checked' : '') + '>') +
     settingsRow('允许列表', '<input name="allow" value="' + esc((cfg.allow || []).join(', ')) + '" placeholder="工具名，逗号分隔">') +
     settingsRow('禁止列表', '<input name="deny" value="' + esc((cfg.deny || []).join(', ')) + '" placeholder="工具名，逗号分隔">') +
-    '<p class="hint">项目默认不受信任；会话覆盖只能收紧，不能绕过核心安全限制。</p>'
+    '</div><p class="hint">完全访问使用本机账户权限，可访问工作区外的文件，执行命令和联网时不再询问。审批和工具名单设置会保留，切换回其他模式后重新生效。</p>'
   if (settingsCategory === 'search') {
     const sc = data.search || {}
     const backends = sc.searchBackends || []
@@ -126,7 +132,7 @@ function settingsCategoryContent() {
   }
   if (settingsCategory === 'workspace') return '<h3>工作区与 Git</h3>' +
     settingsRow('默认使用 Worktree', '<input type="checkbox" name="defaultWorktree" ' + (st.defaultWorktree ? 'checked' : '') + '>') +
-    settingsRow('Worktree 存储位置', '<input name="worktreeRoot" value="' + esc(st.worktreeRoot || '.wyrm/worktrees') + '">') +
+    settingsRow('Worktree 存储位置', '<div class="row"><input aria-label="相对仓库根目录" name="worktreeRoot" value="' + esc(st.worktreeRoot || '.wyrm/worktrees') + '">' + ib('worktreedir', 'folder-open', '选择仓库内的文件夹') + '</div>') +
     settingsRow('Git 分支前缀', '<input name="branchPrefix" value="' + esc(st.branchPrefix || 'wyrm') + '">') +
     settingsRow('保护分支', '<input name="protectedBranches" value="' + esc((st.protectedBranches || ['main', 'master']).join(', ')) + '">') +
     '<h3>最近工作区</h3>' + data.projects.map((p) => '<div class="provider-row"><div class="grow"><b>' + esc(p.name) + '</b><small>' + esc(p.cwd) + '</small></div>' + btn('copyworkspace', '复制路径', 'outline tiny', p.cwd) + '</div>').join('')

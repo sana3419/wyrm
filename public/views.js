@@ -22,10 +22,8 @@ function artifactText(a) {
 }
 function artifactBytes(a) {
   if (typeof a.content === 'string' && a.meta?.encoding === 'base64') {
-    const raw = atob(a.content.replace(/\s+/g, ''))
-    const bytes = new Uint8Array(raw.length)
-    for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i)
-    return bytes
+    const raw = atob(a.content)
+    return Uint8Array.from(raw, (c) => c.charCodeAt(0))
   }
   return artifactText(a)
 }
@@ -37,7 +35,7 @@ function artifactName(a) {
   const suffix = artifactMime(a).split('/')[1]
   const ext =
     { __proto__: null, plain: 'txt', markdown: 'md', jpeg: 'jpg', 'octet-stream': 'bin' }[suffix] || suffix
-  return 'artifact.' + ext.replace(/[^a-z0-9_+-]/g, '')
+  return 'artifact.' + ext.replace(/[^a-z0-9_-]/g, '')
 }
 function plainArtifact(a) {
   return '<pre class="output">' + esc(artifactText(a)) + '</pre>'
@@ -48,56 +46,6 @@ registerArtifactView('application/json', (a) => {
   return '<pre class="output">' + esc(JSON.stringify(value, null, 2)) + '</pre>'
 })
 registerArtifactView('text/*', plainArtifact)
-// Open research provenance: numbered source cards keyed to inline [n] citations.
-function sourceCards(sources) {
-  if (!Array.isArray(sources) || !sources.length) return '<p class="hint">没有来源记录</p>'
-  return (
-    '<div class="sources">' +
-    sources
-      .map((src, i) => {
-        let domain = ''
-        try {
-          domain = new URL(src.url).hostname
-        } catch {}
-        const link = /^https?:\/\//i.test(String(src.url || '').trim())
-        return (
-          '<div class="source-card' +
-          (src.verified === false ? ' doubtful' : '') +
-          '"><span class="src-num">' +
-          (i + 1) +
-          '</span><div class="src-body"><div class="src-title">' +
-          esc(src.title || domain || '来源 ' + (i + 1)) +
-          '</div><div class="src-meta">' +
-          esc(domain) +
-          (src.verified === true
-            ? '<span class="ok">已核验</span>'
-            : src.verified === false
-              ? '<span class="warn">存疑</span>'
-              : '') +
-          '</div>' +
-          (src.snippet ? '<p class="src-snippet">' + esc(src.snippet) + '</p>' : '') +
-          (link
-            ? '<a class="src-url" href="' +
-              esc(src.url) +
-              '" target="_blank" rel="noreferrer">' +
-              esc(src.url) +
-              '</a>'
-            : '') +
-          '</div></div>'
-        )
-      })
-      .join('') +
-    '</div>'
-  )
-}
-registerArtifactView('application/vnd.wyrm.sources+json', (a) => {
-  const v = typeof a.content === 'string' ? JSON.parse(a.content) : a.content
-  return sourceCards(Array.isArray(v) ? v : v?.sources)
-})
-registerArtifactView('application/vnd.wyrm.report+json', (a) => {
-  const v = typeof a.content === 'string' ? JSON.parse(a.content) : a.content
-  return '<div class="md">' + rich(v?.markdown || '') + '</div>' + sourceCards(v?.sources)
-})
 for (const [family, tag] of [
   ['image', 'img'],
   ['audio', 'audio'],
@@ -111,39 +59,22 @@ for (const [family, tag] of [
     return '<' + tag + ' class="media" controls preload="metadata" src="' + esc(src) + '"></' + tag + '>'
   })
 }
-// Rendered previews are memoized: full-state snapshots no longer re-run
-// marked+DOMPurify over every historical report on every event.
-const previewCache = new Map()
 function artifactPreview(a) {
+  if (a.content == null && a.uri) return '<p class="hint">外部文件引用</p>' + plainArtifact(a)
   const mime = artifactMime(a)
-  const c = a.content
-  const sig =
-    (a.id || '') + '|' + mime + '|' +
-    (typeof c === 'string' ? c.length + ':' + c.slice(0, 24) + ':' + c.slice(-24) : JSON.stringify(c)?.length)
-  const hit = previewCache.get(sig)
-  if (hit !== undefined) return hit
-  let html
-  if (a.content == null && a.uri) html = '<p class="hint">外部文件引用</p>' + plainArtifact(a)
-  else {
-    // Same priority as artifactMime: mimeType first, then type.
-    const renderer =
-      artifactViews.get(mime) ||
-      artifactViews.get(mimeKey(a.type)) ||
-      (mime.endsWith('+json') && artifactViews.get('application/json')) ||
-      artifactViews.get(mime.split('/')[0] + '/*')
-    try {
-      if (renderer) html = renderer(a, mime)
-      else if (a.meta?.encoding === 'base64') html = '<p class="hint">二进制产物，可下载查看</p>'
-    } catch {}
-  }
-  html ??= plainArtifact(a)
-  if (previewCache.size > 128) previewCache.delete(previewCache.keys().next().value)
-  previewCache.set(sig, html)
-  return html
+  const renderer =
+    artifactViews.get(mimeKey(a.type)) ||
+    artifactViews.get(mime) ||
+    (mime.endsWith('+json') && artifactViews.get('application/json')) ||
+    artifactViews.get(mime.split('/')[0] + '/*')
+  try {
+    if (renderer) return renderer(a, mime)
+    if (a.meta?.encoding === 'base64') return '<p class="hint">二进制产物，可下载查看</p>'
+  } catch {}
+  return plainArtifact(a)
 }
 function artifactCard(a, i) {
   const reference = a.content == null && a.uri
-  const report = artifactMime(a) === 'application/vnd.wyrm.report+json'
   return (
     '<details open class="art"><summary>' +
     icon('file-text') +
@@ -152,7 +83,6 @@ function artifactCard(a, i) {
     '</span><small>' +
     esc(artifactMime(a)) +
     '</small>' +
-    (report ? ib('exportreport', 'file-down', '导出报告+来源合并 Markdown', i) : '') +
     (reference ? ib('copyuri', 'copy', '复制文件引用', i) : ib('download', 'download', '下载产物', i)) +
     '</summary>' +
     artifactPreview(a) +
@@ -223,9 +153,6 @@ function syntax(line, ext) {
 // Longest-path ranks preserve join dependencies even if the template is unordered.
 function topology(nodes, edges, selected) {
   if (!nodes.length) return '<p class="hint">尚无节点</p>'
-  // Never dereference an edge whose endpoint is missing from this node set.
-  const ids = new Set(nodes.map((n) => n.id))
-  edges = (edges || []).filter((e) => ids.has(e.from) && ids.has(e.to))
   const levels = new Map()
   const parents = new Map(nodes.map((n) => [n.id, []]))
   for (const { from, to } of edges) parents.get(to)?.push(from)
@@ -268,12 +195,7 @@ function topology(nodes, edges, selected) {
         end - start > 40
           ? 'V' + (start + 12) + 'H' + (width - 9) + 'V' + (end - 11) + 'H' + b.x + 'V' + end
           : 'C' + a.x + ' ' + (start + 18) + ' ' + b.x + ' ' + (end - 18) + ' ' + b.x + ' ' + end
-      const color =
-        a.status === 'completed'
-          ? '#20a47a'
-          : a.status === 'failed' || a.status === 'cancelled'
-            ? '#d64545'
-            : '#adb4c6'
+      const color = a.status === 'completed' ? '#20a47a' : '#adb4c6'
       return (
         '<path d="M' +
         a.x +
