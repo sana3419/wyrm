@@ -1014,7 +1014,7 @@ const GLOBAL_ACTIONS = new Set([
 const SERVER_ACTIONS = new Set([
   ...GLOBAL_ACTIONS,
   'git_checkout', 'session_cwd', 'create_worktree', 'cleanup_worktree', 'stop', 'cancel_queued', 'allow', 'steer',
-  'mark_read', 'compact', 'terminal_open', 'terminal_input', 'terminal_resize', 'terminal_close', 'terminal_read', 'terminal_list',
+  'mark_read', 'compact', 'context_usage', 'terminal_open', 'terminal_input', 'terminal_resize', 'terminal_close', 'terminal_read', 'terminal_list',
   'list_peers', 'send_message', 'mail_seen', 'rewind_preview', 'rewind', 'export_session', 'approve_plan', 'reject_plan',
   'session_settings', 'pin', 'archive', 'delete_session', 'trash_session', 'restore_session', 'purge_session', 'clear_session',
   'move_session', 'history', 'start_child', 'prompt', 'plan', 'rename', 'fork', 'edit_message', 'fork_at', 'model', 'run', 'resume',
@@ -1403,9 +1403,33 @@ async function action(p) {
     case 'compact': {
       check(!jobs.has(s.id), '请等待当前任务完成')
       check(s.model, '尚未连接模型')
+      // Hold the session run lock so compact cannot race another compact/prompt.
+      const job = { controller: new AbortController() }
+      jobs.set(s.id, job)
+      emitRunState('run_started', s, s.messages.length)
+      try {
+        const agent = await backend.open(s, bindings(s, job))
+        job.agent = agent
+        return await agent.compact()
+      } finally {
+        job.agent?.dispose()
+        if (jobs.get(s.id) === job) {
+          jobs.delete(s.id)
+          emitRunState('run_finished', s, s.messages.length)
+        }
+      }
+    }
+    case 'context_usage': {
+      check(real, '会话不存在')
+      const window = backend.models.find((m) => m.key === s.model)?.contextWindow || 0
+      if (!s.model || !s.file || !fs.existsSync(s.file))
+        return { tokens: null, contextWindow: window, percent: null, messages: s.messages.length }
       const agent = await backend.open(s, bindings(s, { controller: new AbortController() }))
       try {
-        return await agent.compact()
+        // Canonical projection-based estimate with post-compaction invalidation
+        // handling; null tokens means unknown until the next model reply.
+        const u = agent.getContextUsage() || { tokens: null, contextWindow: window, percent: null }
+        return { tokens: u.tokens, contextWindow: u.contextWindow || window, percent: u.percent, messages: s.messages.length }
       } finally {
         agent.dispose()
       }

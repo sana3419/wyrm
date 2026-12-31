@@ -252,6 +252,8 @@ async function switchTo(next) {
   if (next === 'draft' || !next) return startDraft()
   if (!data.sessions.some((x) => x.id === next)) data = (await (await fetch('/state')).json()).payload
   closeMenu()
+  closeContextPopover()
+  refreshContext(next)
   if (draft) saveDraft()
   else drafts.set(id, input.value)
   draft = null
@@ -1448,17 +1450,79 @@ function modelChoice() {
   const effort = [preference, data.settings?.defaultThinking].find((level) => levels.includes(level))
   return { model, levels, effort }
 }
-function contextUsage() {
-  const model = data.models.find((m) => m.key === s.model)
-  const window = model?.contextWindow || 0
-  const last = [...s.messages].reverse().find((m) => m.role === 'assistant' && m.usage?.totalTokens)
-  const tokens = last?.usage?.totalTokens || 0
-  return { tokens, window, percent: window > 0 ? Math.min(100, Math.round((tokens / window) * 100)) : null }
+// Context usage comes from the backend projection estimate (post-compaction
+// aware), cached per session; never the stale last-assistant-usage heuristic.
+const contextCache = {}
+async function refreshContext(sid) {
+  if (!sid || sid === 'draft') return
+  const owner = sid
+  try {
+    const u = await api('context_usage', { id: sid })
+    if (owner !== id) return
+    contextCache[sid] = u
+    refreshModelControl()
+  } catch {}
 }
 function contextRing() {
-  const { percent } = contextUsage()
-  return percent == null ? icon('circle-dashed') : '<span class="ctx-ring" style="--pct:' + percent + '" title="上下文已用 ' + percent + '%"></span>'
+  const u = contextCache[id]
+  const percent = u?.percent != null ? Math.min(100, Math.round(u.percent)) : null
+  return percent == null ? icon('circle-dashed') : '<span class="ctx-ring" style="--pct:' + percent + '" title="上下文已用 ' + percent + '%（估算）"></span>'
 }
+// Lightweight anchored popover: no backdrop, closes on outside/Esc/toggle/switch.
+let contextPopover = null, contextAnchor = null
+function closeContextPopover() {
+  if (contextPopover) { contextPopover.remove(); contextPopover = null; contextAnchor = null }
+}
+async function openContextPopover(anchor) {
+  if (contextPopover) { closeContextPopover(); return }
+  closeMenu()
+  const owner = id
+  const panel = document.createElement('div')
+  panel.className = 'ctx-popover'
+  panel.setAttribute('role', 'dialog')
+  panel.setAttribute('aria-label', '上下文用量')
+  panel.innerHTML = '<p class="hint">读取上下文用量…</p>'
+  document.body.append(panel)
+  contextPopover = panel
+  contextAnchor = anchor
+  const place = () => {
+    const r = anchor.getBoundingClientRect()
+    const w = panel.offsetWidth, h = panel.offsetHeight
+    const left = Math.min(Math.max(8, r.right - w), innerWidth - w - 8)
+    let top = r.top - h - 8
+    if (top < 8) top = Math.min(r.bottom + 8, innerHeight - h - 8)
+    panel.style.left = left + 'px'
+    panel.style.top = top + 'px'
+  }
+  place()
+  let u
+  try { u = await api('context_usage', { id: owner }) } catch { u = { tokens: null, contextWindow: 0, percent: null, messages: s.messages.length } }
+  if (contextPopover !== panel || owner !== id) return
+  contextCache[owner] = u
+  const fmt = (n) => (n >= 1000 ? (n / 1000).toFixed(1) + 'K' : String(n ?? 0))
+  const win = u.contextWindow || 0
+  const pct = u.percent != null ? Math.min(100, Math.round(u.percent)) : null
+  const canCompact = !draft && s.model && s.messages.length && !data.busy.includes(id)
+  panel.innerHTML = '<div class="ctx-pop-head">上下文</div>' +
+    (win > 0 && pct != null
+      ? '<div class="ctx-pop-used"><span>已使用 ' + pct + '%</span><span>' + fmt(u.tokens) + ' / ' + fmt(win) + '</span></div>' +
+        '<div class="ctx-bar"><div style="width:' + pct + '%"></div></div>' +
+        '<p class="hint">基于会话投影估算 · 剩余 ' + fmt(Math.max(0, win - u.tokens)) + '</p>'
+      : win > 0
+        ? '<div class="ctx-pop-used"><span>用量未知</span><span>窗口 ' + fmt(win) + '</span></div><p class="hint">压缩后需下一轮回复才能估算。</p>'
+        : '<p class="hint">当前模型未配置上下文窗口，无法计算占比。请在「模型与供应商」的模型详情设置。</p>') +
+    '<p class="hint">消息 ' + (u.messages ?? s.messages.length) + ' 条</p>' +
+    (canCompact ? '<button type="button" class="outline wide" data-a="compactnow">' + icon('archive') + '立即压缩</button>' : '')
+  localIcons(panel)
+  place()
+  refreshModelControl()
+}
+document.addEventListener('pointerdown', (e) => {
+  if (contextPopover && !contextPopover.contains(e.target) && !contextAnchor?.contains(e.target)) closeContextPopover()
+}, true)
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && contextPopover) { e.preventDefault(); closeContextPopover() }
+})
 function modelControl() {
   const { model, levels, effort } = modelChoice()
   const label = model?.label || (s.model ? '模型已失效，请重选' : '未选择模型')
@@ -1811,6 +1875,7 @@ function patch({ type, sessionId, payload: p }) {
     }
     if (target === s && !browsing()) render()
     else sidebar()
+    if (type === 'run_finished' && target === s) refreshContext(id)
     return
   }
   if (type === 'plan_approval_updated') {
@@ -2339,6 +2404,7 @@ document.onclick = async (e) => {
       break
     case 'compact':
       await api('compact')
+      await refreshContext(id)
       toast('已压缩上下文，计划与审批状态保留')
       render()
       break
@@ -2929,22 +2995,14 @@ document.onclick = async (e) => {
       else await api('session_settings', { patch: { permissionMode: v } })
       break
     case 'context': {
-      const { tokens, window, percent } = contextUsage()
-      const fmt = (n) => (n >= 1000 ? (n / 1000).toFixed(1) + 'K' : String(n))
-      show('上下文用量', '<div class="ctx-panel">' +
-        (window > 0
-          ? '<div class="ctx-bar"><div style="width:' + percent + '%"></div></div>' +
-            '<p>已用 <b>' + fmt(tokens) + '</b> / ' + fmt(window) + '（' + percent + '%）· 剩余 ' + fmt(Math.max(0, window - tokens)) + '</p>'
-          : '<p class="hint">当前模型未配置上下文窗口，无法计算占比。请在「模型与供应商」的模型详情设置上下文窗口。</p>') +
-        '<p class="hint">根据最近一轮的用量估算。</p>' +
-        '<div class="row">' + btn('compactnow', icon('archive') + '立即压缩', 'outline wide') + '</div></div>', null, null)
+      openContextPopover(b)
       break
     }
     case 'compactnow':
       if (data.busy.includes(id)) return toast('请等待当前任务完成')
+      closeContextPopover()
       await api('compact')
-      modal.close()
-      data = (await (await fetch('/state')).json()).payload
+      await refreshContext(id)
       render()
       toast('已压缩上下文')
       break

@@ -2785,6 +2785,17 @@ button.danger:hover { background: #da383814 }
 .ctx-panel { display: flex; flex-direction: column; gap: 8px; }
 .ctx-bar { height: 8px; border-radius: 4px; background: var(--rule); overflow: hidden; }
 .ctx-bar > div { height: 100%; background: var(--violet); }
+.ctx-popover {
+  position: fixed; z-index: 1002; width: min(340px, calc(100vw - 16px));
+  display: flex; flex-direction: column; gap: 8px;
+  padding: 14px 16px; border: 1px solid var(--border-strong); border-radius: 12px;
+  background: var(--surface-2); color: var(--ink);
+  box-shadow: 0 12px 40px #1c16302b;
+}
+.ctx-pop-head { font-size: 13px; font-weight: 600; }
+.ctx-pop-used { display: flex; justify-content: space-between; font-size: 13px; }
+.ctx-popover .hint { font-size: 12px; margin: 0; }
+.ctx-popover .outline.wide { margin-top: 4px; }
 
 
 /* Chat folder picker and the shared local directory chooser. */
