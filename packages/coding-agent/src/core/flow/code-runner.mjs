@@ -7,14 +7,18 @@ import { randomUUID } from 'node:crypto'
 
 function pyWrapper(userCode) {
   return userCode + '\n\nimport sys as _s, json as _j, traceback as _t\n' +
-    'try:\n    _i = _j.load(_s.stdin)\n    _o = main(_i)\n    _s.stdout.write(_j.dumps({"ok": True, "outputs": _o}, ensure_ascii=False))\n' +
-    'except Exception as _e:\n    _t.print_exc(file=_s.stderr)\n    _s.stdout.write(_j.dumps({"ok": False, "error": str(_e)}))\n'
+    '_result_out = _s.stdout\n' +
+    'def _emit(_value):\n    _s.stdout = _result_out\n    _result_out.write(_j.dumps(_value, ensure_ascii=False))\n    _result_out.flush()\n' +
+    'try:\n    _s.stdout = _s.stderr\n    _i = _j.load(_s.stdin)\n    _o = main(_i)\n    _emit({"ok": True, "outputs": _o})\n' +
+    'except Exception as _e:\n    _t.print_exc(file=_s.stderr)\n    _emit({"ok": False, "error": str(_e)})\n'
 }
 function jsWrapper(userCode) {
   return userCode + '\n\n;(async()=>{const chunks=[];for await(const c of process.stdin)chunks.push(c);' +
+    'const resultOut=process.stdout.write.bind(process.stdout);process.stdout.write=(...args)=>process.stderr.write(...args);' +
     'let inputs={};try{inputs=JSON.parse(Buffer.concat(chunks).toString("utf8"))}catch{};' +
-    'try{const out=await main(inputs);process.stdout.write(JSON.stringify({ok:true,outputs:out??null}))}' +
-    'catch(e){console.error(e&&e.stack||e);process.stdout.write(JSON.stringify({ok:false,error:String(e&&e.message||e)}))}})();\n'
+    'const emit=(value)=>{process.stdout.write=resultOut;resultOut(JSON.stringify(value))};' +
+    'try{const out=await main(inputs);emit({ok:true,outputs:out??null})}' +
+    'catch(e){console.error(e&&e.stack||e);emit({ok:false,error:String(e&&e.message||e)})}})();\n'
 }
 
 export async function runCode(provider, opts, ctx = {}) {
@@ -52,11 +56,15 @@ async function exec(provider, file, args, cwd, stdin, timeoutMs, ctx, cleanup) {
   let out = '', err = ''
   try {
     const r = await provider.exec.run({ argv: { file, args }, cwd, stdin, timeoutMs, owner: ctx.owner, onOutput: (s, t) => { if (s === 'stderr') err += t; else out += t } })
+    const lines = out.replace(/\r/g, '').split('\n')
+    while (lines.length && !lines[lines.length - 1].trim()) lines.pop()
     let parsed = null
-    try { parsed = JSON.parse(out) } catch {}
-    if (r.code !== 0 && !parsed) return { ok: false, error: err.slice(-4000) || ('退出码 ' + r.code), logs: err, outputs: null }
-    if (parsed && parsed.ok === false) return { ok: false, error: parsed.error, logs: err, outputs: null }
-    return { ok: true, outputs: parsed ? parsed.outputs : out, logs: err }
+    try { parsed = JSON.parse(lines[lines.length - 1] || '') } catch {}
+    const stdoutLogs = parsed ? lines.slice(0, -1).join('\n') : ''
+    const logs = [stdoutLogs, err].filter((part) => part && part.trim()).join('\n')
+    if (r.code !== 0 && !parsed) return { ok: false, error: err.slice(-4000) || ('退出码 ' + r.code), logs, outputs: null }
+    if (parsed && parsed.ok === false) return { ok: false, error: parsed.error, logs, outputs: null }
+    return { ok: true, outputs: parsed ? parsed.outputs : out, logs }
   } finally {
     if (cleanup) await provider.fs.remove(cleanup, { recursive: false }).catch(() => {})
   }

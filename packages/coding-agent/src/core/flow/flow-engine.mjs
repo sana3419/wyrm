@@ -4,6 +4,11 @@
 import { runCode } from './code-runner.mjs'
 
 export const FLOW_LIMITS = { maxNodes: 200, maxDepth: 6, maxIterations: 1000, maxExecutions: 5000 }
+const BUILTIN_KINDS = new Set([
+  'start', 'input', 'end', 'output', 'set', 'variable', 'if', 'switch', 'loop', 'while', 'for', 'foreach',
+  'parallel', 'wait', 'human', 'approval', 'code', 'script', 'search', 'fetch', 'http', 'model', 'llm',
+  'image', 'video', 'tts', 'asr', 'subflow',
+])
 
 // 受限表达式：整字段引用保留类型；字符串插值仅字符串；不展开文件/密钥。
 export function resolveExpr(expr, scope) {
@@ -33,47 +38,87 @@ export function resolveParams(params, scope) {
   return resolveExpr(params, scope)
 }
 
-// 校验：图规模/嵌套深度/连线/类型/可达性，错误定位到节点/端口。
-export function validateFlow(wf, limits = FLOW_LIMITS) {
+function childGraphs(node) {
+  const graphs = []
+  if (node.body) graphs.push(['body', node.body])
+  if (node.branches && typeof node.branches === 'object') {
+    for (const [key, graph] of Object.entries(node.branches)) graphs.push(['branch:' + key, graph])
+  }
+  return graphs
+}
+
+// 校验：图规模/嵌套深度/每层连线与环/节点类型/必要参数/容器结构。
+export function validateFlow(wf, limits = FLOW_LIMITS, knownKind = null) {
   const errors = []
-  const count = (nodes) => nodes.reduce((n, x) => n + 1 + (x.body ? count(x.body.nodes || []) : 0) + (x.branches ? Object.values(x.branches).reduce((m, b) => m + count(b.nodes || []), 0) : 0), 0)
-  const total = count(wf.nodes || [])
+  if (!wf || typeof wf !== 'object' || Array.isArray(wf)) return [{ node: null, message: '工作流必须是对象' }]
+  const count = (nodes) => (Array.isArray(nodes) ? nodes : []).reduce((n, x) => n + 1 + childGraphs(x || {}).reduce((m, [, g]) => m + count(g?.nodes), 0), 0)
+  const total = count(wf.nodes)
   if (total > limits.maxNodes) errors.push({ node: null, message: `图规模 ${total} 超上限 ${limits.maxNodes}` })
-  const depth = (nodes, d) => nodes.reduce((m, x) => Math.max(m, x.body ? depth(x.body.nodes || [], d + 1) : x.branches ? Math.max(...Object.values(x.branches).map((b) => depth(b.nodes || [], d + 1))) : d), d)
-  if (depth(wf.nodes || [], 1) > limits.maxDepth) errors.push({ node: null, message: '嵌套深度超上限 ' + limits.maxDepth })
-  const walk = (nodes, pathStr) => {
+  const depth = (nodes, d) => (Array.isArray(nodes) ? nodes : []).reduce((m, x) => {
+    const children = childGraphs(x || {})
+    return Math.max(m, ...children.map(([, g]) => depth(g?.nodes, d + 1)), d)
+  }, d)
+  if (depth(wf.nodes, 1) > limits.maxDepth) errors.push({ node: null, message: '嵌套深度超上限 ' + limits.maxDepth })
+  const required = {
+    if: ['cond'], switch: ['value'], foreach: ['items'], subflow: ['workflow'], search: ['query'], fetch: ['url'],
+    http: ['url'], model: ['prompt'], llm: ['prompt'], image: ['prompt'], video: ['prompt'], tts: ['text'], asr: ['audio'],
+  }
+  const containerKinds = new Set(['loop', 'while', 'for', 'foreach', 'if', 'switch', 'parallel'])
+  const walk = (nodes, edges, pathStr) => {
+    if (!Array.isArray(nodes)) { errors.push({ node: pathStr || null, message: '子图 nodes 必须是数组' }); return }
+    if (!Array.isArray(edges)) { errors.push({ node: pathStr || null, message: '子图 edges 必须是数组' }); return }
     const ids = new Set()
-    for (const n of nodes || []) {
-      if (!n.id || !n.kind) errors.push({ node: n.id || pathStr, message: '节点缺少 id/kind' })
-      if (ids.has(n.id)) errors.push({ node: n.id, message: '节点 ID 重复' })
+    for (const n of nodes) {
+      const label = pathStr ? pathStr + '/' + (n?.id || '?') : (n?.id || '?')
+      if (!n || typeof n !== 'object' || Array.isArray(n)) { errors.push({ node: label, message: '节点必须是对象' }); continue }
+      if (!n.id || typeof n.id !== 'string') errors.push({ node: label, message: '节点缺少有效 id' })
+      if (!n.kind || typeof n.kind !== 'string') errors.push({ node: label, message: '节点缺少有效 kind' })
+      if (ids.has(n.id)) errors.push({ node: label, message: '节点 ID 重复' })
       ids.add(n.id)
-      for (const e of n.body?.edges || []) if (!ids.has(e.from) && !(n.body.nodes || []).some((x) => x.id === e.from)) errors.push({ node: n.id, message: '子图连线引用不存在节点 ' + e.from })
-      if (n.body) walk(n.body.nodes, pathStr + '/' + n.id)
-      if (n.branches) for (const [k, b] of Object.entries(n.branches)) walk(b.nodes, pathStr + '/' + n.id + ':' + k)
+      if (n.kind && !BUILTIN_KINDS.has(n.kind) && !(knownKind && knownKind(n.kind))) {
+        errors.push({ node: label, message: '未注册节点类型 ' + n.kind })
+      }
+      const params = n.params && typeof n.params === 'object' && !Array.isArray(n.params) ? n.params : {}
+      for (const key of required[n.kind] || []) {
+        if (!Object.hasOwn(params, key)) errors.push({ node: label, message: '节点缺少必要参数 ' + key })
+      }
+      if (['model', 'llm'].includes(n.kind) && typeof params.prompt === 'string' && !params.prompt.trim()) {
+        errors.push({ node: label, message: '模型节点提示词不能为空' })
+      }
+      if (['code', 'script'].includes(n.kind) && !params.code && !params.scriptPath) errors.push({ node: label, message: '代码节点需要 code 或 scriptPath' })
+      if (containerKinds.has(n.kind)) {
+        if (['loop', 'while', 'for', 'foreach'].includes(n.kind) && !n.body) errors.push({ node: label, message: '容器缺少 body' })
+        if (['if', 'switch', 'parallel'].includes(n.kind) && !n.branches) errors.push({ node: label, message: '容器缺少 branches' })
+      }
     }
-    for (const e of (nodes === wf.nodes ? wf.edges : []) || []) {
+    for (const e of edges) {
+      if (!e || typeof e.from !== 'string' || typeof e.to !== 'string') { errors.push({ node: pathStr || null, message: '连线缺少 from/to' }); continue }
       if (!ids.has(e.from)) errors.push({ node: e.to, message: '连线来源不存在 ' + e.from })
       if (!ids.has(e.to)) errors.push({ node: e.to, message: '连线目标不存在 ' + e.to })
     }
+    const indeg = new Map([...ids].map((id) => [id, 0]))
+    for (const e of edges) if (ids.has(e.from) && ids.has(e.to)) indeg.set(e.to, indeg.get(e.to) + 1)
+    const queue = [...ids].filter((id) => indeg.get(id) === 0)
+    let seen = 0
+    while (queue.length) {
+      const id = queue.shift(); seen++
+      for (const e of edges) if (e.from === id && indeg.has(e.to)) {
+        indeg.set(e.to, indeg.get(e.to) - 1)
+        if (indeg.get(e.to) === 0) queue.push(e.to)
+      }
+    }
+    if (seen !== ids.size) errors.push({ node: pathStr || null, message: (pathStr ? '子图 ' : '外层工作流') + '存在循环依赖（循环请用 Loop/ForEach 容器）' })
+    for (const n of nodes) for (const [, graph] of childGraphs(n)) walk(graph?.nodes, graph?.edges, pathStr + '/' + n.id)
   }
-  walk(wf.nodes || [], '')
-  // 外层 DAG 环检查
-  const outer = wf.nodes || []
-  const edges = wf.edges || []
-  const indeg = new Map(outer.map((n) => [n.id, 0]))
-  for (const e of edges) if (indeg.has(e.to)) indeg.set(e.to, indeg.get(e.to) + 1)
-  const q = outer.filter((n) => indeg.get(n.id) === 0).map((n) => n.id)
-  let seen = 0
-  while (q.length) { const id = q.shift(); seen++; for (const e of edges.filter((x) => x.from === id)) { indeg.set(e.to, indeg.get(e.to) - 1); if (indeg.get(e.to) === 0) q.push(e.to) } }
-  if (seen !== outer.length) errors.push({ node: null, message: '外层工作流存在循环依赖（循环请用 Loop/ForEach 容器）' })
+  walk(wf.nodes, wf.edges, '')
   return errors
 }
 
 // 执行引擎。ctx: {runId, cwd, environmentId, provider, capability, media, callModel, authorize, humanInput, persist, signal, budget, resumeValues, callPath}
 export async function runFlow(wf, params, ctx) {
-  const errors = validateFlow(wf)
+  const errors = validateFlow(wf, FLOW_LIMITS, ctx.capability?.has ? (kind) => ctx.capability.has(kind) : null)
   if (errors.length) { const e = Error('工作流校验失败: ' + errors.map((x) => x.message).join('; ')); e.errors = errors; throw e }
-  const state = { nodes: {}, executions: 0 }
+  const state = { nodes: {}, executions: 0, logs: [] }
   const scope = { input: params || {}, nodes: {}, workflow: { runId: ctx.runId }, environment: { cwd: ctx.cwd } }
   const result = await execGraph(wf.nodes || [], wf.edges || [], scope, ctx, state, ctx.callPath || '')
   return { outputs: result, state, scope }
@@ -112,7 +157,8 @@ async function execGraph(nodes, edges, scope, ctx, state, pathStr) {
 async function execNode(n, inputs, scope, ctx, state, nodePath) {
   if (++state.executions > (ctx.budget?.maxExecutions || FLOW_LIMITS.maxExecutions)) throw Error('执行次数超预算')
   ctx.signal?.throwIfAborted()
-  const p = resolveParams(n.params || {}, scope)
+  const raw = n.params || {}
+  const p = resolveParams(raw, scope)
   const kind = n.kind
   switch (kind) {
     case 'start': case 'input': return scope.input
@@ -134,18 +180,23 @@ async function execNode(n, inputs, scope, ctx, state, nodePath) {
       return { case: key, result: await execGraph(branch.nodes || [], branch.edges || [], childScope(scope), ctx, state, nodePath + ':' + key) }
     }
     case 'loop': case 'while': case 'for': {
-      const max = Math.min(p.max || 10, ctx.budget?.maxIterations || FLOW_LIMITS.maxIterations)
-      const loopState = p.initial || {}
+      const requestedMax = Number(resolveExpr(raw.max, scope))
+      const max = Math.min(Number.isFinite(requestedMax) ? Math.max(0, Math.floor(requestedMax)) : 10, ctx.budget?.maxIterations || FLOW_LIMITS.maxIterations)
+      const initial = resolveParams(raw.initial || {}, scope)
+      const loopState = initial && typeof initial === 'object' && !Array.isArray(initial) ? initial : {}
       const items = []
+      let iterations = 0
       for (let i = 0; i < max; i++) {
         const ls = { item: items[i - 1], index: i, state: loopState }
         const sub = await execGraph(n.body?.nodes || [], n.body?.edges || [], childScope(scope, { loop: ls }), ctx, state, nodePath + '#' + i)
+        iterations++
         if (sub && sub.break) break
         if (sub && sub.continue) continue
         items.push(sub)
-        if (p.until && truthy(resolveExpr(p.until, childScope(scope, { loop: { ...ls, state: loopState }, last: sub })))) break
+        if (sub && typeof sub === 'object' && !Array.isArray(sub)) Object.assign(loopState, sub)
+        if (raw.until && truthy(resolveExpr(raw.until, childScope(scope, { loop: { ...ls, state: loopState }, last: sub })))) break
       }
-      return { iterations: items.length, items, state: loopState }
+      return { iterations, items, state: loopState }
     }
     case 'foreach': {
       const arr = Array.isArray(p.items) ? p.items : []
@@ -165,14 +216,27 @@ async function execNode(n, inputs, scope, ctx, state, nodePath) {
     }
     case 'parallel': {
       const branches = Object.entries(n.branches || {})
+      if (!branches.length) return {}
+      if (p.join === 'any') {
+        const controllers = branches.map(() => new AbortController())
+        const abortAll = () => controllers.forEach((controller) => controller.abort(ctx.signal?.reason))
+        ctx.signal?.addEventListener('abort', abortAll, { once: true })
+        try {
+          const attempts = branches.map(([k, b], i) => execGraph(b.nodes || [], b.edges || [], childScope(scope), { ...ctx, signal: controllers[i].signal }, state, nodePath + ':' + k).then((value) => ({ key: k, value })))
+          const winner = await Promise.any(attempts).catch((error) => { throw Error('并行分支全部失败', { cause: error }) })
+          controllers.forEach((controller) => { if (controller !== controllers[branches.findIndex(([k]) => k === winner.key)]) controller.abort('parallel-any-finished') })
+          return winner.value
+        } finally { ctx.signal?.removeEventListener('abort', abortAll) }
+      }
       const settled = await Promise.allSettled(branches.map(([k, b]) => execGraph(b.nodes || [], b.edges || [], childScope(scope), ctx, state, nodePath + ':' + k)))
+      const failed = settled.find((result) => result.status === 'rejected')
+      if (failed && p.onError !== 'skip') throw failed.reason
       const out = {}
       branches.forEach(([k], i) => { out[k] = settled[i].status === 'fulfilled' ? settled[i].value : null })
-      if (p.join === 'any') return out[branches.find(([k], i) => settled[i].status === 'fulfilled')?.[0]] ?? null
       return out
     }
     case 'wait': {
-      await new Promise((r) => setTimeout(r, Math.min(p.ms || 0, 60000)))
+      await new Promise((resolve) => setTimeout(resolve, Math.min(p.ms || 0, 60000)))
       return { waited: p.ms || 0 }
     }
     case 'human': case 'approval': {
@@ -182,6 +246,7 @@ async function execNode(n, inputs, scope, ctx, state, nodePath) {
     case 'code': case 'script': {
       const r = await runCode(ctx.provider, { language: p.language || 'python', code: p.code, scriptPath: p.scriptPath, inputs: p.inputs || inputs, interpreter: p.interpreter, cwd: p.cwd || ctx.cwd, timeoutMs: p.timeoutMs }, { owner: ctx.runId, cwd: ctx.cwd })
       if (!r.ok) throw Error('代码节点失败: ' + r.error)
+      if (r.logs) state.logs.push({ nodeId: n.id, logs: r.logs })
       return r.outputs
     }
     case 'search': return ctx.capability.invoke('web.search', { query: p.query }, ctx)

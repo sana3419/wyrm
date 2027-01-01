@@ -114,11 +114,13 @@ export const MANAGEMENT_CATALOG = [
   A('capability_describe', 'flow', 'internal', false, '查看能力Schema/权限', '{id}', true),
   A('capability_invoke', 'flow', 'workspace', true, '调用能力（同一处理器+授权）', '{id, params}'),
   A('flow_list', 'flow', 'internal', false, '列出工作流', '{}', true),
+  A('flow_run_list', 'flow', 'internal', false, '列出工作流运行记录', '{}', true),
+  A('flow_run_get', 'flow', 'internal', false, '查看工作流运行/恢复状态', '{runId}', true),
   A('flow_save', 'flow', 'internal', false, '保存工作流(校验)', '{workflow}'),
   A('flow_validate', 'flow', 'internal', false, '校验工作流', '{workflow}', true),
-  A('flow_run', 'flow', 'workspace', true, '运行工作流', '{id?, workflow?, params?, environmentId?}'),
-  A('flow_resume', 'flow', 'workspace', true, '恢复工作流', '{id, runId, params?}'),
-  A('flow_debug', 'flow', 'workspace', false, '单节点调试', '{id?, workflow?, nodeId, params?}'),
+  A('flow_run', 'flow', 'workspace', true, '运行工作流', '{id?, workflow?, params?, runId?, model?, environmentId?}'),
+  A('flow_resume', 'flow', 'workspace', true, '恢复工作流', '{id?, runId, params?, model?, environmentId?}'),
+  A('flow_debug', 'flow', 'workspace', false, '单节点调试', '{id?, workflow?, nodeId, params?, runId?, model?}'),
   A('flow_human_resolve', 'flow', 'internal', true, '人工节点决定(仅用户)', '{runId, nodeId, value?}'),
   A('resource_list', 'flow', 'internal', false, '列出资源', '{runId?, kind?}', true),
   A('resource_read', 'flow', 'internal', false, '读取资源', '{id, maxBytes?}', true),
@@ -210,6 +212,9 @@ const NON_SESSION_ID = new Set([
   'attachment_add', 'attachment_list', 'attachment_read', 'attachment_remove', 'attachment_materialize',
   'environment_save', 'environment_delete', 'environment_test', 'environment_reconnect',
   'environment_redeploy', 'environment_clear_bridge', 'extension_toggle', 'section_update', 'section_delete',
+  'capability_describe', 'capability_invoke', 'flow_run', 'flow_resume', 'flow_debug', 'flow_publish',
+  'resource_read', 'resource_transfer', 'resource_release', 'task_cancel',
+  'plugin_inspect', 'plugin_enable', 'plugin_disable', 'plugin_rollback', 'plugin_uninstall',
 ])
 // 其余 global 动作中，这些以会话为默认目标（省略 id 时绑定当前会话）。
 const SESSION_DEFAULT_GLOBAL = new Set([
@@ -361,10 +366,12 @@ const SCHEMAS = {
   capability_invoke: Type.Object({ id: Type.String(), params: Type.Optional(Type.Object({})) }),
   capability_search: Type.Object({ query: Type.Optional(Type.String()) }),
   capability_describe: Type.Object({ id: Type.String() }),
+  flow_run_list: Type.Object({}),
+  flow_run_get: Type.Object({ runId: Type.String() }),
   flow_save: Type.Object({ workflow: Type.Object({ id: Type.String(), name: Type.String(), nodes: Type.Array(Type.Object({})), edges: Type.Optional(Type.Array(Type.Object({}))) }) }),
-  flow_run: Type.Object({ id: Type.Optional(Type.String()), workflow: Type.Optional(Type.Object({})), params: Type.Optional(Type.Object({})), environmentId: Type.Optional(Type.String()) }),
-  flow_resume: Type.Object({ id: Type.String(), runId: Type.String(), params: Type.Optional(Type.Object({})) }),
-  flow_debug: Type.Object({ id: Type.Optional(Type.String()), nodeId: Type.String(), params: Type.Optional(Type.Object({})) }),
+  flow_run: Type.Object({ id: Type.Optional(Type.String()), workflow: Type.Optional(Type.Object({})), params: Type.Optional(Type.Object({})), runId: Type.Optional(Type.String()), model: Type.Optional(Type.String()), environmentId: Type.Optional(Type.String()) }),
+  flow_resume: Type.Object({ id: Type.Optional(Type.String()), runId: Type.String(), params: Type.Optional(Type.Object({})), model: Type.Optional(Type.String()), environmentId: Type.Optional(Type.String()) }),
+  flow_debug: Type.Object({ id: Type.Optional(Type.String()), workflow: Type.Optional(Type.Object({})), nodeId: Type.String(), params: Type.Optional(Type.Object({})), runId: Type.Optional(Type.String()), model: Type.Optional(Type.String()), environmentId: Type.Optional(Type.String()) }),
   flow_human_resolve: Type.Object({ runId: Type.String(), nodeId: Type.String(), value: Type.Optional(Type.Object({})) }),
   resource_transfer: Type.Object({ id: Type.String(), environmentId: Type.String(), path: Type.String(), overwrite: Type.Optional(Type.Boolean()) }),
   resource_read: Type.Object({ id: Type.String(), maxBytes: Type.Optional(Type.Number()) }),
@@ -509,7 +516,7 @@ export function createManagementService({ invoke, listSessions }) {
       const allowed = await ctx.ask(view, ctx.signal)
       check(allowed === true && !ctx.signal?.aborted, '用户未批准该管理操作')
     }
-    const result = await invoke({ ...p, action: name })
+    const result = await invoke({ ...p, action: name, ...(ctx.sessionId ? { callerSessionId: ctx.sessionId } : {}) })
     return {
       action: name,
       category: entry.category,

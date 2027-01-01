@@ -32,13 +32,17 @@ npm start
 
 ## Wyrm Flow
 
+当前为技术预览：核心执行引擎已可用，但原 `workflows/` 与新 `flows/` 尚未统一，发布为 Agent 工具、插件升级隔离、媒体真实服务与完整异步任务调度仍在专项整改。
+
 - 工作流目录「打开画布」进入原生宽画布：节点库拖放、端口连线、参数面板、验证/调试/运行/保存、撤销重做、缩放平移、自动布局。
-- 控制流：IF/Switch/Loop/ForEach/Parallel/子流程/人工确认；表达式 `{{input.x}}`/`{{nodes.id.outputs}}`/`{{loop.item}}` 受限解析。
+- 控制流：IF/Switch/Loop/ForEach/Parallel/子流程/人工确认；表达式 `{{input.x}}`/`{{nodes.id.outputs}}`/`{{loop.item}}` 受限解析。循环条件按每轮结果求值。
+- 模型节点复用 Host 已配置的对话模型并真实调用供应商接口；未配置模型时明确失败，不再返回模拟提示词。
 - 代码节点：Python/JS/Shell，结构化输入、日志分离；默认复用已有环境（只检测不安装）。
-- 媒体：图片/视频/语音/识别适配器（无凭据用模拟验证协议）；服务预设可复用；异步任务幂等/对账/恢复。
+- 人工节点：等待状态、工作流快照、运行参数和已完成结果落盘；支持 Host 重启后查询、继续审批与恢复，已完成节点不重复执行。
+- 媒体：图片/视频/语音/识别适配器；无凭据时仅返回明确标记的模拟产物，真实服务生命周期尚未完成。
 - 插件：本地目录安装/启用/停用/回滚/卸载；示例 `examples/plugin-dedup-export`（工具+节点同源）；在线索引预留。
 - 示例流程：`examples/flows/research-dedup.json`、`storyboard-media.json` 可导入。
-- Agent 经 `wyrm_manage` 编排：capability_search/flow_save/flow_debug/flow_run/flow_publish。
+- Agent 经 `wyrm_manage` 编排：capability_search/flow_save/flow_debug/flow_run；恢复用 flow_run_get/flow_human_resolve/flow_resume。
 
 ## 使用与维护
 

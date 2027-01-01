@@ -590,8 +590,42 @@ export async function engine(home, workflows, registry) {
       throw e
     }
   }
+  async function completeModel(key, request = {}) {
+    const separator = typeof key === 'string' ? key.indexOf('/') : -1
+    check(separator > 0 && separator < key.length - 1, '请选择有效的模型')
+    const current = runtime
+    const model = current?.getModel(key.slice(0, separator), key.slice(separator + 1))
+    check(model, '模型不存在或不可用：' + key)
+    check(typeof request.prompt === 'string' && request.prompt.trim(), '提示词不能为空')
+    const requested = Number(request.maxTokens)
+    const maxTokens = Number.isFinite(requested) && requested > 0
+      ? Math.min(Math.floor(requested), model.maxTokens > 0 ? model.maxTokens : Number.POSITIVE_INFINITY)
+      : Math.min(4096, model.maxTokens > 0 ? model.maxTokens : 4096)
+    const response = await current.completeSimple(model, {
+      ...(request.systemPrompt ? { systemPrompt: request.systemPrompt } : {}),
+      messages: [{ role: 'user', content: [{ type: 'text', text: request.prompt }], timestamp: Date.now() }],
+    }, {
+      maxTokens,
+      ...(request.temperature != null && request.temperature !== '' && Number.isFinite(Number(request.temperature)) ? { temperature: Number(request.temperature) } : {}),
+      ...(request.topP != null && request.topP !== '' && Number.isFinite(Number(request.topP)) ? { topP: Number(request.topP) } : {}),
+      ...(request.reasoning ? { reasoning: request.reasoning } : {}),
+      ...(request.signal ? { signal: request.signal } : {}),
+      cacheRetention: 'none',
+    })
+    if (response.stopReason === 'error' || response.stopReason === 'aborted') {
+      throw Error(response.errorMessage || (response.stopReason === 'aborted' ? '模型调用已取消' : '模型调用失败'))
+    }
+    if (response.content.some((block) => block.type === 'toolCall')) throw Error('Flow 模型节点不支持工具调用')
+    return {
+      text: extract(response).trim(),
+      model: key,
+      stopReason: response.stopReason,
+      usage: response.usage || null,
+    }
+  }
   return {
     open,
+    completeModel,
     contextUsage,
     configure,
     saveProvider: (input) => serialize(() => saveProvider(input)),

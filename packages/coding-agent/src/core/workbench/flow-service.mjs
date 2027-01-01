@@ -1,60 +1,160 @@
 // Flow 工作台服务：组合 能力注册/Flow引擎/资源/任务/媒体，供 UI 与 Agent 共用。
 import { createCapabilityRegistry } from '../flow/capability.mjs'
-import { runFlow, validateFlow } from '../flow/flow-engine.mjs'
+import { FLOW_LIMITS, runFlow, validateFlow } from '../flow/flow-engine.mjs'
 import * as resources from '../flow/resources.mjs'
 import * as tasks from '../flow/tasks.mjs'
 import * as media from '../flow/media.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
 
-export function createFlowService({ home, registry, environments, backend, store, humanInput }) {
+function safeId(value, label) {
+  const id = String(value ?? '')
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(id) || id.includes('..')) {
+    throw Object.assign(Error(label + ' ID 无效'), { code: 'EINVAL' })
+  }
+  return id
+}
+function writeJson(file, value) {
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  const tmp = file + '.tmp'
+  fs.writeFileSync(tmp, JSON.stringify(value, null, 2))
+  fs.renameSync(tmp, file)
+}
+
+export function createFlowService({ home, registry, environments, backend, store, onHumanWaiting }) {
   const capability = createCapabilityRegistry({ home, registry, environments })
   const presets = media.presetStore(home)
   const flowDir = path.join(home, 'flows')
+  const runRoot = path.join(home, 'flow-runs')
   fs.mkdirSync(flowDir, { recursive: true })
-  const loadFlow = (id) => { try { return JSON.parse(fs.readFileSync(path.join(flowDir, id, 'workflow.json'), 'utf8')) } catch { return null } }
+  fs.mkdirSync(runRoot, { recursive: true })
+  const loadFlow = (id) => {
+    try { return JSON.parse(fs.readFileSync(path.join(flowDir, safeId(id, '工作流'), 'workflow.json'), 'utf8')) } catch { return null }
+  }
+  const validate = (wf) => validateFlow(wf, FLOW_LIMITS, (kind) => capability.has(kind))
   const saveFlow = (wf) => {
-    const errs = validateFlow(wf)
+    const errs = validate(wf)
     if (errs.length) { const e = Error('校验失败'); e.errors = errs; throw e }
-    fs.mkdirSync(path.join(flowDir, wf.id), { recursive: true })
-    fs.writeFileSync(path.join(flowDir, wf.id, 'workflow.json'), JSON.stringify(wf, null, 2))
+    safeId(wf.id, '工作流')
+    writeJson(path.join(flowDir, wf.id, 'workflow.json'), wf)
     return wf
   }
-  const runDir = (runId) => path.join(home, 'flow-runs', runId)
-  async function run(wf, params, { runId, environmentId, cwd, owner, signal, resumeValues } = {}) {
-    const provider = await environments.getProvider(environmentId || 'local')
-    const rid = runId || 'fr-' + Date.now().toString(36)
+  const runDir = (runId) => path.join(runRoot, safeId(runId, '运行'))
+  const runFile = (runId) => path.join(runDir(runId), 'run.json')
+  const readState = (rid) => { try { return JSON.parse(fs.readFileSync(path.join(runDir(rid), 'state.json'), 'utf8')) } catch { return {} } }
+  const readRun = (rid) => { try { return JSON.parse(fs.readFileSync(runFile(rid), 'utf8')) } catch { return null } }
+  const writeRun = (rid, patch) => {
+    const previous = readRun(rid) || { runId: rid, createdAt: Date.now() }
+    const next = { ...previous, ...patch, runId: rid, updatedAt: Date.now() }
+    writeJson(runFile(rid), next)
+    return next
+  }
+  for (const id of fs.readdirSync(runRoot)) {
+    const interrupted = readRun(id)
+    if (interrupted?.status === 'running') writeRun(id, { status: 'interrupted', interruptedAt: Date.now() })
+  }
+  const humanWaiters = new Map()
+  const humanKey = (runId, nodeId) => runId + '/' + nodeId
+  const waitHuman = async (n, p, ctx) => {
+    const run = readRun(ctx.runId)
+    if (run?.resolutions && Object.hasOwn(run.resolutions, n.id)) return run.resolutions[n.id]
+    const key = humanKey(ctx.runId, n.id)
+    if (humanWaiters.has(key)) return humanWaiters.get(key)
+    const prompt = p.prompt || p.title || '需要人工确认'
+    const promise = new Promise((resolve) => humanWaiters.set(key, resolve))
+    writeRun(ctx.runId, { status: 'waiting', waiting: { nodeId: n.id, prompt }, resolutions: run?.resolutions || {} })
+    onHumanWaiting?.({ runId: ctx.runId, nodeId: n.id, prompt })
+    return promise
+  }
+  const resolveHuman = (runId, nodeId, value) => {
+    safeId(runId, '运行')
+    const key = humanKey(runId, nodeId)
+    const waiter = humanWaiters.get(key)
+    const run = readRun(runId)
+    if (waiter) {
+      humanWaiters.delete(key)
+      writeRun(runId, { status: 'running', waiting: null, resolutions: { ...(run?.resolutions || {}), [nodeId]: value } })
+      waiter(value)
+      return true
+    }
+    if (run?.status === 'waiting' && run.waiting?.nodeId === nodeId) {
+      writeRun(runId, { status: 'ready', waiting: null, resolutions: { ...(run?.resolutions || {}), [nodeId]: value } })
+      return true
+    }
+    return false
+  }
+  const presetConfig = (id) => presets.list().find((p) => p.id === id)?.config
+  async function run(wf, params, { runId, environmentId, cwd, owner, signal, resumeValues, model: defaultModel } = {}) {
+    const rid = safeId(runId || ('fr-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8)), '运行')
+    const prior = readRun(rid)
+    if (prior && !resumeValues) throw Object.assign(Error('运行 ID 已存在，请使用 flow_resume 恢复或新建 runId'), { code: 'EEXIST' })
+    wf = wf || prior?.workflow || null
+    if (!wf) throw Object.assign(Error('工作流不存在'), { code: 'ENOENT' })
+    const provider = await environments.getProvider(environmentId || prior?.environmentId || 'local')
+    const effectiveModel = defaultModel || prior?.model || null
+    const effectiveParams = params ?? prior?.params ?? {}
+    const effectiveCwd = cwd || prior?.cwd || provider.info.home
+    const effectiveOwner = owner ?? prior?.owner ?? null
+    const effectiveEnvironmentId = environmentId || prior?.environmentId || 'local'
+    writeRun(rid, {
+      workflow: wf, params: effectiveParams, environmentId: effectiveEnvironmentId, cwd: effectiveCwd,
+      owner: effectiveOwner, model: effectiveModel, status: 'running', waiting: null,
+    })
     fs.mkdirSync(runDir(rid), { recursive: true })
-    const persist = (key, out) => { try { fs.writeFileSync(path.join(runDir(rid), 'state.json'), JSON.stringify({ ...(readState(rid)), [key]: out })) } catch {} }
+    const persist = (key, out) => {
+      try { writeJson(path.join(runDir(rid), 'state.json'), { ...readState(rid), [key]: out }) } catch {}
+    }
     const ctx = {
-      runId: rid, cwd: cwd || provider.info.home, environmentId: environmentId || 'local', provider, signal,
+      runId: rid, cwd: effectiveCwd, environmentId: effectiveEnvironmentId,
+      provider, signal, defaultModel: effectiveModel,
       capability, media: {
         generateImage: (p, c) => media.generateImage(home, p.config || presetConfig(p.preset) || { mode: 'mock' }, p, { ...c, runId: rid }),
-        submitVideo: (p, c) => media.submitVideo(home, p.config || presetConfig(p.preset) || { mode: 'mock' }, p, { ...c, runId: rid, owner }),
+        submitVideo: (p, c) => media.submitVideo(home, p.config || presetConfig(p.preset) || { mode: 'mock' }, p, { ...c, runId: rid, owner: effectiveOwner }),
         synthesizeSpeech: (p, c) => media.synthesizeSpeech(home, p.config || { mode: 'mock' }, p, { ...c, runId: rid }),
         transcribeAudio: (p, c) => media.transcribeAudio(home, p.config || { mode: 'mock' }, p, { ...c, runId: rid }),
       },
       callModel: async (p, inputs, c) => {
-        // 复用对话模型能力（backend），不改变主对话模型。
-        return { text: p.prompt || '', mock: true }
+        const model = p.model || c.defaultModel
+        if (!model) throw Object.assign(Error('模型节点未选择模型，且当前运行没有默认模型'), { code: 'EINVAL' })
+        if (typeof backend?.completeModel !== 'function') throw Error('模型服务尚未就绪')
+        const prompt = p.prompt
+        if (typeof prompt !== 'string' || !prompt.trim()) throw Object.assign(Error('模型节点提示词不能为空'), { code: 'EINVAL' })
+        const result = await backend.completeModel(model, {
+          prompt, systemPrompt: p.systemPrompt, maxTokens: p.maxTokens, temperature: p.temperature,
+          topP: p.topP, reasoning: p.reasoning, signal: c.signal,
+        })
+        if (p.format === 'json' || p.responseFormat === 'json') {
+          try { return { ...result, json: JSON.parse(result.text) } } catch { throw Object.assign(Error('模型未返回有效 JSON'), { code: 'EINVAL' }) }
+        }
+        return result
       },
-      humanInput: humanInput || (async () => ({ approved: true })),
+      humanInput: waitHuman,
       persist, resumeValues, loadFlow,
-      budget: { maxIterations: 1000, maxExecutions: 5000 },
+      budget: { maxIterations: FLOW_LIMITS.maxIterations, maxExecutions: FLOW_LIMITS.maxExecutions },
     }
-    const result = await runFlow(wf, params, ctx)
-    fs.writeFileSync(path.join(runDir(rid), 'result.json'), JSON.stringify(result.outputs ?? null))
-    return { runId: rid, ...result }
+    try {
+      const result = await runFlow(wf, effectiveParams, ctx)
+      writeJson(path.join(runDir(rid), 'result.json'), result.outputs ?? null)
+      writeRun(rid, { status: 'completed', waiting: null, result: result.outputs ?? null, logs: result.state.logs })
+      return { runId: rid, ...result }
+    } catch (error) {
+      writeRun(rid, { status: 'failed', waiting: null, error: error.message })
+      throw error
+    }
   }
-  const readState = (rid) => { try { return JSON.parse(fs.readFileSync(path.join(runDir(rid), 'state.json'), 'utf8')) } catch { return {} } }
-  const presetConfig = (id) => presets.list().find((p) => p.id === id)?.config
+  const resume = (wf, params, opts = {}) => {
+    const prior = readRun(opts.runId)
+    return run(wf || prior?.workflow, params ?? prior?.params, {
+      ...opts, resumeValues: new Map(Object.entries(readState(opts.runId))),
+    })
+  }
   return {
     capability, resources, tasks, media, presets,
-    validate: (wf) => validateFlow(wf),
-    saveFlow, loadFlow,
+    validate, saveFlow, loadFlow,
     listFlows: () => fs.readdirSync(flowDir).map((id) => loadFlow(id)).filter(Boolean),
-    run,
-    resume: (wf, params, opts) => run(wf, params, { ...opts, resumeValues: new Map(Object.entries(readState(opts.runId))) }),
+    listRuns: () => fs.readdirSync(runRoot).map((id) => readRun(id)).filter(Boolean).sort((a, b) => b.updatedAt - a.updatedAt),
+    getRun: (rid) => { const run = readRun(rid); return run ? { ...run, state: readState(rid) } : null },
+    run, resume, resolveHuman,
     debugNode: async (wf, nodeId, params, opts) => {
       const node = (wf.nodes || []).find((n) => n.id === nodeId)
       if (!node) throw Error('节点不存在')

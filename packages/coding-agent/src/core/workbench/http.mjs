@@ -334,18 +334,13 @@ const envIdOf = (x) => x?.environmentId || LOCAL_ENV_ID
 async function providerFor(x) { return environments.getProvider(envIdOf(x)) }
 // 文件历史 Provider：远端按需连接（失败抛错），绝不因离线回落本机；本机缺省 undefined。
 async function historyProvider(x) { return envIdOf(x) !== LOCAL_ENV_ID ? providerFor(x) : undefined }
-// Flow 人工节点等待：持久化等待状态，Host 重启后可恢复；不允许 Agent 替用户决定。
-const flowHumanWaiters = new Map()
+// Flow 人工节点等待与恢复状态由 flowService 持久化，Host 重启后仍可继续审批。
 const pluginsMgr = pluginManager(home, plugins)
 plugins.setFlowRunner((wfId, params, ctx) => flowService.run(flowService.loadFlow(wfId), params, ctx))
 const resources_list = (p) => flowService.resources.listResources(home, { runId: p.runId, kind: p.kind })
 const flowService = createFlowService({
   home, registry: plugins, environments, backend, store,
-  humanInput: (n, p, ctx) => new Promise((resolve) => {
-    const key = ctx.runId + '/' + n.id
-    flowHumanWaiters.set(key, resolve)
-    emit('flow_human_waiting', null, { runId: ctx.runId, nodeId: n.id, prompt: p.prompt || p.title || '需要人工确认' })
-  }),
+  onHumanWaiting: ({ runId, nodeId, prompt }) => emit('flow_human_waiting', null, { runId, nodeId, prompt }),
 })
 // 目标环境路径解析：~ 按该环境 home 展开（远端 Bridge 不展开 ~）。
 async function realEnvPath(provider, p) {
@@ -1375,7 +1370,7 @@ const GLOBAL_ACTIONS = new Set([
   'attachment_add', 'attachment_list', 'attachment_read', 'attachment_remove', 'attachment_materialize',
   'list_branches', 'inspect_branch', 'wait_branch', 'stop_branch',
   'settings_get', 'workspace_settings_get', 'session_settings_get', 'model_restore_auto',
-  'capability_search', 'capability_describe', 'capability_invoke', 'flow_list', 'flow_save', 'flow_validate', 'flow_run', 'flow_resume', 'flow_debug', 'flow_human_resolve', 'flow_publish', 'resource_list', 'resource_read', 'resource_transfer', 'resource_release', 'task_list', 'task_cancel', 'media_image', 'media_tts', 'preset_save', 'preset_list', 'plugin_list', 'plugin_inspect', 'plugin_install', 'plugin_enable', 'plugin_disable', 'plugin_rollback', 'plugin_uninstall', 'plugin_index', 'runtime_discover',
+  'capability_search', 'capability_describe', 'capability_invoke', 'flow_list', 'flow_run_list', 'flow_run_get', 'flow_save', 'flow_validate', 'flow_run', 'flow_resume', 'flow_debug', 'flow_human_resolve', 'flow_publish', 'resource_list', 'resource_read', 'resource_transfer', 'resource_release', 'task_list', 'task_cancel', 'media_image', 'media_tts', 'preset_save', 'preset_list', 'plugin_list', 'plugin_inspect', 'plugin_install', 'plugin_enable', 'plugin_disable', 'plugin_rollback', 'plugin_uninstall', 'plugin_index', 'runtime_discover',
 ])
 // The capability contract the frontend checks against. Every name here must
 // have a case in action(); unknown names are rejected before any state change.
@@ -1388,7 +1383,7 @@ const SERVER_ACTIONS = new Set([
   'move_session', 'history', 'start_child', 'prompt', 'plan', 'rename', 'fork', 'edit_message', 'fork_at', 'model', 'run', 'resume',
   'session_environment',
   'download_file', 'upload_file', 'transfer_file', 'model_restore_auto',
-  'capability_search', 'capability_describe', 'capability_invoke', 'flow_list', 'flow_save', 'flow_validate', 'flow_run', 'flow_resume', 'flow_debug', 'flow_human_resolve', 'resource_list', 'resource_read', 'resource_transfer', 'resource_release', 'task_list', 'task_cancel', 'media_image', 'media_tts', 'preset_save', 'preset_list',
+  'capability_search', 'capability_describe', 'capability_invoke', 'flow_list', 'flow_run_list', 'flow_run_get', 'flow_save', 'flow_validate', 'flow_run', 'flow_resume', 'flow_debug', 'flow_human_resolve', 'resource_list', 'resource_read', 'resource_transfer', 'resource_release', 'task_list', 'task_cancel', 'media_image', 'media_tts', 'preset_save', 'preset_list',
   'create_branch_advanced', 'branch_diff', 'check_conflicts', 'apply_branch',
   'attachment_add', 'attachment_list', 'attachment_read', 'attachment_remove', 'attachment_materialize',
   'settings_get',
@@ -1682,7 +1677,8 @@ function registeredSkill(name) {
 }
 async function action(p) {
   check(SERVER_ACTIONS.has(p.action), '未知操作')
-  const real = sessions.find((x) => x.id === p.id)
+  const caller = p.callerSessionId ? sessions.find((x) => x.id === p.callerSessionId) : null
+  const real = sessions.find((x) => x.id === p.id) || caller
   check(real || GLOBAL_ACTIONS.has(p.action), '会话不存在')
   if (real?.deletedAt && !GLOBAL_ACTIONS.has(p.action))
     check(['restore_session', 'purge_session', 'delete_session', 'trash_session'].includes(p.action), '会话已移入回收站')
@@ -2299,17 +2295,14 @@ async function action(p) {
     case 'capability_describe': return flowService.capability.describe(p.id)
     case 'capability_invoke': return flowService.capability.invoke(p.id, p.params, { provider: await providerFor(real || s), cwd: (real || s).cwd, runId: p.runId, signal: new AbortController().signal })
     case 'flow_list': return flowService.listFlows()
+    case 'flow_run_list': return flowService.listRuns()
+    case 'flow_run_get': return flowService.getRun(p.runId)
     case 'flow_save': return flowService.saveFlow(p.workflow)
     case 'flow_validate': return { errors: flowService.validate(p.workflow) }
-    case 'flow_run': return flowService.run(p.workflow || flowService.loadFlow(p.id), p.params, { environmentId: p.environmentId || envIdOf(real), cwd: p.cwd, owner: (real || s).id })
-    case 'flow_resume': return flowService.resume(flowService.loadFlow(p.id), p.params, { runId: p.runId, environmentId: p.environmentId })
-    case 'flow_debug': return flowService.debugNode(p.workflow || flowService.loadFlow(p.id), p.nodeId, p.params, { environmentId: p.environmentId })
-    case 'flow_human_resolve': {
-      const key = p.runId + '/' + p.nodeId
-      const r = flowHumanWaiters.get(key)
-      if (r) { r(p.value ?? { approved: p.approved !== false }); flowHumanWaiters.delete(key) }
-      return { resolved: !!r }
-    }
+    case 'flow_run': return flowService.run(p.workflow || flowService.loadFlow(p.id), p.params, { runId: p.runId, environmentId: p.environmentId || envIdOf(real), cwd: p.cwd, owner: (real || s).id, model: p.model || real?.model || s.model || undefined })
+    case 'flow_resume': return flowService.resume(p.workflow || flowService.loadFlow(p.id), p.params, { runId: p.runId, environmentId: p.environmentId || envIdOf(real), cwd: p.cwd, owner: (real || s).id, model: p.model || real?.model || s.model || undefined })
+    case 'flow_debug': return flowService.debugNode(p.workflow || flowService.loadFlow(p.id), p.nodeId, p.params, { runId: p.runId, environmentId: p.environmentId || envIdOf(real), cwd: p.cwd, owner: (real || s).id, model: p.model || real?.model || s.model || undefined })
+    case 'flow_human_resolve': return { resolved: flowService.resolveHuman(p.runId, p.nodeId, p.value ?? { approved: p.approved !== false }) }
     case 'resource_list': return resources_list(p)
     case 'resource_read': return flowService.resources.readResource(home, p.id, { maxBytes: p.maxBytes })
     case 'resource_transfer': return flowService.resources.transferResource(home, p.id, await environments.getProvider(p.environmentId || 'local'), p.path, { overwrite: p.overwrite })
