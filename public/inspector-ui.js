@@ -122,7 +122,7 @@ function insConnectorGroup() {
     builtin('联网搜索', 'globe', 'search', search) +
     builtin('网页抓取', 'link-2', 'fetch', fetch)
   return insGroup('连接器', 'plug-zap', rows,
-    ib('mcp', 'settings-2', '管理 MCP 服务器') + ib('connectordetail', 'settings-2', '联网搜索设置', 'search'))
+    ib('connectordetail', 'settings-2', '联网搜索设置', 'search'))
 }
 
 function insPlanGroup() {
