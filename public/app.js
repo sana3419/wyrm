@@ -4292,14 +4292,20 @@ document.onclick = async (e) => {
       if (!pid || !mid) break
       // 用后端返回的最新供应商视图重填草稿：旧 data.providers 里的能力值已过期，
       // 用它重填会把刚恢复的能力又显示回错误值。
-      // 按供应商串行序号：同一供应商连续恢复时只采纳最后一次发起的响应
-      // （本操作会触发整包快照，不能用 providersRefreshSeq，否则自身响应会被误判过期）。
-      const rseq = (restoreAutoSeq.get(pid) || 0) + 1
-      restoreAutoSeq.set(pid, rseq)
+      // 按「供应商/模型」序号：同一模型的连续恢复只采纳最后一次发起的响应；不同模型互不丢弃。
+      // （本操作会触发整包快照，不能用 providersRefreshSeq，否则自身响应会被误判过期。）
+      const restoreKey = pid + '/' + mid
+      const rseq = (restoreAutoSeq.get(restoreKey) || 0) + 1
+      restoreAutoSeq.set(restoreKey, rseq)
       const updated = await api('model_restore_auto', { providerId: pid, modelId: mid })
-      if (restoreAutoSeq.get(pid) !== rseq) break
+      if (restoreAutoSeq.get(restoreKey) !== rseq) break
+      // 只取本次恢复的模型条目：不覆盖同供应商其他模型（含草稿里尚未保存的改动）。
+      const freshModel = updated?.models?.find((m) => m.id === mid)
       const idx = (data.providers || []).findIndex((x) => x.id === pid)
-      if (updated && idx >= 0) data.providers[idx] = updated
+      if (freshModel && idx >= 0) {
+        const dp = data.providers[idx]
+        dp.models = (dp.models || []).map((m) => (m.id === mid ? { ...freshModel } : m))
+      }
       // 扁平模型列表（模型选择器用的能力字段）同步刷新，但不重绘设置面板以免关掉编辑区。
       // 带序号：连续恢复/保存时旧响应不得覆盖较新的 data.models。
       const seq = ++modelsRefreshSeq
@@ -4310,16 +4316,10 @@ document.onclick = async (e) => {
       }).catch(() => {})
       // 等待期间关闭设置/返回列表/切换供应商：只更新 data.providers 与模型列表，不回写草稿或重绘。
       if (modal.open && settingsCategory === 'models' && settingsEditingProvider === pid) {
-        const provider = updated || (idx >= 0 ? data.providers[idx] : null)
-        // 合并服务端最新模型能力（同一供应商连续恢复时后到的快照包含先前恢复结果）：
-        // - 不新增草稿里已不存在的模型（等待期间被用户移除的不会复活）；
-        // - 正在编辑的其他模型保留草稿里的未保存编辑；
-        // - 不重绘其他模型的编辑表单，避免清掉未保存输入。
-        for (const fm of provider?.models || []) {
-          if (fm.id !== mid && fm.id === providerEditingModel) continue
-          const i = providerDraftModels.findIndex((m) => m.id === fm.id)
-          if (i >= 0) providerDraftModels[i] = { ...fm }
-        }
+        const di = providerDraftModels.findIndex((m) => m.id === mid)
+        // 只合并被恢复的模型且仅当它仍在草稿列表（等待期间被移除的不复活）；
+        // 其他模型的草稿编辑与编辑表单输入不受影响。
+        if (freshModel && di >= 0) providerDraftModels[di] = { ...freshModel }
         if (providerEditingModel === mid) {
           const editor = modal.querySelector('#providerModelEditor')
           if (editor) editor.innerHTML = providerModelEditor()
@@ -4334,6 +4334,8 @@ document.onclick = async (e) => {
     case 'cancelmodel':
       providerEditingModel = null
       modal.querySelector('#providerModelEditor').innerHTML = ''
+      // 行列表按草稿重绘，带回编辑期间合并进来的恢复结果。
+      modal.querySelector('#providerModelArea').innerHTML = providerModelRows()
       break
     case 'savemodel': {
       const model = providerDraftModels.find((m) => m.id === providerEditingModel)
@@ -4413,6 +4415,8 @@ document.onclick = async (e) => {
         headers: form.providerHeaders || undefined,
         models: providerDraftModels.map((m) => ({ ...m, selected: undefined })),
       })
+      // 供应商已保存：此前发起的恢复自动识别响应即使迟到也不得覆盖新状态。
+      for (const m of providerDraftModels) restoreAutoSeq.set(id + '/' + m.id, (restoreAutoSeq.get(id + '/' + m.id) || 0) + 1)
       await reloadState()
       settingsEditingProvider = null
       renderSettingsPanel()
