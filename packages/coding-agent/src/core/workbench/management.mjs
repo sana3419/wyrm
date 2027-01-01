@@ -92,13 +92,25 @@ export const MANAGEMENT_CATALOG = [
   A('list_files', 'files', 'workspace', false, '列出工作区文件', '{relativePath?, cursor?}', true),
   A('preview_file', 'files', 'workspace', false, '预览工作区文件内容', '{relativePath, offset?}', true),
   A('attach_file', 'files', 'workspace', false, '获取工作区文件元信息', '{relativePath}', true),
-  A('download_file', 'files', 'workspace', false, '下载工作区文件（base64）', '{relativePath}', true),
+  A('download_file', 'files', 'workspace', false, '下载工作区文件（base64）', '{relativePath, environmentId?}', true),
   A('upload_file', 'files', 'workspace', true, '上传文件到工作区（覆盖需确认）', '{relativePath, data, overwrite?}'),
   A('transfer_file', 'files', 'workspace', true, '跨环境文件中转（Host 中继）', '{fromEnvironmentId, fromPath, toEnvironmentId, toPath, overwrite?}'),
   A('create_branch_advanced', 'branches', 'workspace', false, '创建会话分支（可选独立Worktree/未提交继承/环境/权限）', '{mode, title?, workspace?, environmentId?, model?, thinkingLevel?, permission?, start?, task?}'),
   A('branch_diff', 'branches', 'workspace', false, '查看分支相对起点的成果', '{sessionId?}', true),
   A('check_conflicts', 'branches', 'workspace', false, '预检分支成果应用到目标的冲突', '{sessionId, targetSessionId?}', true),
   A('apply_branch', 'branches', 'workspace', true, '应用分支成果到目标工作区（需审批）', '{sessionId, targetSessionId?, overwrite?}'),
+  A('attachment_add', 'attachments', 'internal', false, '添加聊天附件到 Host 存储', '{name, mimeType, data(base64), source?, originalPath?, environmentId?}'),
+  A('attachment_list', 'attachments', 'internal', false, '列出聊天附件', '{ids?}', true),
+  A('attachment_read', 'attachments', 'internal', false, '读取附件内容', '{id, maxBytes?}', true),
+  A('attachment_remove', 'attachments', 'internal', true, '移除附件（检查跨会话引用）', '{id}'),
+  A('attachment_materialize', 'attachments', 'workspace', true, '受控落地附件到目标环境（需审批）', '{id, environmentId?, path}'),
+  A('list_branches', 'branches', 'workspace', false, '查看本会话树分支及状态', '{}', true),
+  A('inspect_branch', 'branches', 'workspace', false, '查看分支任务/成果/状态', '{sessionId}', true),
+  A('wait_branch', 'branches', 'workspace', false, '事件驱动等待分支完成', '{sessionIds, mode?, timeoutMs?}', true),
+  A('stop_branch', 'branches', 'workspace', false, '停止自己委派的分支', '{sessionId}'),
+  A('settings_get', 'config', 'internal', false, '读取全局设置/权限默认/界面偏好', '{}', true),
+  A('workspace_settings_get', 'config', 'internal', false, '读取工作区偏好', '{cwd?, environmentId?}', true),
+  A('session_settings_get', 'config', 'internal', false, '读取会话偏好与生效权限', '{sessionId?}', true),
   A('list_artifacts', 'files', 'internal', false, '列出会话产物', '{}', true),
   // 搜索（Web 搜索/抓取设置；apiKey/auth 为凭据）
   A('search_settings', 'search', 'internal', 'credentials', '更新 Web 搜索/抓取设置（返回已脱敏视图）', '{search?:{provider, apiKey?, clearKey?, baseUrl?, auth?, custom?, ...}, fetch?:{...}}'),
@@ -125,7 +137,7 @@ export const MANAGEMENT_CATALOG = [
   A('section_create', 'ui', 'internal', false, '新建会话分区', '{name}'),
   A('section_update', 'ui', 'internal', false, '更新分区', '{id, name?, collapsed?, hidden?, order?}'),
   A('section_delete', 'ui', 'internal', false, '删除分区（会话回到未分区）', '{id}'),
-  A('project_rename', 'ui', 'internal', false, '重命名工作区显示名', '{cwd, name}'),
+  A('project_rename', 'ui', 'internal', false, '重命名工作区显示名', '{cwd, name, environmentId?}'),
   A('project_remove', 'ui', 'internal', false, '从列表移除工作区（不删文件）', '{cwd}'),
   A('project', 'ui', 'workspace', false, '登记工作文件夹', '{path, setDefault?, environmentId?}'),
   A('folder_list', 'ui', 'workspace', false, '浏览指定环境的目录树', '{path?, hidden?, query?, environmentId?}', true),
@@ -152,6 +164,8 @@ export const MANAGEMENT_CATEGORIES = [
   { id: 'collaboration', label: '协作', summary: '会话间消息与收件箱' },
   { id: 'ui', label: 'UI 与工作区', summary: '列表偏好、分区、工作文件夹登记与浏览' },
   { id: 'runtime', label: '运行状态', summary: '上下文用量等只读运行信息' },
+  { id: 'branches', label: '分支与成果', summary: '会话分支/独立Worktree/成果查看/冲突/整合' },
+  { id: 'attachments', label: '聊天附件', summary: 'Host附件存储/读取/落地/生命周期' },
 ]
 
 const BY_NAME = new Map(MANAGEMENT_CATALOG.map((entry) => [entry.name, entry]))
@@ -159,6 +173,7 @@ const BY_NAME = new Map(MANAGEMENT_CATALOG.map((entry) => [entry.name, entry]))
 // global 作用域动作里 p.id 不是会话 id 的例外（供应商/环境/扩展/分区）。
 const NON_SESSION_ID = new Set([
   'provider_save', 'provider_delete', 'provider_models', 'provider_test', 'provider_refresh_capabilities',
+  'attachment_add', 'attachment_list', 'attachment_read', 'attachment_remove', 'attachment_materialize',
   'environment_save', 'environment_delete', 'environment_test', 'environment_reconnect',
   'environment_redeploy', 'environment_clear_bridge', 'extension_toggle', 'section_update', 'section_delete',
 ])
@@ -194,6 +209,16 @@ export function isSensitive(entry, params = {}) {
     return hasCredentialField(params) || hasCredentialField(params.search) || hasCredentialField(params.fetch)
   return false
 }
+
+// ── 结构化 Schema（与后端实际读取字段一致，供 Agent 发现/校验）──
+const SCHEMAS = {
+  git_changes: Type.Object({ scope: Type.Optional(Type.Union([Type.Literal('uncommitted'), Type.Literal('session'), Type.Literal('commit')])), commit: Type.Optional(Type.String()), file: Type.Optional(Type.String()), offset: Type.Optional(Type.Number()), listOnly: Type.Optional(Type.Boolean()), recent: Type.Optional(Type.Boolean()) }),
+  create_branch_advanced: Type.Object({ mode: Type.Optional(Type.Union([Type.Literal('blank'), Type.Literal('full')])), title: Type.Optional(Type.String()), workspace: Type.Optional(Type.Object({ mode: Type.Union([Type.Literal('shared'), Type.Literal('worktree'), Type.Literal('existing-worktree'), Type.Literal('directory')]), base: Type.Optional(Type.String()), includeUncommitted: Type.Optional(Type.Boolean()), includeUntracked: Type.Optional(Type.Union([Type.Boolean(), Type.Array(Type.String())])), branchName: Type.Optional(Type.String()), path: Type.Optional(Type.String()) })), environmentId: Type.Optional(Type.String()), model: Type.Optional(Type.String()), thinkingLevel: Type.Optional(Type.String()), permission: Type.Optional(Type.String()), start: Type.Optional(Type.Boolean()), task: Type.Optional(Type.String()) }),
+  session_environment: Type.Object({ environmentId: Type.String(), mode: Type.Optional(Type.Union([Type.Literal('current'), Type.Literal('branch'), Type.Literal('new')])), cwd: Type.Optional(Type.String()) }),
+  attachment_add: Type.Object({ name: Type.String(), mimeType: Type.String(), data: Type.String(), source: Type.Optional(Type.String()), originalPath: Type.Optional(Type.String()), environmentId: Type.Optional(Type.String()) }),
+  wait_branch: Type.Object({ sessionIds: Type.Array(Type.String()), mode: Type.Optional(Type.Union([Type.Literal('all'), Type.Literal('any')])), timeoutMs: Type.Optional(Type.Number()) }),
+}
+export function actionSchema(name) { return SCHEMAS[name] || null }
 
 // ── 脱敏 ────────────────────────────────────────────────────────────────────
 // provider_list/searchSettingsView 已脱敏；此处再兜底一层，任何动作的返回值都
@@ -273,6 +298,7 @@ export function createManagementService({ invoke, listSessions }) {
         sensitive: entry.sensitive === true ? true : entry.sensitive ? 'conditional' : false,
         summary: entry.summary,
         params: entry.params,
+        inputSchema: SCHEMAS[entry.name] || null,
       })),
     }
   }

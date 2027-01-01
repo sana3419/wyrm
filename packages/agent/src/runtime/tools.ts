@@ -61,6 +61,28 @@ export function nativeTools(host) {
             },
         });
     tools.push({
+        name: 'list_branches', label: '查看分支', executionMode: 'parallel',
+        description: '查看本会话树派生的持久分支及状态（running/queued/waiting_approval/completed/failed/cancelled）。',
+        parameters: Type.Object({}),
+        async execute() { return answer(JSON.stringify(host.listBranches ? host.listBranches() : [])) },
+    });
+    tools.push({
+        name: 'wait_branch', label: '等待分支', executionMode: 'sequential',
+        description: '事件驱动等待分支完成（不轮询）。mode=all 等全部、any 等任一；超时返回当前状态而不停止任务。等待期间不占用子代理槽位阻塞。',
+        parameters: Type.Object({
+            sessionIds: Type.Array(Type.String(), { minItems: 1 }),
+            mode: Type.Optional(Type.Union([Type.Literal('all'), Type.Literal('any')])),
+            timeoutMs: Type.Optional(Type.Number()),
+        }),
+        async execute(_, p) { return answer(JSON.stringify(await host.waitBranch(p.sessionIds, p.mode, p.timeoutMs))) },
+    });
+    tools.push({
+        name: 'stop_branch', label: '停止分支', executionMode: 'sequential',
+        description: '停止自己委派的分支任务（不影响其他独立任务）。',
+        parameters: Type.Object({ sessionId: Type.String() }),
+        async execute(_, p) { return answer(JSON.stringify(host.stopBranch(p.sessionId))) },
+    });
+    tools.push({
         name: 'update_plan',
         label: '更新计划',
         executionMode: 'sequential',

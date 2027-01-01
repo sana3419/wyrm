@@ -38,6 +38,7 @@ import { resolveSessionOptions, validateSessionPatch, permissionModes } from './
 import { probeMcp } from './mcp-probe.mjs'
 import { TerminalManager } from './terminal.mjs'
 import { deriveWorktree, branchOutcome, checkApplyConflicts, applyOutcome, clampPermission, withRepoLock } from './branches.mjs'
+import { addAttachment, listAttachments, getAttachment, readAttachment, removeAttachment, materializeAttachment, releaseSessionAttachments, buildAttachmentContent } from './attachments.mjs'
 import { EnvironmentManager } from '../env/bridge-manager.mjs'
 import { readEnvironments, getEnvironment, addEnvironment, updateEnvironment, removeEnvironment, touchEnvironment, LOCAL_ENV_ID } from '../env/environments.mjs'
 import { ensureWorkspace, recentWorkspaces, migrateLegacyProjects, workspaceKey, readWorkspaces, renameWorkspace, removeWorkspaceByPath } from '../env/workspaces.mjs'
@@ -481,6 +482,7 @@ function runStateDelta(s, from) {
 function emitRunState(type, s, from) {
   scheduleSave()
   emit(type, s.id, runStateDelta(s, from ?? s.messages.length))
+  if (type === 'run_finished') notifyBranchWaiters(s.id)
 }
 function emitApprovals() {
   emit('approvals_updated', undefined, { pending: [...approvals.values()].map((x) => x.view) })
@@ -967,6 +969,9 @@ function bindings(s, job) {
     onEvent: (e) => projectEvent(s, job, e),
     environments,
     management,
+    listBranches: () => sessions.filter((x) => x.parent && conversationRoot(x, sessions) === conversationRoot(s, sessions) && !x.deletedAt).map(branchView),
+    waitBranch: (ids, mode, timeoutMs) => waitBranches(ids, mode, timeoutMs),
+    stopBranch: (id) => { const t = sessions.find((x) => x.id === id); check(t && t.parent && conversationRoot(t, sessions) === conversationRoot(s, sessions), '只能停止本会话树委派的分支'); stop(t, { scope: 'session' }); return { stopped: id } },
   }
 }
 function localRuntime(s, job, cwdOverride, provider) {
@@ -1042,7 +1047,7 @@ function localRuntime(s, job, cwdOverride, provider) {
   })
   return runtime
 }
-async function run(s, input, delegated = false, reviewOptions = {}, woken = false, edit = null) {
+async function run(s, input, delegated = false, reviewOptions = {}, woken = false, edit = null, attachments = []) {
   const job = { controller: new AbortController(), parent: s.parentAgent, woken }
   const turnId = uid()
   job.turnId = turnId
@@ -1058,6 +1063,7 @@ async function run(s, input, delegated = false, reviewOptions = {}, woken = fals
       s.title = input.slice(0, 24)
     delete s.freshBranch
     turnMessage = message(s, input, 'user', turnId)
+    if (attachments?.length) turnMessage.attachments = attachments
     turnMessage.fileHistory = { cwd: s.cwd, environmentId: envIdOf(s), files: [] }
     // Local commands may change a plan without ever opening an SDK session.
     // Model turns capture their checkpoint on the already-open manager.
@@ -1177,8 +1183,12 @@ async function run(s, input, delegated = false, reviewOptions = {}, woken = fals
           }
         }
       })
-      await withFileHistory(home, turnMessage, () => agent.prompt(delegated
-        ? '主对话委派给本分支的任务（完成后通过 send_message 向所属主对话汇报）：\n' + input : input), await historyProvider(s))
+      const modelDef = runtime.getModel(s.model.split('/')[0], s.model.split('/').slice(1).join('/'))
+      const att = buildAttachmentContent(home, attachments, { modelSupportsImage: !!modelDef?.input?.includes('image') })
+      const promptText = delegated
+        ? '主对话委派给本分支的任务（完成后通过 send_message 向所属主对话汇报）：\n' + input
+        : [input, ...att.textBlocks, ...att.notes].filter(Boolean).join('\n\n')
+      await withFileHistory(home, turnMessage, () => agent.prompt(promptText, att.images.length ? { images: att.images } : undefined), await historyProvider(s))
       if (resolveSessionOptions(s, config).mode === 'plan' && agent.runtime.planApproval?.state === 'approved')
         agent.runtime.closePlan()
     }
@@ -1215,6 +1225,39 @@ async function run(s, input, delegated = false, reviewOptions = {}, woken = fals
 }
 // Same-session workflow runs queue instead of failing while busy.
 const runQueue = new Map()
+// 事件驱动分支等待：run_finished 时解析，避免模型轮询消耗 Token。
+const branchWaiters = new Map()
+function notifyBranchWaiters(id) { const set = branchWaiters.get(id); if (set) { for (const r of set) r(); branchWaiters.delete(id) } }
+function sessionStatus(x) {
+  if (jobs.has(x.id)) return 'running'
+  if (runQueue.get(x.id)?.length) return 'queued'
+  if ([...approvals.values()].some((a) => a.view.session === x.id)) return 'waiting_approval'
+  if (x.failed) return 'failed'
+  if (x.stopped) return 'cancelled'
+  if (x.lastRun?.status === 'interrupted') return 'interrupted'
+  if ((x.messages || []).length) return 'completed'
+  return 'created'
+}
+function branchView(x) {
+  return { sessionId: x.id, title: x.title, parent: x.parent || null, rootId: x.rootId || x.id, status: sessionStatus(x),
+    environmentId: envIdOf(x), cwd: x.cwd, model: x.model, permission: resolveSessionOptions(x, config).mode,
+    worktree: x.worktree ? { path: x.worktree.path, branch: x.worktree.branch, isolated: true } : null,
+    branchMode: x.branchMode || null, updatedAt: x.activityAt || x.updated }
+}
+async function waitBranches(ids, mode = 'all', timeoutMs = 120000) {
+  const targets = sessions.filter((x) => ids.includes(x.id))
+  const done = (x) => ['completed', 'failed', 'cancelled', 'interrupted'].includes(sessionStatus(x))
+  const check = () => mode === 'any' ? targets.some(done) : targets.every(done)
+  if (!targets.length || check()) return { done: true, branches: targets.map(branchView) }
+  await new Promise((resolve) => {
+    const timer = setTimeout(resolve, timeoutMs)
+    for (const t of targets) {
+      if (!branchWaiters.has(t.id)) branchWaiters.set(t.id, new Set())
+      branchWaiters.get(t.id).add(() => { if (check()) { clearTimeout(timer); resolve() } })
+    }
+  })
+  return { done: check(), branches: targets.map(branchView) }
+}
 async function startRun(s, p) {
   const controller = new AbortController()
   const job = { controller, turnId: uid() }
@@ -1294,6 +1337,9 @@ const GLOBAL_ACTIONS = new Set([
   'search_settings', 'search_test', 'research_tools', 'create_and_run',
   'environment_list', 'environment_save', 'environment_delete', 'environment_test', 'environment_reconnect', 'environment_redeploy', 'environment_clear_bridge', 'wsl_distros',
   'transfer_file',
+  'attachment_add', 'attachment_list', 'attachment_read', 'attachment_remove', 'attachment_materialize',
+  'list_branches', 'inspect_branch', 'wait_branch', 'stop_branch',
+  'settings_get', 'workspace_settings_get', 'session_settings_get',
 ])
 // The capability contract the frontend checks against. Every name here must
 // have a case in action(); unknown names are rejected before any state change.
@@ -1307,6 +1353,8 @@ const SERVER_ACTIONS = new Set([
   'session_environment',
   'download_file', 'upload_file', 'transfer_file',
   'create_branch_advanced', 'branch_diff', 'check_conflicts', 'apply_branch',
+  'attachment_add', 'attachment_list', 'attachment_read', 'attachment_remove', 'attachment_materialize',
+  'settings_get',
 ])
 // 管理目录必须与动作契约一一对应：既不能收录未注册动作，也不能漏掉可对 Agent
 // 开放的动作（deny 名单是有意保留给用户的运行控制/审批动作）。启动即校验。
@@ -1359,6 +1407,7 @@ function purgeSessionData(s) {
     }
   }
   releaseHistory(home, s.messages, others)
+  releaseSessionAttachments(home, s, others)
   const shared = new Set(others.flatMap((x) => [
     ...(x.runs || []).map((r) => r.id ?? r), x.lastRun?.id,
     ...(x.messages || []).map((m) => m.runId || m.artifact?.meta?.runId),
@@ -1754,7 +1803,7 @@ async function action(p) {
       if (workflow) {
         item.title = store.get(p.workflow).name
         void startRun(item, p).catch((error) => console.error('首次工作流执行失败:', error.message))
-      } else void run(item, p.text.trim()).catch((e) => console.error('首次会话执行失败:', e.message))
+      } else void run(item, p.text.trim(), false, {}, false, null, p.attachments || []).catch((e) => console.error('首次会话执行失败:', e.message))
       return { id: item.id }
     }
     case 'new': {
@@ -2144,6 +2193,59 @@ async function action(p) {
       }
       await dst.fs.rename(tmp, to)
       return { size: st.size, to }
+    }
+    case 'settings_get':
+      return { settings: state.settings, config, ui: state.ui }
+    case 'workspace_settings_get': {
+      const envId = p.environmentId || envIdOf(real)
+      const provider = await environments.getProvider(envId)
+      const cwd = await realEnvPath(provider, p.cwd || s.cwd)
+      return { environmentId: envId, cwd, preferences: state.workspacePreferences[workspaceKey(envId, cwd)] || {} }
+    }
+    case 'session_settings_get': {
+      const t = sessions.find((x) => x.id === (p.sessionId || s.id))
+      check(t, '会话不存在')
+      return { sessionId: t.id, preferences: t.preferences || {}, effective: resolveSessionOptions(t, config), model: t.model, environmentId: envIdOf(t) }
+    }
+    case 'list_branches': {
+      const root = conversationRoot(real || s, sessions)
+      return { branches: sessions.filter((x) => x.parent && conversationRoot(x, sessions) === root && !x.deletedAt).map(branchView) }
+    }
+    case 'inspect_branch': {
+      const t = sessions.find((x) => x.id === p.sessionId)
+      check(t, '分支不存在')
+      const out = branchView(t)
+      if (t.worktree) out.outcome = await branchOutcome(await providerFor(t), t.worktree, gitRaw).catch(() => null)
+      return out
+    }
+    case 'wait_branch': {
+      const ids = Array.isArray(p.sessionIds) ? p.sessionIds : [p.sessionId].filter(Boolean)
+      check(ids.length, '请提供要等待的分支')
+      return await waitBranches(ids, p.mode === 'any' ? 'any' : 'all', Math.min(Number(p.timeoutMs) || 120000, 600000))
+    }
+    case 'stop_branch': {
+      const t = sessions.find((x) => x.id === p.sessionId)
+      check(t && t.parent, '只能停止自己委派的分支任务')
+      check(conversationRoot(t, sessions) === conversationRoot(real || s, sessions), '只能停止本会话树的分支')
+      stop(t, { scope: 'session' })
+      return { stopped: t.id }
+    }
+    case 'attachment_add': {
+      const meta = addAttachment(home, { name: p.name, mimeType: p.mimeType, data: p.data, source: p.source, originalPath: p.originalPath, environmentId: p.environmentId })
+      changed('attachments_updated')
+      return meta
+    }
+    case 'attachment_list':
+      return { items: listAttachments(home, p.ids) }
+    case 'attachment_read':
+      return readAttachment(home, p.id, { maxBytes: Number(p.maxBytes) || 512 * 1024 })
+    case 'attachment_remove':
+      return removeAttachment(home, p.id, sessions)
+    case 'attachment_materialize': {
+      const provider = await environments.getProvider(p.environmentId || envIdOf(s))
+      const target = String(p.path || '')
+      check(target, '请提供目标路径')
+      return await materializeAttachment(home, p.id, provider, target)
     }
     case 'search_sessions': {
       const q = String(p.query || '').trim().toLowerCase()
@@ -2603,7 +2705,7 @@ async function action(p) {
         case 'prompt':
           check(!jobs.has(s.id), '请等待当前任务完成')
           check(p.text.trim())
-          void run(s, p.text.trim())
+          void run(s, p.text.trim(), false, {}, false, null, p.attachments || [])
           return
         case 'plan':
           updatePlan(s, p.steps, p.expectedRevision)
@@ -2639,7 +2741,7 @@ async function action(p) {
             check(backend.models.some((m) => m.key === s.model), '当前模型已失效，无法重新发送；原对话未改动。请先重选模型。')
           }
           const edit = await beginEdit(s, index)
-          void run(s, text, false, {}, false, edit)
+          void run(s, text, false, {}, false, edit, p.attachments || [])
           return s.id
         }
         case 'fork_at': {

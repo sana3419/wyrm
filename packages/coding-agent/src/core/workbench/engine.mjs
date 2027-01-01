@@ -120,6 +120,7 @@ export async function engine(home, workflows, registry) {
       description: display(m) !== m.id ? m.id : '',
       efforts: getSupportedThinkingLevels(m),
       contextWindow: m.contextWindow,
+      input: m.input || ['text'],
     }))
     runtime = next
   }
@@ -451,7 +452,7 @@ export async function engine(home, workflows, registry) {
     })
     await loader.reload()
     // Apply additions to restored tool lists too, including sessions created before messaging.
-    const collaboration = [...mailTools, ...(!ro && !s.parent && !s.parentAgent && createBranch ? ['create_branch'] : [])]
+    const collaboration = [...mailTools, ...(!ro && !s.parent && !s.parentAgent && createBranch ? ['create_branch', 'list_branches', 'wait_branch', 'stop_branch'] : [])]
     // 管理工具与 Host 工具：仅非只读的主会话/分支（子 Agent 不可自提管理权限）。
     // wyrm_manage 复用与 UI 相同的 action() 入口，敏感动作在工具内部经 ask() 审批
     // （permissions.mjs 对其恒 risk=false，避免 full 模式跳过内部分级审批）；
