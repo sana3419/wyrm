@@ -1869,7 +1869,7 @@ function renderWorkspace() {
   const env = envOf(envId)
   $('#context').innerHTML =
     btn('workspacepick', icon('folder') + '<span class="ellipsis">' + esc(project(s.cwd, envId).name) + '</span>' + icon('chevron-down'), 'toolbar-btn', '', s.cwd) +
-    btn('environmentpick', icon(envIcon(env?.type)) + envDot(envId) + '<span class="ellipsis">' + esc(env?.name || '本机') + '</span>' + icon('chevron-down'), 'toolbar-btn env-btn', '', '运行环境：' + (env?.name || '本机') + ' · ' + (envConnectionNames[envStateOf(envId)] || '已连接')) +
+    btn('environmentpick', icon(envIcon(env?.type)) + '<span class="ellipsis">' + esc(env?.name || '本机') + '</span>' + envDot(envId) + icon('chevron-down'), 'toolbar-btn env-btn', '', '运行环境：' + (env?.name || '本机') + ' · ' + (envConnectionNames[envStateOf(envId)] || '已连接')) +
     (git ? btn('branchpick', icon('git-branch') + '<span class="ellipsis">' + esc((draft?.independent ? '独立 · ' : '') + branch) + '</span>' + icon('chevron-down'), 'toolbar-btn', '', branch) : '')
   localIcons($('#context'))
 }

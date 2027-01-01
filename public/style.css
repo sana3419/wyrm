@@ -1004,7 +1004,7 @@ details[open] > summary > .arrow {
   max-height: 48vh;
   border: 1px solid var(--rule);
   border-radius: 12px;
-  background: radial-gradient(#dcdde9 0.8px, transparent 0.9px) 0 0 / 14px 14px #fbfbfe;
+  background: radial-gradient(color-mix(in srgb, var(--ink) 13%, transparent) 0.8px, transparent 0.9px) 0 0 / 14px 14px var(--bg);
   margin-top: 12px;
 }
 .dag {
@@ -1024,9 +1024,11 @@ details[open] > summary > .arrow {
 .dag-node {
   position: absolute;
   display: flex;
+  align-items: center;
   justify-content: flex-start;
   gap: 6px;
-  border-radius: 10px;
+  padding: 0 10px;
+  border-radius: 9px;
   font-size: 12px;
   background: var(--surface);
   border: 1px solid var(--border-strong);
@@ -1068,6 +1070,26 @@ details[open] > summary > .arrow {
   border-style: dashed;
   color: var(--muted);
 }
+.dag-node.waiting_approval {
+  border-color: color-mix(in srgb, #d99a2b 55%, var(--rule));
+}
+.dag-node > .ellipsis {
+  flex: 1;
+  min-width: 0;
+}
+/* 状态色点：类型图标常驻左侧，运行状态由右侧色点表达。 */
+.dag-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--rule);
+}
+.dag-dot.completed { background: var(--ok) }
+.dag-dot.in_progress, .dag-dot.retrying { background: var(--accent); animation: act-blink 1.2s ease-in-out infinite }
+.dag-dot.waiting_approval { background: #d99a2b; animation: act-blink 1.2s ease-in-out infinite }
+.dag-dot.failed, .dag-dot.cancelled { background: #d64545 }
+.dag-dot.skipped, .dag-dot.interrupted { background: var(--sub) }
 .node-info {
   margin: 14px 0 6px;
   font-weight: 600;
@@ -2163,7 +2185,7 @@ select {
 }
 .session-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 24px;
+  grid-template-columns: minmax(0, 1fr) 30px;
   align-items: center;
   position: relative;
 }
@@ -2564,13 +2586,15 @@ details.tool[open] .tool-body, details.tools[open] > .tool-list, details.art[ope
 #sidebar .session-row:has(.selected) { background: color-mix(in srgb, var(--accent) 12%, var(--bg)) }
 #sidebar .session-row .session {
   grid-row: 1; grid-column: 1; min-width: 0; width: 100%; min-height: 29px;
-  margin: 0; padding: 4px 3px 4px 20px; background: transparent !important;
+  margin: 0; padding: 4px 6px 4px 20px; background: transparent !important;
   color: inherit; font-size: 13px; line-height: 19px; font-weight: 400;
 }
 #sidebar .session-row .session.selected { color: var(--ink) !important; font-weight: 500 }
 #sidebar .session-row .session-menu-btn {
-  grid-row: 1; grid-column: 2; width: 22px; height: 22px; padding: 3px;
-  border-radius: 5px; justify-self: start;
+  grid-row: 1; grid-column: 2;
+  width: var(--control-sm); min-width: var(--control-sm);
+  height: var(--control-sm); min-height: var(--control-sm);
+  padding: 3px; border-radius: 5px; justify-self: center;
 }
 #sidebar .session-row .session-meta { padding: 0 4px 4px 20px; line-height: 15px }
 #sidebar .session-row:has(.session-meta) .session { min-height: 24px; padding-bottom: 0 }
@@ -2610,6 +2634,7 @@ button.danger:hover { background: #da383814 }
 .draft-right { color: var(--muted); font-size: 13px }
 #context { min-width: 0; gap: 3px; align-items: center; flex: 1; flex-wrap: wrap }
 #context .toolbar-btn { min-width: 0; max-width: min(32%, 220px); padding: 5px 7px; gap: 5px; flex: 0 1 auto }
+#context .toolbar-btn .ellipsis { flex: 0 1 auto }
 #context .env-btn { max-width: min(30%, 190px) }
 #context .toolbar-btn svg:first-child { width: 15px; height: 15px }
 #actions .model-btn { min-width: 0; gap: 5px; color: var(--ink); font-weight: 500; font-size: 13px }
