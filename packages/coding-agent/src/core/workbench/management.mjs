@@ -245,6 +245,7 @@ const SESSION_DEFAULT_GLOBAL = new Set([
 export const MANAGEMENT_DENIED = new Set([
   'allow', 'approve_plan', 'reject_plan',
   'stop', 'cancel_queued', 'steer', 'compact', 'context_policy', 'rewind_preview', 'rewind',
+  'pending_attachments',
 ])
 const APPROVAL_TOKEN_ACTIONS = new Set(['plugin_install', 'runtime_prepare', 'runtime_install', 'runtime_cleanup', 'runtime_scripts'])
 

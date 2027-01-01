@@ -346,9 +346,23 @@ const environments = new EnvironmentManager(home, {
 })
 const envIdOf = (x) => x?.environmentId || LOCAL_ENV_ID
 // 前端待发送（草稿/暂存草稿/会话输入框/编辑暂存）仍持有的附件 id：清空/回退/编辑重发时保留，不打墓碑。
+const clientPending = new Map() // clientId → { ids: Set<string>, at: number }（前端待发送附件登记）
+const CLIENT_PENDING_TTL = 24 * 60 * 60 * 1000
+function pruneClientPending() {
+  const now = Date.now()
+  for (const [k, v] of clientPending) if (now - v.at > CLIENT_PENDING_TTL) clientPending.delete(k)
+}
+function clientPendingUnion() {
+  pruneClientPending()
+  const ids = new Set()
+  for (const v of clientPending.values()) for (const id of v.ids) ids.add(id)
+  return ids
+}
 function clientKeepAttachments(p) {
   const raw = Array.isArray(p?.keepAttachments) ? p.keepAttachments : []
-  return new Set(raw.filter((x) => typeof x === 'string' && x.length > 0 && x.length <= 128).slice(0, 5000))
+  const keep = new Set(raw.filter((x) => typeof x === 'string' && x.length > 0 && x.length <= 128).slice(0, 5000))
+  for (const id of clientPendingUnion()) keep.add(id)
+  return keep
 }
 async function providerFor(x) { return environments.getProvider(envIdOf(x)) }
 // 文件历史 Provider：远端按需连接（失败抛错），绝不因离线回落本机；本机缺省 undefined。
@@ -1399,7 +1413,7 @@ const GLOBAL_ACTIONS = new Set([
   'search_settings', 'search_test', 'research_tools', 'create_and_run',
   'environment_list', 'environment_save', 'environment_delete', 'environment_test', 'environment_reconnect', 'environment_redeploy', 'environment_clear_bridge', 'wsl_distros',
   'transfer_file',
-  'attachment_add', 'attachment_list', 'attachment_read', 'attachment_remove', 'attachment_materialize',
+  'attachment_add', 'attachment_list', 'attachment_read', 'attachment_remove', 'attachment_materialize', 'pending_attachments',
   'list_branches', 'inspect_branch', 'wait_branch', 'stop_branch',
   'settings_get', 'workspace_settings_get', 'session_settings_get', 'model_restore_auto', 'app_update_check',
   'capability_search', 'capability_describe', 'capability_invoke', 'flow_list', 'flow_run_list', 'flow_run_get', 'flow_versions', 'flow_version_get', 'flow_restore', 'flow_save', 'flow_validate', 'flow_run', 'flow_resume', 'flow_debug', 'flow_human_resolve', 'flow_publish', 'resource_list', 'resource_read', 'resource_transfer', 'resource_release', 'task_list', 'task_get', 'task_poll', 'task_cancel', 'task_reconcile', 'media_image', 'media_video', 'media_tts', 'media_asr', 'preset_save', 'preset_list', 'preset_test', 'preset_delete', 'plugin_list', 'plugin_inspect', 'plugin_install', 'plugin_enable', 'plugin_disable', 'plugin_rollback', 'plugin_uninstall', 'plugin_index', 'runtime_discover', 'runtime_prepare', 'runtime_install', 'runtime_cleanup', 'runtime_scripts',
@@ -1585,7 +1599,6 @@ function resetBranchApproval(branch) {
 async function beginEdit(s, index, keepAttachments = null) {
   const edit = {
     keepAttachments: keepAttachments ? [...keepAttachments] : null,
-    startedAt: Date.now(),
     index, leaf: turnCheckpoint(s).leaf, file: s.file, messages: s.messages.slice(index),
     cards: structuredClone(s.messages.slice(0, index).filter((m) => m.role === 'plan')),
     plan: structuredClone(s.plan), revision: s.planRevision, approval: structuredClone(s.planApproval),
@@ -1603,19 +1616,10 @@ async function beginEdit(s, index, keepAttachments = null) {
     throw error
   }
 }
-// 编辑回收附件时使用的保留集合：编辑请求时前端声明的 keepAttachments，加上编辑窗口内
-// 被客户端重新添加/复用的附件（其他会话待发送同内容文件去重后可能复用旧消息附件 id）。
+// 编辑回收附件时使用的保留集合：编辑请求时前端声明的 keepAttachments，加上各客户端登记的
+// 待发送附件（其他标签页/会话/草稿里仍持有的同内容附件）。
 function editKeepIds(edit) {
-  const keep = new Set(edit.keepAttachments || [])
-  if (edit.startedAt) {
-    for (const m of edit.messages || []) {
-      for (const id of m.attachments || []) {
-        const meta = getAttachment(home, id)
-        if (meta && meta.touchedAt && meta.touchedAt > edit.startedAt) keep.add(id)
-      }
-    }
-  }
-  return keep
+  return clientKeepAttachments({ keepAttachments: edit.keepAttachments || [] })
 }
 function restoreEdit(s, edit, reason) {
   const attempted = s.messages[edit.index]
@@ -2375,6 +2379,19 @@ async function action(p) {
       stop(t, { scope: 'session' })
       return { stopped: t.id }
     }
+    case 'pending_attachments': {
+      check(typeof p.clientId === 'string' && p.clientId.length > 0 && p.clientId.length <= 80, '客户端标识无效')
+      check(Array.isArray(p.ids), '附件列表格式无效')
+      const ids = new Set(p.ids.filter((x) => typeof x === 'string' && x.length > 0 && x.length <= 128).slice(0, 5000))
+      const prev = clientPending.get(p.clientId)?.ids || new Set()
+      clientPending.set(p.clientId, { ids, at: Date.now() })
+      pruneClientPending()
+      const dropped = [...prev].filter((id) => !ids.has(id))
+      const keep = clientPendingUnion()
+      // 客户端不再持有的附件：若已无会话/编辑/其他客户端引用则打墓碑（由 sweep 延迟回收）。
+      for (const id of dropped) removeAttachment(home, id, sessions, state.pendingEdits, keep)
+      return { ok: true }
+    }
     case 'attachment_add': {
       const meta = addAttachment(home, { name: p.name, mimeType: p.mimeType, data: p.data, source: p.source, originalPath: p.originalPath, environmentId: p.environmentId })
       if (!recoveryNotice) sweepAttachments(home, sessions, { pendingEdits: state.pendingEdits })
@@ -2386,7 +2403,7 @@ async function action(p) {
     case 'attachment_read':
       return readAttachment(home, p.id, { maxBytes: Number(p.maxBytes) || 512 * 1024 })
     case 'attachment_remove':
-      return removeAttachment(home, p.id, sessions, state.pendingEdits)
+      return removeAttachment(home, p.id, sessions, state.pendingEdits, clientPendingUnion())
     case 'attachment_materialize': {
       const provider = await environments.getProvider(p.environmentId || envIdOf(s))
       const target = String(p.path || '')

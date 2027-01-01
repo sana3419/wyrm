@@ -2961,6 +2961,7 @@ async function send(text, action = 'prompt') {
       draft = null
       adoptSession(result.id)
       drafts.delete('draft')
+      if (typeof attSyncPending === 'function') attSyncPending()
       // 等待期间用户可能续打了新内容：adoptSession 会按新会话草稿覆盖输入框，这里恢复。
       if (typedNow === text) {
         input.value = ''

@@ -29,9 +29,24 @@ function attPersist() {
 }
 // 附件条局部重绘：附件增删/状态变化不必整页 render（避免 rich 缓存因输入框
 // 每字符 saveDraft 失效而反复重解析整个对话）。
+// 客户端待发送附件登记：把本标签页所有待发送附件 id 告知服务端，供编辑/清空/回退/删除回收
+// 时保护跨标签页、草稿、编辑暂存里的引用；登记移除的 id 由服务端在无其他引用时打墓碑。
+const attClientId = (() => {
+  try {
+    let v = sessionStorage.wyrmAttClientId
+    if (!v) { v = 'c-' + crypto.randomUUID(); sessionStorage.wyrmAttClientId = v }
+    return v
+  } catch { return 'c-' + Math.random().toString(36).slice(2) }
+})()
+function attSyncPending() {
+  if (typeof api !== 'function') return
+  const ids = attPendingIds()
+  api('pending_attachments', { clientId: attClientId, ids }).catch(() => {})
+}
 function attRefresh() {
   attPersist()
   renderAttachments()
+  attSyncPending()
 }
 const attIsImage = (a) =>
   /^image\/(png|jpeg|jpg|gif|webp|bmp)$/i.test(a?.mimeType || '') && (a.size || 0) <= ATT_THUMB_BYTES
@@ -188,10 +203,12 @@ function attDropOrphan(aid, entry) {
 }
 // 释放一个已被替换/删除的待发送列表里已上传的附件引用（skip 中的 id 如原消息附件跳过）。
 function attReleaseEntries(list, skip = null) {
+  let changed = false
   for (const e of list || []) {
     if (!e || !e.id || e.status !== 'ready' || skip?.has(e.id)) continue
-    if (!attReferencedElsewhere(e.id, e.uid, e)) api('attachment_remove', { id: e.id }).catch(() => {})
+    if (!attReferencedElsewhere(e.id, e.uid, e)) { api('attachment_remove', { id: e.id }).catch(() => {}); changed = true }
   }
+  if (changed) attSyncPending()
 }
 // 编辑重发预填的原消息附件：取消编辑/移除芯片时不能删掉历史附件。
 function attEditingOriginal(aid) {
@@ -427,6 +444,7 @@ function attReadyIds() {
 function attClearSent(key) {
   attPending.delete(key)
   renderAttachments()
+  attSyncPending()
 }
 // ── 输入框上方附件条 ────────────────────────────────────────────────────────
 function attChipHtml(a) {
@@ -691,3 +709,4 @@ function attInit() {
 function attPickFiles() {
   $('#attFileInput')?.click()
 }
+attSyncPending()
