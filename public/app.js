@@ -4309,9 +4309,13 @@ document.onclick = async (e) => {
       const rseq = (restoreAutoSeq.get(restoreKey) || 0) + 1
       restoreAutoSeq.set(restoreKey, rseq)
       const updated = await api('model_restore_auto', { providerId: pid, modelId: mid })
-      // 服务端恢复已生效：无论草稿是否采纳（可能已被用户更新的编辑/保存取代），
-      // 都同步 data.providers 与全局模型列表，避免取消供应商编辑后全局能力保持旧值。
       const freshModel = updated?.models?.find((m) => m.id === mid)
+      // 该响应已过期（被更新的同模型恢复/保存供应商/保存模型详情取代）：不回写任何本地状态，
+      // 直接向服务端重读权威状态（providers 与 models），避免旧恢复值覆盖刚保存的新状态。
+      if (restoreAutoSeq.get(restoreKey) !== rseq) {
+        await reloadState().catch(() => {})
+        break
+      }
       const idx = (data.providers || []).findIndex((x) => x.id === pid)
       if (freshModel && idx >= 0) {
         const dp = data.providers[idx]
@@ -4325,8 +4329,6 @@ document.onclick = async (e) => {
         data.models = j.payload.models
         refreshModelControl()
       }).catch(() => {})
-      // 草稿/编辑器/提示只采纳最新发起的请求响应。
-      if (restoreAutoSeq.get(restoreKey) !== rseq) break
       // 等待期间关闭设置/返回列表/切换供应商：只更新 data.providers 与模型列表，不回写草稿或重绘。
       if (modal.open && settingsCategory === 'models' && settingsEditingProvider === pid) {
         const di = providerDraftModels.findIndex((m) => m.id === mid)
@@ -4447,11 +4449,25 @@ document.onclick = async (e) => {
         // 避免陈旧草稿在下一次保存时覆盖服务端已恢复的能力。
         for (const [k, prev] of bumped) if (restoreAutoSeq.get(k) === prev + 1) restoreAutoSeq.set(k, prev)
         try {
-          await reloadState()
-          if (settingsEditingProvider === id && (data.providers || []).some((x) => x.id === id)) {
-            // 以服务端状态重建草稿与界面，列表/编辑器与数据保持一致。
-            providerEditingModel = null
-            providerModelEditorDirty = false
+          const fresh = await reloadState()
+          if (settingsEditingProvider === id) {
+            const sp = (fresh?.providers || []).find((x) => x.id === id)
+            if (sp) {
+              // 保留用户未保存的表单/草稿输入：只把服务端最新「自动识别字段」并入草稿，
+              // 用户手动改过的字段（manualFields）与手动新增/移除的模型保持不动，
+              // 避免保存失败后陈旧草稿在下一次重试时覆盖服务端已恢复的能力。
+              const serverById = new Map((sp.models || []).map((m) => [m.id, m]))
+              providerDraftModels = providerDraftModels.map((m) => {
+                const sm = serverById.get(m.id)
+                if (!sm) return m
+                const merged = { ...sm }
+                for (const k of m.manualFields || []) if (m[k] !== undefined) merged[k] = m[k]
+                return merged
+              })
+              renderProviderModelArea()
+            }
+          } else if (modal.open && settingsCategory === 'models' && !envEditing) {
+            // 保存等待期间用户已返回供应商列表：重绘列表以展示服务端最新状态。
             renderSettingsPanel()
           }
         } catch {}
