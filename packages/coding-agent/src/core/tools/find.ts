@@ -29,6 +29,7 @@ const findSchema = Type.Object({
 			"Glob pattern relative to the search directory, e.g. 'src/**/*.ts'. Without '/', e.g. '*.ts', it matches file names at any depth",
 	}),
 	path: Type.Optional(Type.String({ description: "Directory to search in (default: current directory)" })),
+	description: Type.Optional(Type.String({ description: "One short sentence in the user's language stating the purpose of this find (shown as the activity title in the UI)" })),
 	limit: Type.Optional(Type.Number({ description: "Maximum number of results (default: 1000)" })),
 });
 

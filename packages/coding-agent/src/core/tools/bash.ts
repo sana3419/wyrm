@@ -40,6 +40,7 @@ function resolveTimeoutMs(timeout: number | undefined): number | undefined {
 
 const bashSchema = Type.Object({
 	command: Type.String({ description: "Shell command to execute" }),
+	description: Type.Optional(Type.String({ description: "One short sentence in the user's language stating the purpose of this command (shown as the activity title in the UI), e.g. 查找已有巡检报告" })),
 	timeout: Type.Optional(Type.Number({ description: "Timeout in seconds (optional, no default timeout)" })),
 });
 

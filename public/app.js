@@ -402,61 +402,109 @@ const TOOL_STATE = {
   create_branch: 'Branching', ext_web_search: 'Searching web', ext_web_fetch: 'Fetching web', child_log: 'Reading log',
 }
 const toolState = (t) => TOOL_STATE[t.name] || (t.name ? t.name[0].toUpperCase() + t.name.slice(1).replace(/_/g, ' ') : 'Working')
-// Consecutive tool-only assistant segments collapse into one activity block whose
-// header is the live status (Thinking/Reading… + elapsed), Claude-style.
-const isToolOnly = (m) => !!m && m.role === 'assistant' && !!m.tools?.length && !String(m.text || '').trim() && !m.artifact && !m.tests
-function toolRunStart(i) {
-  let j = i
-  while (j > 0 && isToolOnly(s.messages[j - 1]) && s.messages[j - 1].turnId === s.messages[i].turnId) j--
-  return j
+const baseName = (p) => String(p || '').split('/').filter(Boolean).pop() || ''
+// Human-readable Chinese purpose: model-provided description, else a local summary.
+function toolPurpose(t) {
+  const d = String(t.args?.description || '').trim()
+  if (d) return d
+  const a = t.args || {}
+  switch (t.name) {
+    case 'read': return '读取 ' + (baseName(a.path) || '文件')
+    case 'write': return '写入 ' + (baseName(a.path) || '文件')
+    case 'edit': return '编辑 ' + (baseName(a.path) || '文件')
+    case 'bash': return '执行 ' + String(a.command || '').trim().slice(0, 24)
+    case 'grep': return '搜索 ' + String(a.pattern || '').slice(0, 24)
+    case 'find': return '查找 ' + String(a.pattern || '').slice(0, 24)
+    case 'ls': return '列出 ' + (baseName(a.path) || '目录')
+    case 'search_workflows': return '检索工作流'
+    case 'update_plan': return '更新计划'
+    case 'review_workspace': return '审查工作区'
+    case 'send_message': return '发送会话消息'
+    case 'read_messages': return '读取会话消息'
+    case 'list_peers': return '列出联系人'
+    case 'create_branch': return '创建会话分支'
+    case 'ext_web_search': return '联网搜索 ' + String(a.query || '').slice(0, 20)
+    case 'ext_web_fetch': return '抓取网页'
+    case 'run_workflow': return '运行工作流'
+    case 'save_workflow': return '保存工作流'
+    default: return toolState(t)
+  }
 }
-function toolRunTools(start) {
-  let end = start
-  while (isToolOnly(s.messages[end + 1]) && s.messages[end + 1].turnId === s.messages[start].turnId) end++
-  const out = []
-  for (let k = start; k <= end; k++) out.push(...(s.messages[k].tools || []))
-  return out
+const isProse = (m) => !!m && ((m.role === 'assistant' && !!String(m.text || '').trim()) || m.role === 'error')
+const isToolOnly = (m) => !!m && m.role === 'assistant' && !!m.tools?.length && !String(m.text || '').trim() && !m.artifact && !m.tests
+// Tool groups are bounded by prose: a prose message owns its following tool-only
+// messages until the next prose. The last group while running is the live one.
+function activityLayout() {
+  const groups = []
+  let cur = null
+  for (let i = 0; i < s.messages.length; i++) {
+    const m = s.messages[i]
+    if (m.role !== 'assistant' && m.role !== 'error') { cur = null; continue }
+    if (isProse(m)) { cur = { start: i, turnId: m.turnId, tools: [...(m.tools || [])] }; groups.push(cur) }
+    else if (isToolOnly(m)) {
+      if (cur && cur.turnId === m.turnId) cur.tools.push(...m.tools)
+      else { cur = { start: i, turnId: m.turnId, tools: [...m.tools] }; groups.push(cur) }
+    } else cur = null
+  }
+  const last = groups[groups.length - 1]
+  const live = data.busy.includes(id) && last && last.tools.length ? last : null
+  return { groups, live }
 }
 function turnStartTime(turnId) {
   const u = s.messages.find((m) => m.role === 'user' && (m.turnId || m.id) === turnId)
   return u?.time || Date.now()
 }
-function activityHead(tools, groupId) {
-  const activeTool = tools.findLast((t) => !t.done)
-  if (!activeTool) return '工具调用 · ' + tools.length + ' 次'
-  const secs = Math.max(0, Math.round((Date.now() - turnStartTime(s.messages[groupId]?.turnId)) / 1000))
-  return toolState(activeTool) + ' ' + secs + 's'
+function groupElapsed(group) {
+  const start = turnStartTime(group.turnId)
+  const active = group.tools.findLast((t) => !t.done)
+  const end = active ? Date.now() : (group.tools[group.tools.length - 1]?.finishedAt || Date.now())
+  return Math.max(0, Math.round((end - start) / 1000))
 }
-function calls(tools, groupId) {
+function groupHead(group) {
+  const active = group.tools.findLast((t) => !t.done)
+  return toolPurpose(active || group.tools[0]) + '  ' + groupElapsed(group) + 's'
+}
+function commandText(t) {
+  if (t.name === 'bash') return String(t.args?.command || '')
+  if (t.args?.path) return t.name + ' ' + t.args.path
+  return JSON.stringify(t.args || {}, null, 2)
+}
+// Two-level collapsible activity group. Both levels default CLOSED; streaming
+// never forces them open. Inner rows share one bordered container.
+function calls(group, { live = false } = {}) {
+  const tools = group.tools
   const active = tools.some((t) => !t.done)
-  return (
-    '<details data-detail="tools' + groupId + '" class="tools' + (active ? ' active' : '') + '"' + (active ? ' open' : '') + '><summary>' +
-    (active ? '<span class="act-dots"><i></i><i></i><i></i></span>' : icon('terminal')) +
-    '<span class="tools-head">' + esc(activityHead(tools, groupId)) + '</span> ' +
+  const rows = tools.map((t, k) => {
+    const cmd = commandText(t)
+    const highlighted = t.name === 'bash' ? cmd.split('\n').map((l) => syntax(l, 'sh')).join('\n') : esc(cmd)
+    return '<details data-detail="tool' + group.start + '-' + k + '" class="tool' + (t.error ? ' errored' : '') + '"><summary>' +
+      '<span class="ellipsis grow">' + esc(toolPurpose(t)) + '</span>' +
+      (t.error ? '<span class="tool-err">失败</span>' : '') +
+      icon('chevron-right', 'arrow') +
+      '</summary><div class="tool-body">' +
+      '<pre class="cmd">' + highlighted + '</pre>' +
+      (t.output ? '<pre class="output">' + esc(t.output) + '</pre>' : (t.done ? '' : '<p class="hint">执行中…</p>')) +
+      (t.error ? '<p class="tool-error">执行失败' + (t.output ? '，见上方输出' : '') + '</p>' : '') +
+      '</div></details>'
+  }).join('')
+  return '<details data-detail="tools' + group.start + '" class="tools' + (active ? ' active' : '') + (live ? ' live' : '') + '"><summary>' +
+    '<span class="act-dots' + (active ? '' : ' done') + '"><i></i><i></i><i></i></span>' +
+    '<span class="tools-head ellipsis">' + esc(groupHead(group)) + '</span>' +
     icon('chevron-right', 'arrow') +
-    '</summary>' +
-    tools
-      .map(
-        (t, k) =>
-          '<details data-detail="tool' +
-          groupId +
-          '-' +
-          k +
-          '" class="tool"><summary>' +
-          icon(!t.done ? 'loader-circle' : t.error ? 'circle-x' : 'circle-check', t.error ? 'error' : 'ok') +
-          '<b>' +
-          esc(t.name) +
-          '</b><span class="ellipsis grow">' +
-          esc(t.args?.path || t.args?.command) +
-          '</span>' +
-          icon('chevron-right', 'arrow') +
-          '</summary><pre class="output">' +
-          esc(JSON.stringify(t.args, null, 2) + '\n' + t.output) +
-          '</pre></details>',
-      )
-      .join('') +
-    '</details>'
-  )
+    '</summary><div class="tool-list">' + rows + '</div></details>'
+}
+let actLayout = { groups: [], live: null }
+let lastLiveStart = -2, lastBusy = false, liveDirty = false
+function refreshLayout() { actLayout = activityLayout() }
+// The live activity group sits below the W dragon, above the input. When prose
+// follows, it archives inline (same stable key preserves the user's expand state).
+function renderLive() {
+  const box = $('#live-group')
+  if (!box) return
+  const open = [...box.querySelectorAll('[open][data-detail]')].map((x) => x.dataset.detail)
+  box.innerHTML = actLayout.live ? calls(actLayout.live, { live: true }) : ''
+  for (const key of open) { const d = box.querySelector('[data-detail="' + key + '"]'); if (d) d.open = true }
+  localIcons(box)
 }
 // Editing stays local until send. Keep any unfinished composer text for
 // the original conversation, even if the user visits another session.
@@ -598,8 +646,10 @@ function thread() {
     )
   const turns = new Map()
   for (const m of s.messages) if (m.role === 'user' && !m.steering) turns.set(m.turnId || m.id, m)
+  refreshLayout()
   return s.messages.map((m, i) => messageView(m, i, turns.get(m.turnId || m.id))).join('') +
-    '<div id="timeline">' + timeline() + '</div>'
+    '<div id="timeline">' + timeline() + '</div>' +
+    '<div id="live-area"><div id="live-group"></div></div>'
 }
 const currentRun = () => history || (s.lastRun?.workflowId === current()?.id ? s.lastRun : null)
 const badgeOf = (c) =>
@@ -795,36 +845,35 @@ function messageBody(m, i) {
   if (m.role === 'user') return userMessage(m, i)
   if (m.role === 'diff') return diff(m, i)
   if (m.role === 'plan') return planCard(m)
-  if (isToolOnly(m) && i !== toolRunStart(i)) return ''
-  const blocks = bashBlocks(m.text)
+  const group = actLayout.groups.find((g) => g.start === i)
+  const liveStart = actLayout.live?.start
   let prev = i - 1
   while (prev >= 0 && (s.messages[prev].steering || ['diff', 'plan'].includes(s.messages[prev].role))) prev--
   const start = prev < 0 || s.messages[prev].role === 'user'
   const end = !s.messages[i + 1] || s.messages[i + 1].role === 'user'
+  const controls = end
+    ? '<div class="controls">' + ib('copy', 'copy', '复制回复', i) + ib('fork', 'git-fork', '从当前会话创建分支') +
+      (m.role === 'error' ? btn('modelsettings', '连接模型', 'link') : '') + '</div>'
+    : ''
+  if (isToolOnly(m)) {
+    // Live group or merged continuation renders nothing inline; an archived
+    // group renders once at its start message.
+    if (!group || i === liveStart) return ''
+    return (start ? '<div class="who">' + logo + '</div>' : '') + calls(group) + controls
+  }
+  const blocks = bashBlocks(m.text)
   return (
     (start ? '<div class="who">' + logo + '</div>' : '') +
-    '<div class="md ' +
-    (m.role === 'error' ? 'error' : '') +
-    '">' +
-    rich(m.text) +
-    '</div>' +
+    '<div class="md ' + (m.role === 'error' ? 'error' : '') + '">' + rich(m.text) + '</div>' +
     (blocks.length
       ? '<div class="row run-blocks">' +
         blocks.map((command) => btn('runblock', icon('play') + '运行命令', 'outline tiny', JSON.stringify({ command, cwd: s.cwd }))).join('') +
         '</div>'
       : '') +
-    (isToolOnly(m) ? calls(toolRunTools(i), i) : m.tools?.length ? calls(m.tools, i) : '') +
-    (m.tests
-      ? '<div class="row test">' + icon('circle-check') + '全部 ' + m.tests + ' 项测试通过</div>'
-      : '') +
+    (group && i !== liveStart ? calls(group) : '') +
+    (m.tests ? '<div class="row test">' + icon('circle-check') + '全部 ' + m.tests + ' 项测试通过</div>' : '') +
     (m.artifact ? artifactCard(m.artifact, i) : '') +
-    (end
-      ? '<div class="controls">' +
-        ib('copy', 'copy', '复制回复', i) +
-        ib('fork', 'git-fork', '从当前会话创建分支') +
-        (m.role === 'error' ? btn('modelsettings', '连接模型', 'link') : '') +
-        '</div>'
-      : '')
+    controls
   )
 }
 let inspectedScope
@@ -1778,6 +1827,9 @@ function render() {
   renderRevision()
   feed.dataset.detail = detailLevel
   updateActivity()
+  renderLive()
+  lastLiveStart = actLayout.live?.start ?? -1
+  lastBusy = data.busy.includes(id)
   for (const key of open) {
     const el = feed.querySelector('[data-detail="' + key + '"]')
     if (el) el.open = true
@@ -1877,12 +1929,14 @@ function swim(now) {
   swimFrame = requestAnimationFrame(swim)
 }
 function syncDragon(phase) {
-  // A single running status pinned to the bottom of the conversation, shown only
-  // while running. Reply avatars stay static — no per-message animated dragon.
-  const holder = phase !== 'idle' ? $('#thread') : null
-  if (activity.parentElement !== holder) {
+  // The W dragon sits in the bottom live area, above the live activity group and
+  // the input, shown only while running. Reply avatars stay static.
+  const holder = phase !== 'idle' ? $('#live-area') : null
+  if (holder && activity.parentElement !== holder) {
     activity.remove()
-    if (holder) holder.append(activity)
+    holder.insertBefore(activity, holder.firstChild)
+  } else if (!holder) {
+    activity.remove()
   }
   dragon.dataset.phase = phase
   if (!swimFrame && holder) swimFrame = requestAnimationFrame(swim)
@@ -1925,14 +1979,12 @@ function updateActivity() {
     activityLabel.textContent = label
   }
 }
-// Tick the active activity block's elapsed seconds once a second while running.
+// Tick the live activity group's elapsed seconds once a second while running.
 setInterval(() => {
   if (!data?.busy?.includes(id) || !s || browsing()) return
-  for (const det of feed.querySelectorAll('details.tools.active')) {
-    const gid = Number(det.dataset.detail.replace('tools', ''))
-    const head = det.querySelector('.tools-head')
-    if (head) head.textContent = activityHead(toolRunTools(gid), gid)
-  }
+  refreshLayout()
+  const head = $('#live-group .tools-head')
+  if (head && actLayout.live) head.textContent = groupHead(actLayout.live)
 }, 1000)
 const events = new EventSource('/events')
 let flushFrame = 0
@@ -1940,15 +1992,24 @@ const dirty = new Map()
 function flushDeltas() {
   flushFrame = 0
   const near = feed.scrollHeight - feed.clientHeight - feed.scrollTop < 55
+  refreshLayout()
+  const liveStart = actLayout.live?.start ?? -1
+  const busy = data.busy.includes(id)
+  // Prose appearing after tools (or run start/stop) moves the live group into
+  // history — a structural change handled by a full render that preserves
+  // expand state and scroll. Otherwise update incrementally.
+  if (liveStart !== lastLiveStart || busy !== lastBusy) {
+    liveDirty = false
+    render()
+    return
+  }
   for (const [i, change] of dirty) {
     const m = s.messages[i]
     if (!m) continue
     let box = feed.querySelector('[data-message="' + i + '"]')
     if (!box) {
-      // The preceding assistant bubble no longer ends this turn.
       if (s.messages[i - 1]?.role !== 'user')
         feed.querySelector('[data-message="' + (i - 1) + '"] .controls')?.remove()
-      // New messages go before the timeline, not after it.
       const anchor = $('#timeline')
       if (anchor) {
         anchor.insertAdjacentHTML('beforebegin', messageView(m, i))
@@ -1970,14 +2031,13 @@ function flushDeltas() {
     } else {
       const md = box.querySelector('.md')
       if (!md) continue
-      // Render Markdown on every flush: the first delta no longer flashes
-      // from formatted text back to a plain text node.
       md.classList.add('streaming')
       md.innerHTML = rich(m.text)
     }
   }
   dirty.clear()
-  if (activity.parentNode === $('#thread') || !activity.isConnected) updateActivity()
+  if (liveDirty) { renderLive(); liveDirty = false }
+  updateActivity()
   if (near) feed.scrollTop = feed.scrollHeight
 }
 function localIcons(box) {
@@ -2153,6 +2213,8 @@ function patch({ type, sessionId, payload: p }) {
   const item = (target.messages[p.index] ??= { role: 'assistant', text: '' })
   if (type === 'message_delta') item.text += p.delta
   else {
+    if (type === 'tool_started') p.tool.startedAt ||= Date.now()
+    if (type === 'tool_finished') p.tool.finishedAt = Date.now()
     const tools = (item.tools ??= [])
     const old = tools.find((t) => t.id === p.tool.id)
     if (old) Object.assign(old, p.tool)
@@ -2164,8 +2226,8 @@ function patch({ type, sessionId, payload: p }) {
     for (const [i, added] of (p.added || []).entries()) target.messages[p.start + i] = added
   }
   if (target !== s || browsing()) return
-  const gi = isToolOnly(s.messages[p.index]) ? toolRunStart(p.index) : p.index
-  queuePatch(gi, p.delta || '', type !== 'message_delta')
+  if (type === 'message_delta') queuePatch(p.index, p.delta || '')
+  else { liveDirty = true; flushFrame ||= requestAnimationFrame(flushDeltas) }
   for (const i of (p.added || []).keys()) queuePatch(p.start + i, '', true)
   if (type !== 'message_delta' || activity.dataset.phase === 'thinking') updateActivity()
 }

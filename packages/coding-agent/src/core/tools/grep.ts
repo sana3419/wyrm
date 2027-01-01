@@ -19,6 +19,7 @@ import {
 
 const grepSchema = Type.Object({
 	pattern: Type.String({ description: "Search pattern (regex or literal string)" }),
+	description: Type.Optional(Type.String({ description: "One short sentence in the user's language stating the purpose of this search (shown as the activity title in the UI)" })),
 	path: Type.Optional(Type.String({ description: "Directory or file to search (default: current directory)" })),
 	glob: Type.Optional(
 		Type.String({

@@ -532,17 +532,21 @@ summary::-webkit-details-marker {
   font-size: 13px;
 }
 .tools > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   width: fit-content;
-  gap: 6px;
+  max-width: 100%;
   padding: 3px 0;
   border-radius: 5px;
+  cursor: pointer;
+  list-style: none;
 }
-.tools > summary svg {
-  width: 16px;
-}
-.tools > summary:hover {
-  color: var(--violet);
-}
+.tools > summary::-webkit-details-marker { display: none; }
+.tools > summary svg { width: 16px; flex: none; }
+.tools > summary:hover { color: var(--violet); }
+.tools-head { font-weight: 500; }
+.tools.active > summary { color: var(--ink); }
 details[open] > summary > .arrow {
   transform: rotate(90deg);
 }
@@ -550,15 +554,48 @@ details[open] > summary > .arrow {
   width: 14px !important;
   transition: 0.15s;
 }
-.tool {
-  margin: 6px 0;
-  padding: 9px 12px;
+/* Inner rows share one rounded thin-border container with hairline dividers. */
+.tool-list {
+  margin-top: 6px;
   border: 1px solid var(--rule);
   border-radius: 9px;
+  overflow: hidden;
 }
-.tool pre {
-  margin-top: 8px;
+.tool { border-top: 1px solid var(--rule); }
+.tool:first-child { border-top: none; }
+.tool > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  cursor: pointer;
+  list-style: none;
+  color: var(--muted);
 }
+.tool > summary::-webkit-details-marker { display: none; }
+.tool > summary:hover { color: var(--ink); background: var(--bg); }
+.tool > summary svg { width: 14px; flex: none; }
+.tool-err { color: #bc3746; font-size: 12px; flex: none; }
+.tool-body { padding: 0 12px 10px; }
+.tool-body .cmd {
+  margin: 4px 0 0;
+  padding: 8px 10px;
+  background: var(--inline-code-bg);
+  border-radius: 7px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: var(--code-size);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.tool-body .output {
+  margin: 6px 0 0;
+  max-height: 240px;
+  overflow: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: var(--code-size);
+}
+.tool-error { color: #bc3746; font-size: 12px; margin: 6px 0 0; }
+.tool.errored > summary { color: #bc3746; }
 .ok {
   color: var(--ok);
 }
@@ -2353,7 +2390,9 @@ body, #modal { background: var(--surface); color: var(--ink) }
 #modal::backdrop { animation: wyrm-fade var(--dur-2) var(--ease-out); }
 .msg-enter { animation: wyrm-rise var(--dur-2) var(--ease-out); }
 .panel-content { animation: wyrm-fade var(--dur-2) var(--ease-out); }
-details.tool[open] > .output, details.tools[open] > .tool, details.art[open] > :not(summary) { animation: wyrm-fade var(--dur-1) var(--ease-out); }
+details.tool[open] .tool-body, details.tools[open] > .tool-list, details.art[open] > :not(summary) { animation: wyrm-fade var(--dur-1) var(--ease-out); }
+#live-area { margin: 4px 0 8px; }
+#live-area:empty { display: none; }
 #activity > span { transition: opacity var(--dur-1) var(--ease-out); }
 .md.streaming::after { content: '▍'; color: var(--accent); animation: wyrm-caret 1s steps(1) infinite; margin-left: 1px; }
 #sidebar { padding-inline: 12px }
@@ -2497,7 +2536,8 @@ button.danger:hover { background: #da383814 }
 }
 :root[data-theme="dark"] :is(.nav,.workspace-label,.nav svg,.toolbar-btn,.menu-item[aria-checked=true] .menu-copy > span,.settings-nav > button.active,.inspector-tabs button.active) { color: var(--ink) }
 :root[data-theme="dark"] :is(.selected,.menu-check) { color: #c3baff !important }
-:root[data-theme="dark"] :is(.art,.tool,.tag,.output,.approval,.diffhead,.code,.card,.directory-card,.status,.chip,.toolbar-btn:hover) { background: var(--bg); color: var(--ink); border-color: var(--rule) }
+:root[data-theme="dark"] :is(.art,.tag,.output,.approval,.diffhead,.code,.card,.directory-card,.status,.chip,.toolbar-btn:hover) { background: var(--bg); color: var(--ink); border-color: var(--rule) }
+:root[data-theme="dark"] .tool-body .cmd { background: var(--inline-code-bg); }
 :root[data-theme="dark"] :is(input,select,textarea,.outline,.bottom,.directory-head) { border-color: var(--rule); color: var(--ink); background-color: var(--surface) }
 :root[data-theme="dark"] #input { background: transparent }
 :root[data-theme="dark"] .diff .plus { background: #19352c }

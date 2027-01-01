@@ -10,6 +10,7 @@ import { type TypeBoxAgentTool, wrapToolDefinition } from "./tool-definition-wra
 
 const writeSchema = Type.Object({
 	path: Type.String({ description: "Path to the file to write (relative or absolute)" }),
+	description: Type.Optional(Type.String({ description: "One short sentence in the user's language stating the purpose of this write (shown as the activity title in the UI)" })),
 	content: Type.String({ description: "Content to write to the file" }),
 });
 
