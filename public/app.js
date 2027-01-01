@@ -2778,7 +2778,7 @@ async function send(text, action = 'prompt') {
     const source = id
     edit.sending = true
     try {
-      await api('edit_message', { messageId: edit.messageId, text, attachments, keepAttachments: typeof attPendingIdsExceptList === 'function' ? attPendingIdsExceptList(attPending.get(source)) : [] })
+      await api('edit_message', { messageId: edit.messageId, text, attachments, keepAttachments: typeof attPendingIdsExceptLists === 'function' ? attPendingIdsExceptLists([attPending.get(source), edit.previousAttachments]) : [] })
       const prevAtts = edit.previousAttachments
       revisions.delete(source)
       attClearSent(source)
@@ -4308,12 +4308,23 @@ document.onclick = async (e) => {
         data.models = j.payload.models
         refreshModelControl()
       }).catch(() => {})
-      // 等待期间关闭设置/返回列表/切换供应商：只更新 data.providers 与模型列表，不回写共享草稿或重绘。
-      if (modal.open && settingsCategory === 'models' && settingsEditingProvider === pid && providerEditingModel === mid) {
+      // 等待期间关闭设置/返回列表/切换供应商：只更新 data.providers 与模型列表，不回写草稿或重绘。
+      if (modal.open && settingsCategory === 'models' && settingsEditingProvider === pid) {
         const provider = updated || (idx >= 0 ? data.providers[idx] : null)
-        if (provider) providerDraftModels = (provider.models || []).map((m) => ({ ...m }))
-        const editor = modal.querySelector('#providerModelEditor')
-        if (editor) editor.innerHTML = providerModelEditor()
+        const freshModel = provider?.models?.find((m) => m.id === mid)
+        if (freshModel) {
+          // 只替换被恢复的模型条目，保留同供应商其他模型草稿里的未保存编辑；
+          // 同供应商内切换/取消模型也不会丢恢复结果。
+          const i = providerDraftModels.findIndex((m) => m.id === mid)
+          if (i >= 0) providerDraftModels[i] = { ...freshModel }
+          else providerDraftModels.push({ ...freshModel })
+        }
+        const area = modal.querySelector('#providerModelArea')
+        if (area) area.innerHTML = providerModelRows()
+        if (providerEditingModel === mid) {
+          const editor = modal.querySelector('#providerModelEditor')
+          if (editor) editor.innerHTML = providerModelEditor()
+        }
         toast('已恢复自动识别')
       }
       break

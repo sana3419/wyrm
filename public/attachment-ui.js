@@ -81,6 +81,16 @@ function attPendingIdsExceptList(exceptList) {
   }
   return ids
 }
+// 同上的多列表版本，返回数组（可直接 JSON 传给后端 keepAttachments）。
+function attPendingIdsExceptLists(exceptLists = []) {
+  const skip = new Set((exceptLists || []).filter(Boolean))
+  const ids = new Set()
+  for (const list of attPendingLists()) {
+    if (skip.has(list)) continue
+    for (const x of list || []) if (x && x.id) ids.add(x.id)
+  }
+  return [...ids]
+}
 // 排除指定会话（如即将永久删除的会话）的待发送/编辑暂存后，其余位置仍持有的附件 id。
 function attPendingIdsExcluding(exceptSessionIds = []) {
   const skip = new Set(exceptSessionIds)
