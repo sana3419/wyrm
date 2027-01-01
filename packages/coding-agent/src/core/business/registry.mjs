@@ -215,23 +215,6 @@ export function registry(home) {
       }
     }
     registerBuiltinWeb({ nodes, tools, entries }, home)
-    for (const [role, argument] of Object.entries(argumentsByRole)) {
-      const key = 'web_' + role
-      const builtin = nodes.get(key)
-      nodes.set(key, async (inputs, node, signal, ctx) => {
-        const binding = researchTools()[role]
-        if (!binding) return builtin(inputs, node, signal, ctx)
-        if (role === 'fetch') check(/^https?:\/\//i.test(String(node.params?.url || '').trim()), '仅支持 http/https URL')
-        const cwd = ctx?.cwd || process.cwd()
-        const entry = loadMcpConfig({ agentDir: dir, cwd, projectTrusted: false }).servers
-          .find((item) => item.name === binding.server)
-        check(servers[binding.server], '所选研究 MCP 服务已停用或不存在')
-        return callResearchTool(binding, entry, node.params?.[argument], cwd, signal)
-      })
-      const tool = tools.get(key)
-      tool.description = role === 'search' ? '联网检索。params: {query: 检索词}。使用已配置的检索服务。'
-        : '网页正文抓取。params: {url: 网页地址}。使用已配置的抓取服务。'
-    }
     const output = path.join(dir, 'mcp.json')
     if (Object.keys(servers).length || fs.existsSync(output)) save(output, { mcpServers: servers })
   }

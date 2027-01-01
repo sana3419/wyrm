@@ -3617,59 +3617,39 @@ document.onclick = async (e) => {
       toast('连接成功 · ' + result.model + ' · ' + result.latencyMs + 'ms')
       break
     }
-    case 'saveresearchtools': {
-      const fields = settingsFields()
-      const tools = {}
-      for (const role of ['search', 'fetch']) {
-        const server = fields[role + 'McpServer']
-        tools[role] = server ? { server, tool: fields[role + 'McpTool'], argument: fields[role + 'McpArgument'] } : null
-      }
-      data.researchTools = await api('research_tools', { tools })
-      captureSettingsForm()
-      renderSettingsPanel()
-      toast('工具选择已保存')
-      break
-    }
     case 'savesearch':
       await api('search_settings', searchFormDraft())
-      captureSettingsForm()
-      if (settingsDraft.search) {
-        for (const key of Object.keys(settingsDraft.search)) if (!key.includes('Mcp')) delete settingsDraft.search[key]
-      }
-      searchClearKeys = []
+      searchKeyClear = { search: false, fetch: false }
       data = (await (await fetch('/state')).json()).payload
       renderSettingsPanel()
       toast('搜索设置已保存')
       break
     case 'clearsearchkey': {
-      if (!searchClearKeys.includes(v)) searchClearKeys.push(v)
-      const input = modal.querySelector('[name="' + v + 'Key"]')
-      input.value = ''
-      const row = input.closest('.setting-row')
-      if (!row.querySelector('.key-clear-hint'))
-        row.insertAdjacentHTML('beforeend', '<p class="hint key-clear-hint">保存时将清除已存储的密钥。</p>')
+      searchKeyClear[v] = true
+      const box = modal.querySelector('#' + v + 'Fields')
+      if (box) { box.innerHTML = searchFieldsHtml(v); localIcons(box) }
+      break
+    }
+    case 'searchkeyshow': {
+      const input = modal.querySelector('[name="' + v + 'ApiKey"]')
+      if (input) input.type = input.type === 'password' ? 'text' : 'password'
       break
     }
     case 'testsearch':
     case 'testfetch': {
       const mode = a === 'testfetch' ? 'fetch' : 'search'
-      const box = modal.querySelector('#searchTestResult')
+      const box = modal.querySelector('#' + mode + 'TestResult')
       box.innerHTML = '<p class="hint">测试中…</p>'
       try {
-        const r = await api('search_test', { ...searchFormDraft(), mode })
-        box.innerHTML = '<p class="hint">✓ ' + (mode === 'fetch'
-          ? '抓取成功 · ' + esc(r.title || r.backend) + ' · ' + r.chars + ' 字符'
+        const r = await api('search_test', { ...searchFormDraft(), mode, query: 'Wyrm agent', url: 'https://example.com' })
+        box.innerHTML = '<p class="hint ok">✓ ' + (mode === 'fetch'
+          ? '抓取成功 · ' + esc(r.title || r.provider) + ' · ' + r.chars + ' 字符'
           : '搜索成功 · ' + esc(r.provider) + ' · ' + r.count + ' 条结果') + ' · ' + r.latencyMs + 'ms</p>'
       } catch (e) {
-        box.innerHTML = '<p class="hint">✗ ' + esc(e.message) + '</p>'
+        box.innerHTML = '<p class="hint error">✗ ' + esc(e.message) + '</p>'
       }
       break
     }
-    case 'extensiontoggle':
-      await api('extension_toggle', { id: v, enabled: !data.extensions.find((e) => e.id === v)?.enabled })
-      data = (await (await fetch('/state')).json()).payload
-      renderSettingsPanel()
-      break
     case 'backupconfig': {
       const result = await api('backup_config')
       const link = document.createElement('a')

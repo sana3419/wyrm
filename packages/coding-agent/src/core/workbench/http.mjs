@@ -47,6 +47,29 @@ const port = Number(process.env.PORT || 4317)
 process.env.WYRM_CODING_AGENT_DIR = home
 for (const dir of ['sessions', 'workflows', 'skills', 'extensions', 'runs'])
   fs.mkdirSync(path.join(home, dir), { recursive: true, mode: 0o700 })
+// Built-in capabilities are seeded on first launch (no install command needed).
+// Existing extensions/workflows/user configs are never overwritten.
+function seedBuiltins() {
+  const src = path.join(root, 'extensions')
+  if (!fs.existsSync(src)) return
+  for (const name of fs.readdirSync(src)) {
+    const from = path.join(src, name)
+    if (!fs.statSync(from).isDirectory()) continue
+    const to = path.join(home, 'extensions', name)
+    if (!fs.existsSync(to)) {
+      fs.cpSync(from, to, { recursive: true })
+      const example = path.join(to, 'config.example.json'), config = path.join(to, 'config.json')
+      if (fs.existsSync(example) && !fs.existsSync(config)) fs.copyFileSync(example, config)
+    }
+  }
+  const template = path.join(src, 'deep-research', 'workflow.json')
+  const target = path.join(home, 'workflows', 'deep-research', 'workflow.json')
+  if (fs.existsSync(template) && !fs.existsSync(target)) {
+    fs.mkdirSync(path.dirname(target), { recursive: true })
+    fs.copyFileSync(template, target)
+  }
+}
+seedBuiltins()
 const plugins = registry(home),
   store = workflowStore(home, plugins),
   backend = await engine(home, store, plugins)
@@ -1492,7 +1515,7 @@ async function action(p) {
       const started = Date.now()
       if (p.mode === 'fetch') {
         const r = await runWebFetch(home, { url: p.url || 'https://example.com', maxChars: 2000 }, cfg)
-        return { ok: true, mode: 'fetch', backend: cfg.fetchBackend, title: r.title, chars: r.text.length, latencyMs: Date.now() - started }
+        return { ok: true, mode: 'fetch', provider: cfg.fetch.provider, title: r.title, chars: r.text.length, latencyMs: Date.now() - started }
       }
       const r = await runWebSearch(home, { query: p.query || 'OpenAI', maxResults: 3 }, cfg)
       return { ok: true, mode: 'search', provider: r.provider, count: r.results.length, latencyMs: Date.now() - started }

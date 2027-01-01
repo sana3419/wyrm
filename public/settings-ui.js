@@ -46,7 +46,7 @@ const settingsCategories = [
   ['general', '常规', 'settings-2'], ['appearance', '外观', 'palette'], ['models', '模型与供应商', 'cpu'],
   ['agent', 'Agent', 'bot'], ['permissions', '权限与安全', 'shield-check'], ['search', '联网搜索', 'globe'],
   ['workspace', '工作区与 Git', 'folder-git'],
-  ['notifications', '通知', 'bell'], ['hooks', 'Hooks', 'webhook'], ['extensions', '扩展', 'puzzle'],
+  ['notifications', '通知', 'bell'], ['hooks', 'Hooks', 'webhook'],
   ['data', '数据管理', 'database'], ['about', '关于 Wyrm', 'info'],
 ]
 function settingsRow(label, control, hint = '') {
@@ -105,19 +105,15 @@ function renderSettingsPanel() {
     modeControl.onchange = () => { modal.querySelector('.approval-options').hidden = modeControl.value === 'full' }
     modeControl.onchange()
   }
-  for (const key of ['search', 'fetch']) {
-    const source = modal.querySelector('[name="' + key + 'McpServer"]')
-    if (!source) continue
-    source.onchange = () => { modal.querySelector('[data-binding="' + key + '"]').hidden = !source.value }
-    source.onchange()
-  }
-  const backendControl = modal.querySelector('select[name="searchBackend"]')
-  if (backendControl && settingsCategory === 'search') {
-    backendControl.onchange = () => {
-      for (const el of modal.querySelectorAll('[data-search-backend]'))
-        el.hidden = !el.dataset.searchBackend.split(' ').includes(backendControl.value)
+  if (settingsCategory === 'search') {
+    for (const kind of ['search', 'fetch']) {
+      const sel = modal.querySelector('[name="' + kind + 'Provider"]')
+      if (sel) sel.onchange = () => {
+        searchSel[kind] = sel.value
+        const box = modal.querySelector('#' + kind + 'Fields')
+        if (box) { box.innerHTML = searchFieldsHtml(kind); localIcons(box) }
+      }
     }
-    backendControl.onchange()
   }
   draw()
   modal.querySelector('.settings-nav .active')?.scrollIntoView({block:'nearest',inline:'nearest'})
@@ -174,36 +170,7 @@ function settingsCategoryContent() {
     settingsRow('允许列表', '<input name="allow" value="' + esc((cfg.allow || []).join(', ')) + '" placeholder="工具名，逗号分隔">') +
     settingsRow('禁止列表', '<input name="deny" value="' + esc((cfg.deny || []).join(', ')) + '" placeholder="工具名，逗号分隔">') +
     '</div><p class="hint">完全访问使用本机账户权限，可访问工作区外的文件，执行命令和联网时不再询问。审批和工具名单设置会保留，切换回其他模式后重新生效。</p>'
-  if (settingsCategory === 'search') {
-    const sc = data.search || {}
-    const backends = sc.searchBackends || []
-    const keyRow = (b) => '<div data-search-backend="' + b.id + '">' + settingsRow('API Key',
-      '<div class="row"><input type="password" name="' + b.id + 'Key" placeholder="' + (sc.keys?.[b.id] ? '已配置，留空保留' : '未配置') + '" style="flex:1">' +
-      (sc.keys?.[b.id] ? btn('clearsearchkey', '清除密钥', 'outline tiny danger', b.id) : '') + '</div>' +
-      (searchClearKeys.includes(b.id) ? '<p class="hint">保存时将清除已存储的密钥。</p>' : '')) + '</div>'
-    const bindingRow = (role, label, fallback) => {
-      const current = data.researchTools?.[role]
-      const sources = [['', '内置'], ...data.catalog.mcp.filter((item) => item.enabled).map((item) => [item.name, item.name])]
-      if (current && !sources.some(([key]) => key === current.server)) sources.push([current.server, current.server + '（不可用）'])
-      return settingsRow(label, settingsSelect(role + 'McpServer', current?.server || '', sources)) +
-        '<div data-binding="' + role + '">' +
-        settingsRow('工具名', '<input name="' + role + 'McpTool" value="' + esc(current?.tool || '') + '" placeholder="MCP 原始工具名">') +
-        settingsRow('参数名', '<input name="' + role + 'McpArgument" value="' + esc(current?.argument || fallback) + '">') + '</div>'
-    }
-    return '<h3>联网搜索</h3><p class="hint">对话与深度研究共用以下工具。仅绑定可信的只读 MCP 工具，服务不可用时会提示错误。</p>' +
-      bindingRow('search', '搜索工具', 'query') + bindingRow('fetch', '网页抓取', 'url') +
-      btn('saveresearchtools', '保存工具选择', 'outline') +
-      '<h3>内置搜索与抓取</h3><p class="hint">以下配置和测试仅用于内置工具。</p>' +
-      settingsRow('搜索后端', settingsSelect('searchBackend', sc.searchBackend, backends.map((b) => [b.id, b.name]))) +
-      backends.filter((b) => b.key).map(keyRow).join('') +
-      '<div data-search-backend="searxng">' + settingsRow('实例地址', '<input name="searxngInstance" value="' + esc(sc.searxngInstance || '') + '" placeholder="http://127.0.0.1:8080">') + '</div>' +
-      backends.filter((b) => b.hint).map((b) => '<div data-search-backend="' + b.id + '"><p class="hint">' + esc(b.hint) + '</p></div>').join('') +
-      settingsRow('抓取后端', settingsSelect('fetchBackend', sc.fetchBackend, (sc.fetchBackends || []).map((b) => [b.id, b.name]))) +
-      settingsRow('搜索结果附带正文', '<input type="checkbox" name="needContent" ' + (sc.needContent ? 'checked' : '') + '>', '仅 DeepSeek 后端生效，会增加用量') +
-      '<details class="advanced-settings"><summary>高级设置</summary><label>web-research 模块路径</label><input name="searchModule" value="' + esc(sc.module || '') + '"></details>' +
-      '<div class="row">' + btn('savesearch', '保存搜索设置', 'primary') + btn('testsearch', '测试搜索', 'outline') + btn('testfetch', '测试抓取', 'outline') + '</div>' +
-      '<div id="searchTestResult" role="status"></div>'
-  }
+  if (settingsCategory === 'search') return searchSettingsHtml()
   if (settingsCategory === 'workspace') return '<h3>工作区与 Git</h3>' +
     settingsRow('默认使用 Worktree', '<input type="checkbox" name="defaultWorktree" ' + (st.defaultWorktree ? 'checked' : '') + '>') +
     settingsRow('Worktree 存储位置', '<div class="row"><input aria-label="相对仓库根目录" name="worktreeRoot" value="' + esc(st.worktreeRoot || '.wyrm/worktrees') + '">' + ib('worktreedir', 'folder-open', '选择仓库内的文件夹') + '</div>') +
@@ -219,9 +186,6 @@ function settingsCategoryContent() {
     '<label>pre_tool</label><textarea name="hook_pre_tool" rows="2">' + esc((data.hookSelection?.pre_tool || []).join('\n')) + '</textarea>' +
     '<label>post_tool</label><textarea name="hook_post_tool" rows="2">' + esc((data.hookSelection?.post_tool || []).join('\n')) + '</textarea>' +
     '<label>session_end</label><textarea name="hook_session_end" rows="2">' + esc((data.hookSelection?.session_end || []).join('\n')) + '</textarea>'
-  if (settingsCategory === 'extensions') return '<h3>扩展</h3>' +
-    data.extensions.map((e) => '<div class="provider-row"><div class="grow"><b>' + esc(e.id) + '</b><small>' + esc(e.error || (e.builtin ? '内置 · 不可停用' : e.kind)) + '</small></div>' + (e.builtin || e.error ? '' : btn('extensiontoggle', e.enabled === false ? '启用' : '停用', 'outline tiny', e.id)) + '</div>').join('') +
-    '<p class="hint">Skills、MCP 和 Workflows 从左栏独立目录管理。联网搜索与网页抓取已内置，在「联网搜索」中配置。</p>'
   if (settingsCategory === 'data') {
     const trashed = data.sessions.filter((s) => s.deletedAt)
     const archived = data.sessions.filter((s) => s.archivedAt && !s.deletedAt)
@@ -238,19 +202,87 @@ function settingsCategoryContent() {
   }
   return '<div class="about"><img src="/brand/wyrm.svg" width="64" height="64"><h2>Wyrm</h2><p>v' + esc(data.version || '') + '</p><p>独立 Agent 工作台 · Node.js · SQLite · HTTP/SSE</p><p>Fork 自 Pi v1.12.0，保留 MIT 许可与上游署名。</p><p class="hint">诊断信息：' + esc(data.home) + '</p></div>'
 }
+let searchSel = { search: null, fetch: null }
+let searchKeyClear = { search: false, fetch: false }
+function searchSettingsHtml() {
+  const sc = data.search || {}
+  searchSel.search = sc.search?.provider || 'deepseek'
+  searchSel.fetch = sc.fetch?.provider || 'direct'
+  searchKeyClear = { search: false, fetch: false }
+  return '<h3>联网搜索</h3><p class="hint">为对话和深度研究配置联网搜索与网页内容获取服务。</p>' +
+    searchModuleHtml('search') + searchModuleHtml('fetch') +
+    '<div class="row" style="justify-content:flex-end;margin-top:14px">' + btn('savesearch', '保存设置', 'primary') + '</div>'
+}
+function searchModuleHtml(kind) {
+  const sc = data.search || {}
+  const providers = (kind === 'search' ? sc.searchProviders : sc.fetchProviders) || []
+  const title = kind === 'search' ? '🔍 网页搜索' : '🌐 网页抓取'
+  return '<div class="search-module"><h4>' + title + '</h4>' +
+    settingsRow('服务提供商', settingsSelect(kind + 'Provider', searchSel[kind], providers.map((p) => [p.id, p.name]))) +
+    '<div id="' + kind + 'Fields">' + searchFieldsHtml(kind) + '</div>' +
+    '<div class="row" style="margin-top:8px">' + btn(kind === 'search' ? 'testsearch' : 'testfetch', kind === 'search' ? '测试搜索' : '测试抓取', 'outline tiny') + '</div>' +
+    '<div id="' + kind + 'TestResult" role="status"></div></div>'
+}
+function searchFieldsHtml(kind) {
+  const sc = data.search || {}
+  const cfg = sc[kind] || {}
+  const prov = searchSel[kind]
+  const meta = ((kind === 'search' ? sc.searchProviders : sc.fetchProviders) || []).find((p) => p.id === prov) || { fields: [] }
+  const keySlot = ({ deepseek: 'deepseek', tavily: 'tavily' })[prov] || (prov === 'custom' ? 'custom-' + kind : prov)
+  const hasKey = sc.keys?.[keySlot]
+  const rows = []
+  for (const f of meta.fields) {
+    if (f === 'apiKey') rows.push(settingsRow('API Key',
+      '<div class="row"><input type="password" name="' + kind + 'ApiKey" autocomplete="off" placeholder="' + (hasKey ? '已配置，留空保留' : '输入 API Key') + '" style="flex:1">' +
+      ib('searchkeyshow', 'eye', '显示/隐藏', kind, 'tiny') +
+      (hasKey ? btn('clearsearchkey', '清除', 'outline tiny danger', kind) : '') + '</div>' +
+      (searchKeyClear[kind] ? '<p class="hint">保存时将清除已存储密钥。</p>' : '')))
+    else if (f === 'baseUrl') rows.push(settingsRow('API 地址', '<input name="' + kind + 'BaseUrl" value="' + esc(cfg.baseUrl || '') + '" placeholder="默认服务地址">'))
+    else if (f === 'count') rows.push(settingsRow('搜索结果数量', '<input type="number" name="searchCount" min="1" max="20" value="' + (cfg.count || 6) + '">'))
+    else if (f === 'needContent') rows.push(settingsRow('搜索结果附带正文', '<input type="checkbox" name="searchNeedContent" ' + (cfg.needContent ? 'checked' : '') + '>', '增加用量'))
+    else if (f === 'instance') rows.push(settingsRow('实例地址', '<input name="searchInstance" value="' + esc(cfg.instance || '') + '" placeholder="http://127.0.0.1:8080">'))
+    else if (f === 'maxChars') rows.push(settingsRow('最大正文长度', '<input type="number" name="fetchMaxChars" min="500" max="200000" value="' + (cfg.maxChars || 20000) + '">'))
+    else if (f === 'timeout') rows.push(settingsRow('请求超时（秒）', '<input type="number" name="fetchTimeout" min="3" max="120" value="' + (cfg.timeout || 20) + '">'))
+    else if (f === 'mcpServer') {
+      const servers = [['', '选择 MCP 服务器'], ...(data.catalog?.mcp || []).filter((m) => m.enabled).map((m) => [m.name, m.name])]
+      rows.push(settingsRow('MCP 服务器', settingsSelect(kind + 'McpServer', cfg.mcpServer || '', servers)))
+    } else if (f === 'mcpTool') rows.push(settingsRow('工具名称', '<input name="' + kind + 'McpTool" value="' + esc(cfg.mcpTool || '') + '" placeholder="MCP 工具名">'))
+    else if (f === 'auth') rows.push(settingsRow('认证方式', settingsSelect(kind + 'Auth', cfg.auth || 'bearer', [['bearer', 'Bearer Token'], ['header', '自定义请求头'], ['query', '查询参数']])))
+    else if (f === 'advanced') rows.push('<details class="advanced-settings"><summary>高级（请求/响应映射）</summary>' +
+      settingsRow('请求方法', settingsSelect(kind + 'CustomMethod', cfg.custom?.method || 'POST', [['POST', 'POST'], ['GET', 'GET']])) +
+      settingsRow('参数名', '<input name="' + kind + 'CustomParam" value="' + esc(cfg.custom?.queryParam || (kind === 'search' ? 'query' : 'url')) + '">') +
+      (kind === 'search'
+        ? settingsRow('结果数组路径', '<input name="' + kind + 'CustomResults" value="' + esc(cfg.custom?.resultsPath || 'results') + '">') +
+          settingsRow('标题字段', '<input name="' + kind + 'CustomTitle" value="' + esc(cfg.custom?.titleField || 'title') + '">') +
+          settingsRow('URL 字段', '<input name="' + kind + 'CustomUrl" value="' + esc(cfg.custom?.urlField || 'url') + '">') +
+          settingsRow('摘要字段', '<input name="' + kind + 'CustomSnippet" value="' + esc(cfg.custom?.snippetField || 'snippet') + '">')
+        : settingsRow('正文字段', '<input name="' + kind + 'CustomContent" value="' + esc(cfg.custom?.contentField || 'content') + '">')) +
+      '</details>')
+  }
+  return rows.join('')
+}
 function searchFormDraft() {
   const form = Object.fromEntries(new FormData(modal.querySelector('form')))
-  return {
-    searchBackend: form.searchBackend,
-    fetchBackend: form.fetchBackend,
-    module: form.searchModule,
-    needContent: form.needContent === 'on',
-    searxngInstance: form.searxngInstance,
-    tavilyKey: form.tavilyKey,
-    braveKey: form.braveKey,
-    exaKey: form.exaKey,
-    clearKeys: [...searchClearKeys],
+  const build = (kind) => {
+    const prov = searchSel[kind]
+    const o = { provider: prov }
+    if (form[kind + 'ApiKey']) o.apiKey = form[kind + 'ApiKey']
+    if (searchKeyClear[kind]) o.clearKey = true
+    if (form[kind + 'BaseUrl'] != null) o.baseUrl = form[kind + 'BaseUrl']
+    if (kind === 'search') { if (form.searchCount != null) o.count = Number(form.searchCount); o.needContent = form.searchNeedContent === 'on'; if (form.searchInstance != null) o.instance = form.searchInstance }
+    if (kind === 'fetch') { if (form.fetchMaxChars != null) o.maxChars = Number(form.fetchMaxChars); if (form.fetchTimeout != null) o.timeout = Number(form.fetchTimeout) }
+    if (form[kind + 'McpServer'] != null) o.mcpServer = form[kind + 'McpServer']
+    if (form[kind + 'McpTool'] != null) o.mcpTool = form[kind + 'McpTool']
+    if (form[kind + 'Auth'] != null) o.auth = form[kind + 'Auth']
+    if (prov === 'custom') o.custom = {
+      method: form[kind + 'CustomMethod'] || 'POST', queryParam: form[kind + 'CustomParam'] || '',
+      resultsPath: form[kind + 'CustomResults'] || 'results', titleField: form[kind + 'CustomTitle'] || 'title',
+      urlField: form[kind + 'CustomUrl'] || 'url', snippetField: form[kind + 'CustomSnippet'] || 'snippet',
+      contentField: form[kind + 'CustomContent'] || 'content',
+    }
+    return o
   }
+  return { search: build('search'), fetch: build('fetch') }
 }
 function providerModelRows() {
   const toolbar = '<div class="row model-list-tools"><input id="providerModelSearch" placeholder="搜索模型 ID 或名称" value="' + esc(providerModelQuery) + '"><small>' + providerDraftModels.length + ' 个模型</small></div>'

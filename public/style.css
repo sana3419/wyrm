@@ -2300,6 +2300,11 @@ select {
   padding: 12px 0;
   border-bottom: 1px solid var(--rule);
 }
+.search-module { padding: 6px 0 10px; border-bottom: 1px solid var(--rule); margin-bottom: 10px; }
+.search-module h4 { font-size: 14px; font-weight: 600; margin: 6px 0 4px; }
+.search-module .setting-row { border-bottom: none; padding: 7px 0; }
+.search-module .hint.ok { color: var(--ok); }
+.search-module .hint.error { color: #bc3746; }
 .setting-label small {
   display: block;
   color: var(--sub);
