@@ -3010,8 +3010,13 @@ document.onclick = async (e) => {
           // startDraft 若已把当前草稿压入栈首（unshift），原位置整体后移一位。
           const shift = restored.length > prevStash.length - 1 ? 1 : 0
           restored.splice(Math.min(targetIndex + shift, restored.length), 0, d)
-          const kept = restored.slice(0, 20), dropped = restored.slice(20)
-          localStorage.wyrmDraftStash = JSON.stringify(kept)
+          // 超 20 条时只淘汰最旧的非目标条目，绝不把用户要恢复的目标挤出并释放。
+          const dropped = []
+          for (let i = restored.length - 1; i >= 0 && restored.length > 20; i--) {
+            if (restored[i].draftId === v) continue
+            dropped.push(restored.splice(i, 1)[0])
+          }
+          localStorage.wyrmDraftStash = JSON.stringify(restored)
           if (dropped.length && typeof attReleaseEntries === 'function')
             for (const x of dropped) if (x.attachments?.length) attReleaseEntries(x.attachments)
         } catch {}
