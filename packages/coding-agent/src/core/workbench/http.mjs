@@ -1585,6 +1585,7 @@ function resetBranchApproval(branch) {
 async function beginEdit(s, index, keepAttachments = null) {
   const edit = {
     keepAttachments: keepAttachments ? [...keepAttachments] : null,
+    startedAt: Date.now(),
     index, leaf: turnCheckpoint(s).leaf, file: s.file, messages: s.messages.slice(index),
     cards: structuredClone(s.messages.slice(0, index).filter((m) => m.role === 'plan')),
     plan: structuredClone(s.plan), revision: s.planRevision, approval: structuredClone(s.planApproval),
@@ -1601,6 +1602,20 @@ async function beginEdit(s, index, keepAttachments = null) {
     scheduleSave()
     throw error
   }
+}
+// 编辑回收附件时使用的保留集合：编辑请求时前端声明的 keepAttachments，加上编辑窗口内
+// 被客户端重新添加/复用的附件（其他会话待发送同内容文件去重后可能复用旧消息附件 id）。
+function editKeepIds(edit) {
+  const keep = new Set(edit.keepAttachments || [])
+  if (edit.startedAt) {
+    for (const m of edit.messages || []) {
+      for (const id of m.attachments || []) {
+        const meta = getAttachment(home, id)
+        if (meta && meta.touchedAt && meta.touchedAt > edit.startedAt) keep.add(id)
+      }
+    }
+  }
+  return keep
 }
 function restoreEdit(s, edit, reason) {
   const attempted = s.messages[edit.index]
@@ -1619,7 +1634,7 @@ function restoreEdit(s, edit, reason) {
     // 用编辑时记录的 keepAttachments（已排除本次编辑预填列表）保护；无其他引用时正常打墓碑。
     // 注：编辑预填列表里的新附件在发送请求返回后即被前端清空，失败时打墓碑（24h 宽限期，
     // 再次添加同内容会复活），避免无引用孤儿永久滞留。
-    releaseMessageAttachments(home, discarded, sessions, state.pendingEdits, edit.keepAttachments ? new Set(edit.keepAttachments) : null)
+    releaseMessageAttachments(home, discarded, sessions, state.pendingEdits, editKeepIds(edit))
   } catch (error) {
     console.error('回收重发消息附件失败:', error.message)
   }
@@ -1660,7 +1675,7 @@ function finishEdit(s, edit, aborted) {
       try {
         releaseHistory(home, edit.messages, sessions.filter((x) => x !== s))
         // 被替换掉的旧消息里的附件：不再被任何会话/编辑快照引用时打墓碑，避免永久残留。
-        releaseMessageAttachments(home, edit.messages, sessions, state.pendingEdits, edit.keepAttachments ? new Set(edit.keepAttachments) : null)
+        releaseMessageAttachments(home, edit.messages, sessions, state.pendingEdits, editKeepIds(edit))
       } catch (error) {
         console.error('回收旧快照失败:', error.message)
       }

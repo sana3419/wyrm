@@ -246,6 +246,22 @@ function mergeServerModelsIntoDraft(serverModels) {
     return merged
   })
 }
+// 快照到达时同步供应商编辑草稿（防止映射刷新的 /state 回调被后续快照的序号递增取消而草稿保留旧映射）。
+let lastSnapshotProviderKey = ''
+function syncProviderDraftFromSnapshot() {
+  if (!(modal.open && modal.classList.contains('settings-modal') && settingsCategory === 'models' && settingsEditingProvider)) {
+    lastSnapshotProviderKey = ''
+    return
+  }
+  const sp = (data.providers || []).find((x) => x.id === settingsEditingProvider)
+  if (!sp) return
+  const key = settingsEditingProvider + ':' + JSON.stringify(sp.models || [])
+  if (key === lastSnapshotProviderKey) return
+  lastSnapshotProviderKey = key
+  const editingMid = providerEditingModel
+  mergeServerModelsIntoDraft(sp.models || [])
+  renderProviderModelArea(editingMid !== null && providerModelEditorDirty ? providerModelEditorBaseline : null)
+}
 // 恢复请求响应丢失但服务端可能仍在执行恢复：等下一次服务端快照/映射刷新到达后再权威同步草稿。
 const pendingRestoreSync = new Map() // restoreKey → { pid, mid, rseq }
 const PENDING_RESTORE_TTL_MS = 15000
@@ -2729,6 +2745,7 @@ events.onmessage = (e) => {
   snapshotSeq++
   data = event.payload
   reconcilePendingRestoreSync()
+  syncProviderDraftFromSnapshot()
   notifyApprovals()
   if (activeMailbox) void updateContacts(activeMailbox)
   if (!draft && previousId && !data.sessions.some((x) => x.id === previousId && !x.deletedAt && (showArchived || !x.archivedAt))) {
@@ -4636,9 +4653,16 @@ document.onclick = async (e) => {
         // 避免陈旧草稿在下一次保存时覆盖服务端已恢复的能力。
         for (const [k, prev] of bumped) if (restoreAutoSeq.get(k) === prev + 1) restoreAutoSeq.set(k, prev)
         try {
-          const fresh = (await reloadState())?.payload
-          if (settingsEditingProvider === id) {
-            const sp = (fresh?.providers || []).find((x) => x.id === id)
+          // 遵守 reloadState 的序号保护：只有真正落定（applied=true，data 已是最新权威状态）才合并草稿；
+          // 被较新的重载/快照取代时重试几次，仍不落定则不改动草稿，避免用旧 payload 覆盖新映射。
+          let applied = false
+          for (let i = 0; i < 3 && !applied; i++) {
+            const res = await reloadState().catch(() => null)
+            if (!res) break
+            applied = res.applied
+          }
+          if (applied && settingsEditingProvider === id) {
+            const sp = (data.providers || []).find((x) => x.id === id)
             if (sp) {
               // 保留用户未保存的表单/草稿输入：只把服务端最新「自动识别字段」并入草稿，
               // 用户手动改过的字段（manualFields）与手动新增/移除的模型保持不动，
@@ -4646,7 +4670,7 @@ document.onclick = async (e) => {
               mergeServerModelsIntoDraft(sp.models || [])
               renderProviderModelArea()
             }
-          } else if (settingsEditingProvider === null && modal.open && modal.classList.contains('settings-modal') && settingsCategory === 'models' && !envEditing) {
+          } else if (applied && settingsEditingProvider === null && modal.open && modal.classList.contains('settings-modal') && settingsCategory === 'models' && !envEditing) {
             // 保存等待期间用户已返回供应商列表：重绘列表以展示服务端最新状态。
             // （新建供应商 '__new__' 或切到其他供应商时不重绘，避免清掉未保存的表单/草稿。）
             renderSettingsPanel()
