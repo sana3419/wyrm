@@ -4311,19 +4311,21 @@ document.onclick = async (e) => {
       // 等待期间关闭设置/返回列表/切换供应商：只更新 data.providers 与模型列表，不回写草稿或重绘。
       if (modal.open && settingsCategory === 'models' && settingsEditingProvider === pid) {
         const provider = updated || (idx >= 0 ? data.providers[idx] : null)
-        const freshModel = provider?.models?.find((m) => m.id === mid)
-        if (freshModel) {
-          // 只替换被恢复的模型条目，保留同供应商其他模型草稿里的未保存编辑；
-          // 同供应商内切换/取消模型也不会丢恢复结果。
-          const i = providerDraftModels.findIndex((m) => m.id === mid)
-          if (i >= 0) providerDraftModels[i] = { ...freshModel }
-          else providerDraftModels.push({ ...freshModel })
+        // 合并服务端最新模型能力（同一供应商连续恢复时后到的快照包含先前恢复结果）：
+        // - 不新增草稿里已不存在的模型（等待期间被用户移除的不会复活）；
+        // - 正在编辑的其他模型保留草稿里的未保存编辑；
+        // - 不重绘其他模型的编辑表单，避免清掉未保存输入。
+        for (const fm of provider?.models || []) {
+          if (fm.id !== mid && fm.id === providerEditingModel) continue
+          const i = providerDraftModels.findIndex((m) => m.id === fm.id)
+          if (i >= 0) providerDraftModels[i] = { ...fm }
         }
-        const area = modal.querySelector('#providerModelArea')
-        if (area) area.innerHTML = providerModelRows()
         if (providerEditingModel === mid) {
           const editor = modal.querySelector('#providerModelEditor')
           if (editor) editor.innerHTML = providerModelEditor()
+        } else if (providerEditingModel === null) {
+          const area = modal.querySelector('#providerModelArea')
+          if (area) area.innerHTML = providerModelRows()
         }
         toast('已恢复自动识别')
       }
