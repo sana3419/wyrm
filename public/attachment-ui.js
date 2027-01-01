@@ -306,6 +306,7 @@ async function attAddWorkspaceFile(path, filePreviewHint = null) {
     })
     const patch = { id: meta.id, name: meta.name, mimeType: meta.mimeType, size: meta.size, status: 'ready' }
     if (attTargetDetached(target, fromDraft, ownerSession) || !target.includes(entry)) {
+      attInflight.delete(entry.uid)
       if (attPatchStoredDraft(entry.uid, patch)) attRefresh()
       else attDropOrphan(meta.id, entry)
       return
@@ -354,6 +355,7 @@ async function attAddArtifact(art) {
     const meta = await api('attachment_add', { name, mimeType: mime, data, source: 'artifact', environmentId: envId })
     const patch = { id: meta.id, name: meta.name, mimeType: meta.mimeType, size: meta.size, status: 'ready' }
     if (attTargetDetached(target, fromDraft, ownerSession) || !target.includes(entry)) {
+      attInflight.delete(entry.uid)
       if (attPatchStoredDraft(entry.uid, patch)) attRefresh()
       else attDropOrphan(meta.id, entry)
       return
