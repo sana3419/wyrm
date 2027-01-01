@@ -143,7 +143,7 @@ const REQUIRED_ACTIONS = [
   'mark_read', 'cancel_queued', 'export_session', 'search_sessions', 'terminal_open', 'git_changes',
   'attachment_add', 'attachment_list', 'attachment_read', 'attachment_remove',
 ]
-let compatWarned = false, recoveryShown = false, modelsRefreshSeq = 0
+let compatWarned = false, recoveryShown = false, modelsRefreshSeq = 0, providersRefreshSeq = 0
 function checkServerCompat(payload) {
   if (!payload) return
   if (!recoveryShown && payload.recoveryNotice) {
@@ -181,6 +181,14 @@ async function api(action, extra = {}, sessionId = id) {
     throw error
   }
   return obj.payload
+}
+// 全量状态重载：带序号，较旧的 /state 响应不得覆盖较新的快照/重载。
+async function reloadState() {
+  const seq = ++modelsRefreshSeq
+  ++providersRefreshSeq
+  const fresh = (await (await fetch('/state')).json()).payload
+  if (seq === modelsRefreshSeq) data = fresh
+  return fresh
 }
 function draw() {
   localIcons(document)
@@ -396,7 +404,7 @@ function adoptSession(next, { keepBrowse = false } = {}) {
 }
 async function switchTo(next, options) {
   if (next === 'draft' || !next) return startDraft(undefined, false, null, options)
-  if (!data.sessions.some((x) => x.id === next)) { modelsRefreshSeq++; data = (await (await fetch('/state')).json()).payload }
+  if (!data.sessions.some((x) => x.id === next)) await reloadState()
   adoptSession(next, options)
   modal.close()
   closePanels()
@@ -2295,11 +2303,11 @@ function patch({ type, sessionId, payload: p }) {
   if (type === 'providers_updated' && p?.mappingChanged?.length) {
     const lines = p.mappingChanged.map((c) => (c.id || '') + ': ' + (c.from || '?') + ' → ' + (c.to || '?')).join('\n')
     show('模型映射已更新', '<p>以下模型的上游映射发生变化，能力已重新识别：</p><pre class="output">' + esc(lines) + '</pre>', '知道了', null)
-    const seq = ++modelsRefreshSeq
+    const pseq = ++providersRefreshSeq, mseq = modelsRefreshSeq
     fetch('/state').then((r) => r.json()).then((j) => {
-      if (seq !== modelsRefreshSeq || !j.payload?.providers) return
+      if (pseq !== providersRefreshSeq || !j.payload?.providers) return
       data.providers = j.payload.providers
-      data.models = j.payload.models
+      if (mseq === modelsRefreshSeq) data.models = j.payload.models
       if (modal.open && settingsCategory === 'models') renderSettingsPanel()
     }).catch(() => {})
     return
@@ -2526,6 +2534,7 @@ events.onmessage = (e) => {
   const previousId = id
   const currentChanged = event.sessionId === id
   modelsRefreshSeq++
+  providersRefreshSeq++
   data = event.payload
   notifyApprovals()
   if (activeMailbox) void updateContacts(activeMailbox)
@@ -2729,7 +2738,7 @@ async function send(text, action = 'prompt') {
       const stored = localStorage.wyrmDraft
       if (stored && JSON.parse(stored).draftId === submitted.draftId) localStorage.removeItem('wyrmDraft')
       if (draft !== submitted) return
-      if (!data.sessions.some((x) => x.id === result.id)) { modelsRefreshSeq++; data = (await (await fetch('/state')).json()).payload }
+      if (!data.sessions.some((x) => x.id === result.id)) await reloadState()
       if (draft !== submitted) return
       // 草稿已提交为会话：清空 draft 后经统一 adoptSession 切到新会话，
       // 面板/文件/终端缓存与 id 一起换，不再手改 id。
@@ -3297,7 +3306,7 @@ document.onclick = async (e) => {
       break
     case 'restoretrash':
       await api('restore_session', { id: v })
-      modelsRefreshSeq++; data = (await (await fetch('/state')).json()).payload
+      await reloadState()
       if (modal.open && settingsCategory === 'data') renderSettingsPanel()
       toast('已恢复会话')
       break
@@ -3470,7 +3479,7 @@ document.onclick = async (e) => {
       break
     case 'restoresession':
       await api('archive', { id: v, value: false })
-      modelsRefreshSeq++; data = (await (await fetch('/state')).json()).payload
+      await reloadState()
       renderSettingsPanel()
       render()
       break
@@ -4076,7 +4085,7 @@ document.onclick = async (e) => {
         for (const event of ['pre_tool', 'post_tool', 'session_end']) config[event] = String(form['hook_' + event] || '').split('\n').map((x) => x.trim()).filter(Boolean)
         await api('hooks', { config: JSON.stringify(config) })
       }
-      modelsRefreshSeq++; data = (await (await fetch('/state')).json()).payload
+      await reloadState()
       delete settingsDraft[savedPage]
       if (modal.open && modal.classList.contains('settings-modal')) renderSettingsPanel()
       render()
@@ -4105,7 +4114,7 @@ document.onclick = async (e) => {
     case 'deleteprovider':
       show('删除供应商', '<p>将删除该供应商及其模型配置。历史会话仍保留，但需要重新选择模型。</p>', '删除', async () => {
         await api('provider_delete', { id: v })
-        modelsRefreshSeq++; data = (await (await fetch('/state')).json()).payload
+        await reloadState()
         renderSettingsPanel()
       })
       break
@@ -4237,7 +4246,7 @@ document.onclick = async (e) => {
         headers: form.providerHeaders || undefined,
         models: providerDraftModels.map((m) => ({ ...m, selected: undefined })),
       })
-      modelsRefreshSeq++; data = (await (await fetch('/state')).json()).payload
+      await reloadState()
       settingsEditingProvider = null
       renderSettingsPanel()
       toast('供应商已保存')
@@ -4275,7 +4284,7 @@ document.onclick = async (e) => {
     case 'refreshcaps': {
       toast('正在从上游刷新模型能力…')
       await api('provider_refresh_capabilities', { id: v })
-      modelsRefreshSeq++; data = (await (await fetch('/state')).json()).payload
+      await reloadState()
       renderSettingsPanel()
       render()
       toast('模型能力已按上游声明更新')
@@ -4301,7 +4310,7 @@ document.onclick = async (e) => {
     case 'savesearch':
       await api('search_settings', searchFormDraft())
       searchKeyClear = { search: false, fetch: false }
-      modelsRefreshSeq++; data = (await (await fetch('/state')).json()).payload
+      await reloadState()
       renderSettingsPanel()
       toast('搜索设置已保存')
       break

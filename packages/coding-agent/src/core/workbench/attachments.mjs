@@ -135,6 +135,12 @@ export function sweepAttachments(home, sessions, { now = Date.now(), graceMs = A
   }
   return { removed }
 }
+// 消息被丢弃/替换后（回退、清空会话、编辑重发成功），为其中不再被任何会话或编辑快照
+// 引用的附件打墓碑；仍被引用时 removeAttachment 只返回 stillReferenced，不删对象。
+export function releaseMessageAttachments(home, messages, sessions, pendingEdits = null) {
+  const ids = new Set((messages || []).flatMap((m) => (m && Array.isArray(m.attachments) ? m.attachments : [])))
+  for (const id of ids) removeAttachment(home, id, sessions, pendingEdits)
+}
 // 会话删除时回收其独占附件对象（元数据保留与否由调用方决定）。
 export function releaseSessionAttachments(home, session, sessions, pendingEdits = null) {
   const ids = new Set([...(session.attachments || []), ...(session.messages || []).flatMap((m) => m.attachments || [])])

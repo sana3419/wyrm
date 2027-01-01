@@ -41,7 +41,7 @@ import { deriveWorktree, branchOutcome, checkApplyConflicts, applyOutcome, clamp
 import { createFlowService, MODEL_PURPOSES } from './flow-service.mjs'
 import { createRuntimeManager } from '../env/runtime.mjs'
 import { pluginManager } from '../flow/plugin.mjs'
-import { addAttachment, listAttachments, getAttachment, readAttachment, removeAttachment, sweepAttachments, materializeAttachment, releaseSessionAttachments, buildAttachmentContent } from './attachments.mjs'
+import { addAttachment, listAttachments, getAttachment, readAttachment, removeAttachment, sweepAttachments, materializeAttachment, releaseSessionAttachments, releaseMessageAttachments, buildAttachmentContent } from './attachments.mjs'
 import { EnvironmentManager } from '../env/bridge-manager.mjs'
 import { readEnvironments, getEnvironment, addEnvironment, updateEnvironment, removeEnvironment, touchEnvironment, LOCAL_ENV_ID } from '../env/environments.mjs'
 import { ensureWorkspace, recentWorkspaces, migrateLegacyProjects, workspaceKey, readWorkspaces, renameWorkspace, removeWorkspaceByPath } from '../env/workspaces.mjs'
@@ -1632,6 +1632,8 @@ function finishEdit(s, edit, aborted) {
       // Persist the replacement before reclaiming any original snapshots.
       flushState(true)
       releaseHistory(home, edit.messages, sessions.filter((x) => x !== s))
+      // 被替换掉的旧消息里的附件：不再被任何会话/编辑快照引用时打墓碑，避免永久残留。
+      releaseMessageAttachments(home, edit.messages, sessions, state.pendingEdits)
       return
     } catch (error) {
       s.failed = true
@@ -1683,7 +1685,11 @@ async function rewind(s, p, editing = false) {
     if (!s.messages.length) s.manualTitle = true
     for (const m of s.messages) if (m.role === 'plan' && m.state === 'awaiting') m.state = 'closed'
     touchActivity(s)
-    if (!editing) releaseHistory(home, removed, sessions.filter(other => other !== s))
+    if (!editing) {
+      releaseHistory(home, removed, sessions.filter(other => other !== s))
+      // 回退丢弃的消息附件：无其他引用时打墓碑。
+      releaseMessageAttachments(home, removed, sessions, state.pendingEdits)
+    }
     changed('session_rewound', s.id)
   } else changed('files_restored', s.id)
   return { id: s.id, files: prepared?.items.length || 0 }
@@ -2640,7 +2646,8 @@ async function action(p) {
         // entry so reopening the transcript cannot resurrect cleared context.
         persistPlanApproval(manager, null)
       }
-      releaseHistory(home, real.messages, sessions.filter((x) => x !== real))
+      const clearedMessages = real.messages
+      releaseHistory(home, clearedMessages, sessions.filter((x) => x !== real))
       real.messages = []
       real.mail = []
       real.plan = []
@@ -2653,6 +2660,8 @@ async function action(p) {
       real.freshBranch = false
       real.manualTitle = true
       real.resultRevision = (real.resultRevision || 0) + 1
+      // 清空后原消息附件不再被本会话引用：无其他引用时打墓碑。
+      releaseMessageAttachments(home, clearedMessages, sessions, state.pendingEdits)
       changed('session_cleared', real.id)
       return { cleared: true }
     case 'move_session':

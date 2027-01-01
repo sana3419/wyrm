@@ -486,8 +486,7 @@ function providerEditForm(id) {
     '<footer class="row settings-footer provider-actions">' + btn('fetchprovider', '获取模型列表', 'outline') + btn('testprovider', '测试连接', 'outline') + btn('saveprovider', '保存供应商', 'primary') + '</footer>'
 }
 async function reloadSettingsData() {
-  modelsRefreshSeq++
-  data = (await (await fetch('/state')).json()).payload
+  await reloadState()
 }
 const modelDefaultQueue = new Map() // purpose → 串行链：同一 purpose 的提交按序执行，成功/失败不交错
 document.addEventListener('change', (event) => {
