@@ -248,6 +248,8 @@ function branchChoices(sessionId) {
   return [
     { label: '空白分支', detail: '在当前目录开始新对话', icon: 'square-pen', action: 'forksession', sessionId, value: 'blank' },
     { label: '继承完整对话', detail: '保留当前消息和工具记录', icon: 'git-fork', action: 'forksession', sessionId, value: 'full' },
+    { divider: true },
+    { label: '高级创建…', detail: '独立Worktree/未提交继承/环境/权限', icon: 'settings-2', action: 'advbranch', sessionId, value: sessionId },
   ]
 }
 function sessionMenu(sessionId, anchor) {

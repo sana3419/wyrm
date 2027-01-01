@@ -151,6 +151,7 @@ function artifactCard(a, i) {
     '</small>' +
     (report ? ib('exportreport', 'file-down', '导出报告+来源合并 Markdown', i) : '') +
     (reference ? ib('copyuri', 'copy', '复制文件引用', i) : ib('download', 'download', '下载产物', i)) +
+    (reference ? '' : ib('attachart', 'paperclip', '添加到对话（作为附件）', i)) +
     '</summary>' +
     artifactPreview(a) +
     '</details>'

@@ -135,6 +135,7 @@ const REQUIRED_ACTIONS = [
   'start_child', 'edit_message', 'fork_at', 'rewind', 'rewind_preview', 'clear_session', 'plan',
   'approve_plan', 'reject_plan', 'session_settings', 'list_peers', 'send_message', 'mail_seen',
   'mark_read', 'cancel_queued', 'export_session', 'search_sessions', 'terminal_open', 'git_changes',
+  'attachment_add', 'attachment_list', 'attachment_read', 'attachment_remove',
 ]
 let compatWarned = false, recoveryShown = false
 function checkServerCompat(payload) {
@@ -643,6 +644,11 @@ function beginRevision(message) {
   if (data.busy.includes(id) || !message?.id || message.role !== 'user' || message.steering) return
   const previous = revisions.get(id)
   if (previous) return toast('请先取消当前编辑')
+  // 附件随编辑一起管理：原消息附件预填为待发送芯片，可增删后重发。
+  attPending.set(id, (message.attachments || []).map((aid) => {
+    const meta = attMetaCache.get(aid) || {}
+    return { uid: crypto.randomUUID(), id: aid, name: meta.name || '附件', mimeType: meta.mimeType || '', size: meta.size || 0, source: meta.source || 'local', status: 'ready' }
+  }))
   revisions.set(id, { messageId: message.id, previous: input.value })
   input.value = message.text
   render()
@@ -654,6 +660,7 @@ function cancelRevision() {
   const edit = editingTurn()
   if (!edit || edit.sending) return
   revisions.delete(id)
+  attPending.delete(id)
   input.value = edit.previous
   render()
   input.oninput()
@@ -677,7 +684,7 @@ function userMessage(m, i) {
     esc(age < 1 ? '刚刚' : age < 60 ? age + ' 分钟前' : time.toLocaleString('zh-CN', {
       month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })) + '</time>' : ''
   const canChange = m.id && !m.steering && !data.busy.includes(id) && !editingTurn()
-  return '<div class="bubble">' + esc(m.text) + '</div><div class="user-actions">' + stamp +
+  return (m.text ? '<div class="bubble">' + esc(m.text) + '</div>' : '') + messageAttachments(m) + '<div class="user-actions">' + stamp +
     (canChange ? ib('forkturn', 'git-fork', '从本轮回复后创建分支', i) +
       ib('rewind', 'rotate-ccw', '回退到发送这条消息之前', i) +
       ib('editturn', 'pencil', '编辑并重新发送', i) : '') +
@@ -971,66 +978,59 @@ function inspector() {
     '<span class="grow">权限模式</span>' +
     btn('permissionpick', esc(permissionNames[effective.mode] || '询问') + icon('chevron-down'), 'permission-picker' + (effective.mode === 'full' ? ' full-access' : ''), '', '切换当前会话的权限模式') + '</div>'
   const pending = data.pending.find((x) => x.session === id)
-  $('#inspector').innerHTML =
-    '<div class="bar"><span class="grow">' +
-    esc(mode === 'chat' ? (draft ? '新会话' : '会话检查器') : mode === 'flows' ? '工作流详情' : mode === 'skills' ? '技能详情' : mode === 'search' ? '会话搜索' : '服务器详情') +
-    '</span>' +
-    ib('right', 'panel-right', '收起检查器') +
+  const tabsHtml = [['overview','概览'],['files','文件'],['changes','变更'],['artifacts','产物'],['terminal','终端']]
+    .map(([key, title]) => btn('panel', title, 'ins-tab' + (panelMode === key ? ' active' : ''), key)).join('')
+  const connectors = (data.catalog?.mcp || []).filter((m) => m.enabled !== false)
+  const builtinWeb = (data.extensions || []).filter((e) => e.builtin && e.enabled !== false)
+  const recentArts = (s.messages || []).filter((m) => m.artifact).slice(-4).reverse()
+  const delBranches = (data.sessions || []).filter((x) => x.parent && !x.deletedAt && (x.rootId || x.parent) === (s.rootId || s.id) && x.id !== s.id)
+  const hasGit = !!(gitInfo.current || s.worktree)
+  const overviewHtml =
+    '<div class="ov-group">' + permission + '</div>' +
+    (connectors.length || builtinWeb.length
+      ? '<div class="ov-group"><h3>' + icon('plug') + '连接器</h3>' +
+        builtinWeb.map((e) => '<div class="ov-row"><span class="ov-ico">' + icon('globe') + '</span><span class="grow">' + esc(e.name || e.id) + '</span><b class="dot ok"></b></div>').join('') +
+        connectors.map((m) => '<div class="ov-row"><span class="ov-ico">' + icon('server') + '</span><span class="grow ellipsis">' + esc(m.name) + '</span><b class="dot ' + (m.status === 'available' ? 'ok' : m.status === 'failed' ? 'err' : 'idle') + '"></b>' + ib('mcp', 'settings-2', '查看详情', '', 'ov-act') + '</div>').join('') +
+        '</div>'
+      : '') +
+    '<div class="ov-group"><h3>' + icon('list-checks') + '<span class="grow">执行计划</span>' +
+      (plan.length ? '<span class="pct">' + n + ' / ' + plan.length + '</span>' + ib('plan', 'pencil', '编辑计划') : btn('plan', icon('plus') + '创建', 'empty-action')) + '</h3>' +
+      (plan.length
+        ? '<div class="track"><span style="width:' + (n / plan.length) * 100 + '%"></span></div>' +
+          plan.map((p, i) => btn('step', icon(symbol[p.status]) + '<span>' + esc(p.title) + '</span>', 'step ' + p.status, i, label[p.status] + ' · 点击切换状态')).join('')
+        : '<p class="empty-note">暂无计划</p>') +
+      (s.planApproval?.state === 'awaiting'
+        ? '<div class="approval"><b>计划待批准</b><div class="row">' + btn('rejectplan', '拒绝', 'outline', s.planApproval.approvalId) + btn('approveplan', '批准并执行', 'primary', s.planApproval.approvalId) + '</div></div>'
+        : '') +
     '</div>' +
-    (mode === 'chat' ? permission + (draft ? '' :
-      '<div class="inspector-tabs">' +
-      [['overview','概览'],['files','文件'],['changes','变更'],['artifacts','产物'],['terminal','终端']]
-        .map(([key, title]) => btn('panel', title, panelMode === key ? 'active' : '', key)).join('') + '</div>') : '') +
-    (mode === 'chat' && draft ? '<p class="draft-permission-note">' + esc(permissionDescriptions[effective.mode]) + '</p>'
-      : mode === 'chat' && panelMode !== 'overview' ? '<div class="section panel-content"></div>'
-      : mode === 'skills' || mode === 'mcp'
-      ? resourcePanel()
-      : mode === 'search'
-        ? '<div class="section"><h3>' +
-          icon('search') +
-          '本地会话搜索</h3><p class="hint">按标题、用户与助手正文做子串匹配；不检索工具参数或密钥。点击结果跳回对应消息。</p>' +
-          btn('export', icon('download') + '导出当前会话', 'outline wide') +
-          '</div>'
-        : mode === 'flows'
-        ? flowPanel()
-        : '<div class="section overview-block"><h3>' +
-          icon('list-checks') + '<span class="grow">执行计划</span>' +
-          (plan.length
-            ? '<span class="pct">' + n + ' / ' + plan.length + '</span>' + ib('plan', 'pencil', '编辑计划')
-            : btn('plan', icon('plus') + '添加步骤', 'empty-action')) +
-          '</h3>' +
-          (plan.length
-            ? '<div class="track"><span style="width:' +
-              (n / plan.length) * 100 +
-              '%"></span></div>' +
-              plan
-                .map((p, i) =>
-                  btn(
-                    'step',
-                    icon(symbol[p.status]) + '<span>' + esc(p.title) + '</span>',
-                    'step ' + p.status,
-                    i,
-                    label[p.status] + ' · 点击切换状态',
-                  ),
-                )
-                .join('')
-            : '<p class="empty-note">暂无计划</p>') +
-          (s.planApproval?.state === 'awaiting'
-            ? '<div class="approval"><b>计划待批准</b><p>批准后按原权限执行；工具级审批仍然有效。</p><div class="row">' +
-              btn('rejectplan', '拒绝', 'outline', s.planApproval.approvalId) +
-              btn('approveplan', '批准并执行', 'primary', s.planApproval.approvalId) +
-              '</div></div>'
-            : '') +
-          '</div>' +
-          '<div class="section overview-block"><h3>' +
-          icon('network') + '子代理' +
-          (s.children.length ? '<span class="tag">' + s.children.length + '</span>' : '') +
-          '<span class="grow"></span>' +
-          (s.children.length ? ib('review', 'plus', '启动子代理')
-            : btn('review', icon('plus') + '启动', 'empty-action', '', '启动子代理')) +
-          '</h3>' +
-          (s.children.length ? childTree() : '<p class="empty-note">暂无运行中的子代理</p>') +
-          '</div>')
+    '<div class="ov-group"><h3>' + icon('network') + '<span class="grow">Agent</span>' +
+      (s.children.length || delBranches.length ? '<span class="tag">' + (s.children.length + delBranches.length) + '</span>' : '') +
+      ib('review', 'plus', '启动子代理') + '</h3>' +
+      (s.children.length ? childTree() : '') +
+      (delBranches.length
+        ? delBranches.map((b) => '<div class="ov-row ov-branch" data-a="switch" data-v="' + esc(b.id) + '"><span class="ov-ico">' + icon(b.worktree ? 'git-branch' : 'message-square') + '</span><span class="grow ellipsis">' + esc(b.title) + '</span><small>' + esc(b.worktree ? '独立' : '共享') + '</small></div>').join('')
+        : (!s.children.length ? '<p class="empty-note">暂无子代理或委派分支</p>' : '')) +
+    '</div>' +
+    (recentArts.length
+      ? '<div class="ov-group"><h3>' + icon('package') + '<span class="grow">最近产物</span>' + btn('panel', '查看更多', 'empty-action', 'artifacts') + '</h3>' +
+        recentArts.map((m) => '<div class="ov-row"><span class="ov-ico">' + icon(/image/.test(m.artifact.type || '') ? 'image' : 'file-code') + '</span><span class="grow ellipsis">' + esc(m.artifact.meta?.name || m.artifact.id) + '</span></div>').join('') + '</div>'
+      : '') +
+    (hasGit
+      ? '<div class="ov-group"><h3>' + icon('git-branch') + '<span class="grow">变更</span>' + btn('panel', '查看', 'empty-action', 'changes') + '</h3>' +
+        '<div class="ov-row"><span class="ov-ico">' + icon('git-branch') + '</span><span class="grow ellipsis">' + esc(s.worktree?.branch || gitInfo.current || '') + '</span>' + (s.worktree ? '<small>独立工作目录</small>' : '') + '</div></div>'
+      : '')
+  $('#inspector').innerHTML =
+    mode === 'chat'
+      ? '<div class="inspector-nav">' + (draft ? '<span class="grow"></span>' : tabsHtml + '<span class="grow"></span>') + ib('right', 'panel-right', '收起检查器') + '</div>' +
+        (draft
+          ? '<p class="draft-permission-note">' + esc(permissionDescriptions[effective.mode]) + '</p>' + permission
+          : panelMode === 'overview' ? '<div class="section overview">' + overviewHtml + '</div>' : '<div class="section panel-content"></div>')
+      : '<div class="bar"><span class="grow">' +
+        esc(mode === 'flows' ? '工作流详情' : mode === 'skills' ? '技能详情' : mode === 'search' ? '会话搜索' : '服务器详情') +
+        '</span>' + ib('right', 'panel-right', '收起检查器') + '</div>' +
+        (mode === 'skills' || mode === 'mcp' ? resourcePanel()
+          : mode === 'search' ? '<div class="section"><h3>' + icon('search') + '本地会话搜索</h3><p class="hint">按标题、用户与助手正文做子串匹配；不检索工具参数或密钥。</p>' + btn('export', icon('download') + '导出当前会话', 'outline wide') + '</div>'
+          : mode === 'flows' ? flowPanel() : '')
   if (mode !== 'flows')
     $('#inspector')
       .querySelectorAll('.step')
@@ -1069,7 +1069,7 @@ async function loadInspectorPanel() {
           '<div class="row">' + ib('fileback', 'arrow-left', '返回目录') + '<span class="ellipsis grow">' + esc(filePreview.path) + '</span>' + ib('downloadfile', 'download', '下载此文件', filePreview.path) + '</div>' +
           (filePreview.image ? '<div class="file-image-wrap"><img class="file-image" src="' + filePreview.image + '" alt="' + esc(filePreview.path) + '"></div>' + '<p class="hint">' + esc(filePreview.mime) + ' · ' + filePreview.size + ' bytes</p>' : filePreview.binary ? '<p class="hint">二进制文件 · ' + esc(filePreview.mime) + ' · ' + filePreview.size + ' bytes</p>' : '<pre class="output file-preview">' + esc(filePreview.content) + '</pre>') +
           (filePreview.truncated ? '<p class="hint">内容已截断</p>' : '') +
-          ib('attachref', 'paperclip', '插入文件引用到草稿', filePreview.path, 'outline wide')
+          ib('attachref', 'paperclip', '添加到对话（作为附件）', filePreview.path, 'outline wide')
       } else {
         if (!fileItems) {
           const scope = fileScope(), targetPath = filePath
@@ -2092,6 +2092,8 @@ function render() {
   $('#messages').innerHTML = thread()
   $('#chapters').innerHTML = draft ? '' : chapterBar()
   renderRevision()
+  renderAttachments()
+  attFetchMessageMeta()
   feed.dataset.detail = detailLevel
   updateActivity()
   renderLive()
@@ -2255,6 +2257,7 @@ setInterval(() => {
   if (head && actLayout.live) head.textContent = groupHead(actLayout.live)
 }, 1000)
 const events = new EventSource('/events')
+attInit()
 let flushFrame = 0
 const dirty = new Map()
 function flushDeltas() {
@@ -2727,11 +2730,14 @@ async function send(text, action = 'prompt') {
     if (edit.sending) return
     if (action !== 'prompt' || data.busy.includes(id)) return toast('请等待当前任务结束后再重新发送')
     if (input.value !== text) return toast('请先完成或取消当前编辑')
+    const attachments = attReadyIds()
+    if (!attachments) return
     const source = id
     edit.sending = true
     try {
-      await api('edit_message', { messageId: edit.messageId, text })
+      await api('edit_message', { messageId: edit.messageId, text, attachments })
       revisions.delete(source)
+      attClearSent(source)
       if (id !== source) {
         if (drafts.get(source) === text) drafts.set(source, edit.previous)
         return
@@ -2749,11 +2755,13 @@ async function send(text, action = 'prompt') {
   }
   if (draft) {
     if (creating) return
+    const attachments = attReadyIds()
+    if (!attachments) return
     const submitted = draft
     creating = true
     saveDraft()
     try {
-      const result = await api('create_and_prompt', { ...draft, environmentId: draft.environment || 'local', text: text.trim() })
+      const result = await api('create_and_prompt', { ...draft, attachments, environmentId: draft.environment || 'local', text: text.trim() })
       const stored = localStorage.wyrmDraft
       if (stored && JSON.parse(stored).draftId === submitted.draftId) localStorage.removeItem('wyrmDraft')
       if (draft !== submitted) return
@@ -2777,7 +2785,15 @@ async function send(text, action = 'prompt') {
   }
   sticky = true
   const sentFrom = id
-  await api(action, { text })
+  let attachments = []
+  if (action !== 'steer') {
+    attachments = attReadyIds()
+    if (!attachments) return
+  } else if (attList().length) {
+    toast('运行中插入的指令暂不支持附件，附件保留待本轮结束后发送')
+  }
+  await api(action, attachments.length ? { text, attachments } : { text })
+  if (attachments.length) attClearSent(sentFrom)
   if (sentFrom !== id || input.value !== text) return
   input.value = ''
   input.style.height = ''
@@ -3004,9 +3020,43 @@ document.onclick = async (e) => {
       break
     }
     case 'attachref':
-      input.value += (input.value ? '\n' : '') + '@' + v
+      // 文件管理器「添加到对话」：读工作区文件内容创建附件引用（source: workspace）。
+      await attAddWorkspaceFile(v, filePreview)
       input.focus()
       break
+    case 'attpick':
+      attPickFiles()
+      break
+    case 'attremove':
+      attRemove(v)
+      break
+    case 'attretry':
+      await attRetry(v)
+      break
+    case 'attexpand':
+      attExpanded = !attExpanded
+      renderAttachments()
+      break
+    case 'attpreview':
+      await attPreview(v)
+      break
+    case 'attdownload':
+      await attDownload(v)
+      break
+    case 'attachart': {
+      const art =
+        typeof v === 'string' && v.startsWith('art:')
+          ? panelArtifacts[Number(v.slice(4))]
+          : v === 'node'
+            ? (history || s.lastRun)?.nodes.find((n) => n.id === nodeId)?.artifact
+            : typeof v === 'string' && v.startsWith('tl-')
+              ? (currentRun() || s.lastRun)?.nodes.find((n) => n.id === v.slice(3))?.artifact
+              : m.artifact
+      if (!art) throw Error('产物不可用')
+      await attAddArtifact(art)
+      toast('产物已加入待发送附件')
+      break
+    }
     case 'diffcomment': {
       const sel = window.getSelection()
       const selected = sel?.toString() || ''
@@ -3079,6 +3129,39 @@ document.onclick = async (e) => {
       const target = targetSession(b.dataset.target || v)
       await switchTo(await api('fork', { id: target.id, mode: v }))
       closeMenu()
+      break
+    }
+    case 'advbranch': {
+      const target = targetSession(b.dataset.target || v)
+      closeMenu()
+      const hasGit = !!(gitInfo.current || target.worktree)
+      const envs = data.environments || []
+      const wsOpts = [['shared', '共享当前工作目录'], ...(hasGit ? [['worktree', '创建独立 Worktree'], ['existing-worktree', '使用已有 Worktree']] : []), ['directory', '选择其他工作目录']]
+      show('创建分支',
+        '<div class="form-grid">' +
+        '<label>分支名称<input name="title" placeholder="' + esc(target.title) + ' 的分支"></label>' +
+        '<label>对话上下文<select name="mode"><option value="full">继承当前对话</option><option value="blank">空白对话</option></select></label>' +
+        '<label>工作目录<select name="wsmode">' + wsOpts.map(([k, t]) => '<option value="' + k + '"' + (k === 'worktree' && hasGit ? ' selected' : '') + '>' + t + '</option>').join('') + '</select></label>' +
+        (hasGit ? '<label>代码起点<select name="base"><option value="HEAD">当前 HEAD</option><option value="uncommitted">包含当前未提交修改</option></select></label>' +
+          '<label>Git 分支名<input name="branchName" placeholder="留空自动命名"></label>' : '<p class="hint">非 Git 项目：无法使用 Git 隔离选项。</p>') +
+        '<label>运行环境<select name="environmentId"><option value="inherit">继承（' + esc(envName(envIdOf(target))) + '）</option>' + envs.filter((e) => e.id !== 'local').map((e) => '<option value="' + esc(e.id) + '">' + esc(e.name) + '</option>').join('') + '</select></label>' +
+        '<label>权限<select name="permission"><option value="inherit">继承</option><option value="read">只读</option><option value="ask">询问</option><option value="plan">计划</option><option value="full">完全访问</option></select></label>' +
+        '<label class="check"><input type="checkbox" name="start"> 创建后立即执行任务</label>' +
+        '<label>任务（立即执行时）<textarea name="task" rows="2" placeholder="描述要独立完成的工作"></textarea></label>' +
+        '</div>',
+        '创建分支', async (f) => {
+          const ws = { mode: f.wsmode || 'shared' }
+          if (f.base === 'uncommitted') { ws.base = 'HEAD'; ws.includeUncommitted = true; ws.includeUntracked = true }
+          else if (f.base) ws.base = f.base
+          if (f.branchName) ws.branchName = f.branchName
+          const r = await api('create_branch_advanced', {
+            id: target.id, mode: f.mode || 'full', title: f.title || undefined,
+            workspace: ws, environmentId: f.environmentId || 'inherit',
+            permission: f.permission || 'inherit', start: f.start === 'on', task: f.task || undefined,
+          })
+          await switchTo(r.sessionId)
+          toast('分支已创建' + (r.isolated ? '（独立工作目录）' : ''))
+        })
       break
     }
     case 'copysessionid':
@@ -4231,6 +4314,7 @@ document.onclick = async (e) => {
       break
     case 'plus':
       openMenu([
+        { label: '添加附件…', icon: 'paperclip', action: 'attpick' },
         { label: '读取工作区文件', icon: 'file-text', action: 'insert', value: '/read ' },
         { label: '分析项目', icon: 'folder-search', action: 'insert', value: '/scan' },
         { label: '添加文件夹…', icon: 'folder-plus', action: 'addcwd' },
