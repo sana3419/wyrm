@@ -4314,6 +4314,8 @@ document.onclick = async (e) => {
       // 直接向服务端重读权威状态（providers 与 models），避免旧恢复值覆盖刚保存的新状态。
       if (restoreAutoSeq.get(restoreKey) !== rseq) {
         await reloadState().catch(() => {})
+        refreshModelControl()
+        if (modal.open && settingsCategory === 'models' && settingsEditingProvider === null && !envEditing) renderSettingsPanel()
         break
       }
       const idx = (data.providers || []).findIndex((x) => x.id === pid)
@@ -4460,14 +4462,28 @@ document.onclick = async (e) => {
               providerDraftModels = providerDraftModels.map((m) => {
                 const sm = serverById.get(m.id)
                 if (!sm) return m
-                const merged = { ...sm }
-                for (const k of m.manualFields || []) if (m[k] !== undefined) merged[k] = m[k]
+                // 以草稿为底保留用户内容（manualFields、samplingParams、用户清空的字段等）；
+                // 仅对非手动字段用服务端最新自动识别值覆盖，并把手动字段的来源标记为 user。
+                const manual = new Set(m.manualFields || [])
+                const merged = { ...m }
+                for (const [k, v] of Object.entries(sm)) {
+                  if (k === 'manualFields' || k === 'samplingParams') continue
+                  if (!manual.has(k)) merged[k] = v
+                }
+                if (sm.capabilitySources) {
+                  const src = { ...sm.capabilitySources }
+                  for (const k of manual) if (k in src) src[k] = 'user'
+                  merged.capabilitySources = src
+                }
+                if (m.manualFields !== undefined) merged.manualFields = m.manualFields
+                if (m.samplingParams !== undefined) merged.samplingParams = m.samplingParams
                 return merged
               })
               renderProviderModelArea()
             }
-          } else if (modal.open && settingsCategory === 'models' && !envEditing) {
+          } else if (settingsEditingProvider === null && modal.open && settingsCategory === 'models' && !envEditing) {
             // 保存等待期间用户已返回供应商列表：重绘列表以展示服务端最新状态。
+            // （新建供应商 '__new__' 或切到其他供应商时不重绘，避免清掉未保存的表单/草稿。）
             renderSettingsPanel()
           }
         } catch {}
