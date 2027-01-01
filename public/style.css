@@ -220,17 +220,7 @@ svg.swimming-wyrm {
   overflow: visible;
   pointer-events: none;
 }
-svg.brand-wyrm { overflow: visible; }
-/* CSS-driven swim so the W animates even where rAF is paused (background tabs /
-   embedded preview). The body wiggle from rAF path-morph layers on top when visible. */
-@keyframes wyrm-swim {
-  0%, 100% { transform: translateY(0) rotate(0deg) skewX(0deg); }
-  25% { transform: translateY(-1.6px) rotate(-2.5deg) skewX(-2deg); }
-  50% { transform: translateY(0.4px) rotate(0.5deg) skewX(1deg); }
-  75% { transform: translateY(1.6px) rotate(2.5deg) skewX(2deg); }
-}
-svg.brand-wyrm { animation: wyrm-swim 2.4s ease-in-out infinite; transform-origin: 50% 60%; }
-svg.swimming-wyrm { animation: wyrm-swim 1.7s ease-in-out infinite; transform-origin: 50% 60%; }
+svg.brand-wyrm { overflow: visible; transform-origin: 50% 60%; }
 .brand .icon {
   margin-left: auto;
 }

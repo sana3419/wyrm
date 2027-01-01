@@ -2098,20 +2098,7 @@ const poses = Array.from({ length: 48 }, (_, frame) => {
     return (x + dx).toFixed(1) + ' ' + (y + dy).toFixed(1)
   })
 })
-// The brand W swims continuously whenever the workbench is visible, independent
-// of run state, so the little dragon is always alive (not only during a reply).
-function brandTick(now) {
-  requestAnimationFrame(brandTick)
-  if (document.hidden || document.documentElement.classList.contains('reduce-motion')) return
-  const pose = Math.floor(((now / 2200) % 1) * poses.length)
-  for (const svg of document.querySelectorAll('svg.brand-wyrm')) {
-    if (svg.dataset.pose !== String(pose)) {
-      svg.firstChild.setAttribute('d', poses[pose])
-      svg.dataset.pose = String(pose)
-    }
-  }
-}
-requestAnimationFrame(brandTick)
+// The reply indicator keeps its own swim animation; the persistent brand mark stays static.
 let swimFrame = 0, swimPhase = 0, swimTime = 0, lastPose = -1, swimPeriod = 1730
 function swim(now) {
   swimFrame = 0
