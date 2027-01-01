@@ -145,6 +145,7 @@ const REQUIRED_ACTIONS = [
 ]
 let compatWarned = false, recoveryShown = false, modelsRefreshSeq = 0, providersRefreshSeq = 0, snapshotSeq = 0, stateReloadSeq = 0
 const restoreAutoSeq = new Map() // providerId → 最近一次恢复自动识别序号
+let providersDataSeq = 0 // data.providers 被外部快照/重载更新的版本号
 // 已提交永久删除的会话 id：删除请求在途/刚完成时 SSE 可能先触发切走，禁止把其输入写回 drafts。
 const purgedSessions = new Set()
 function checkServerCompat(payload) {
@@ -320,9 +321,9 @@ function loadDraft() {
   return newDraft()
 }
 function saveDraft() {
-  if (!draft) return
+  if (!draft) return true
   draft.text = input.value
-  try { localStorage.wyrmDraft = JSON.stringify(draft) } catch { /* 超配额：保留内存草稿，避免阻塞界面 */ }
+  try { localStorage.wyrmDraft = JSON.stringify(draft); return true } catch { return false } // 超配额：调用方决定是否中止切换
 }
 // Unsent drafts are stashed for recovery so "new session" can always start blank
 // without losing the previous draft's text.
@@ -430,8 +431,13 @@ function closePanels() {
 function adoptSession(next, { keepBrowse = false } = {}) {
   closeMenu()
   closeContextPopover()
-  if (draft) saveDraft()
-  else if (purgedSessions.has(id)) purgedSessions.delete(id) // 永久删除的会话：丢弃其输入，不写回 drafts
+  if (draft) {
+    if (!saveDraft()) {
+      // 本地存储已满：草稿快照写不进去，切换会丢失最新内容，因此中止切换并保留当前草稿。
+      toast('本地存储空间不足，未能保存当前草稿；已取消切换')
+      return false
+    }
+  } else if (purgedSessions.has(id)) purgedSessions.delete(id) // 永久删除的会话：丢弃其输入，不写回 drafts
   else drafts.set(id, input.value)
   draft = null
   if (drafts.size > 100) {
@@ -494,11 +500,12 @@ function adoptSession(next, { keepBrowse = false } = {}) {
   input.value = drafts.get(id) || ''
   input.style.height = ''
   suggest()
+  return true
 }
 async function switchTo(next, options) {
   if (next === 'draft' || !next) return startDraft(undefined, false, null, options)
   if (!data.sessions.some((x) => x.id === next)) await reloadState()
-  adoptSession(next, options)
+  if (!adoptSession(next, options)) return
   modal.close()
   closePanels()
   render()
@@ -2125,7 +2132,7 @@ function render() {
   }
   if (!draft && s.archivedAt && !showArchived) {
     const next = sidebarSorted(data.sessions.filter((x) => !x.archivedAt && !x.deletedAt))[0]
-    if (next) adoptSession(next.id, { keepBrowse: true })
+    if (next) { if (!adoptSession(next.id, { keepBrowse: true })) return }
     else {
       startDraft(undefined, false, null, { keepBrowse: true })
       return
@@ -2415,6 +2422,7 @@ function patch({ type, sessionId, payload: p }) {
     fetch('/state').then((r) => r.json()).then((j) => {
       if (pseq !== providersRefreshSeq || !j.payload?.providers) return
       data.providers = j.payload.providers
+      providersDataSeq++
       if (mseq === modelsRefreshSeq) data.models = j.payload.models
       if (modal.open && modal.classList.contains('settings-modal') && settingsCategory === 'models') {
         if (settingsEditingProvider === null && !providerEditingModel) renderSettingsPanel()
@@ -2565,7 +2573,7 @@ function patch({ type, sessionId, payload: p }) {
       if (Object.keys(p).every((key) => ['readRevision','pinnedAt','pinOrder','sectionId'].includes(key))) { sidebar(); return }
       if (target.archivedAt && !showArchived) {
         const next = sidebarSorted(data.sessions.filter((x) => !x.archivedAt && !x.deletedAt))[0]
-        if (next) adoptSession(next.id, { keepBrowse: true })
+        if (next && !adoptSession(next.id, { keepBrowse: true })) return
       }
       render()
     } else sidebar()
@@ -2661,6 +2669,7 @@ events.onmessage = (e) => {
   modelsRefreshSeq++
   providersRefreshSeq++
   snapshotSeq++
+  providersDataSeq++
   data = event.payload
   notifyApprovals()
   if (activeMailbox) void updateContacts(activeMailbox)
@@ -4370,14 +4379,23 @@ document.onclick = async (e) => {
       const restoreKey = pid + '/' + mid
       const rseq = (restoreAutoSeq.get(restoreKey) || 0) + 1
       restoreAutoSeq.set(restoreKey, rseq)
+      const pvAtStart = providersDataSeq
       const updated = await api('model_restore_auto', { providerId: pid, modelId: mid })
       const freshModel = updated?.models?.find((m) => m.id === mid)
-      // 该响应已过期（被更新的同模型恢复/保存供应商/保存模型详情取代）：不回写任何本地状态，
-      // 直接向服务端重读权威状态（providers 与 models），避免旧恢复值覆盖刚保存的新状态。
-      if (restoreAutoSeq.get(restoreKey) !== rseq) {
-        await reloadState().catch(() => {})
+      // 该响应已过期（被更新的同模型恢复/保存取代，或等待期间已有外部供应商快照/映射刷新）：
+      // 不回写旧视图，改为重读服务端权威状态；仍在编辑该供应商时把最新模型并入草稿并重绘。
+      if (restoreAutoSeq.get(restoreKey) !== rseq || providersDataSeq !== pvAtStart) {
+        const fresh = await reloadState().catch(() => null)
         refreshModelControl()
-        if (modal.open && modal.classList.contains('settings-modal') && settingsCategory === 'models' && settingsEditingProvider === null && !envEditing) renderSettingsPanel()
+        if (modal.open && modal.classList.contains('settings-modal') && settingsCategory === 'models') {
+          if (settingsEditingProvider === pid) {
+            const sp = (fresh?.providers || data.providers || []).find((x) => x.id === pid)
+            if (sp) {
+              mergeServerModelsIntoDraft(sp.models || [])
+              renderProviderModelArea(providerModelEditorDirty ? providerModelEditorBaseline : null)
+            }
+          } else if (settingsEditingProvider === null && !envEditing) renderSettingsPanel()
+        }
         break
       }
       const idx = (data.providers || []).findIndex((x) => x.id === pid)
@@ -4398,7 +4416,12 @@ document.onclick = async (e) => {
         const di = providerDraftModels.findIndex((m) => m.id === mid)
         // 只合并被恢复的模型且仅当它仍在草稿列表（等待期间被移除的不复活）；
         // 其他模型的草稿编辑与编辑表单输入不受影响。
-        if (freshModel && di >= 0) providerDraftModels[di] = { ...freshModel }
+        if (freshModel && di >= 0) {
+          // 服务端视图只带 hasSamplingParams、不带 samplingParams：保留草稿里未提交的采样参数修改。
+          const prev = providerDraftModels[di]
+          const { hasSamplingParams, ...serverModel } = freshModel
+          providerDraftModels[di] = { ...serverModel, ...(prev.samplingParams !== undefined ? { samplingParams: prev.samplingParams } : {}) }
+        }
         // 统一走区域重绘：行标签/提示同步刷新并保留 details/焦点；用户有未保存输入时
         // 按编辑器最近渲染基线只保留已改动控件，其余自动字段采用恢复后的新值。
         renderProviderModelArea(providerModelEditorDirty ? providerModelEditorBaseline : null)
