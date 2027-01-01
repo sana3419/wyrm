@@ -71,8 +71,9 @@ function attSamePendingContent(x, probe) {
   if (x.source !== probe.source) return false
   if (probe.source === 'local' || probe.source === 'clipboard')
     return x.name === probe.name && x.size === probe.size && x.mimeType === probe.mimeType
-  // workspace / artifact 条目在上传完成前没有真实内容可比较，按同名同源保守匹配。
-  return x.name === probe.name
+  // workspace 按同一原始路径视为同一文件；artifact 与不同路径的 workspace 条目在上传完成前
+  // 无法确认内容相同，不猜测——服务端墓碑+再次添加复活已能兜住并发去重的竞态。
+  return probe.source === 'workspace' && !!probe.originalPath && x.originalPath === probe.originalPath && x.name === probe.name
 }
 function attReferencedElsewhere(aid, exceptUid, probe = null) {
   return attPendingLists().some((list) => list.some((x) => x && x.uid !== exceptUid && (x.id === aid || attSamePendingContent(x, probe))))
@@ -87,6 +88,8 @@ function attPatchStoredDraft(uid, patch) {
     delete entry.progress
     return true
   }
+  // 上传途中切回草稿：loadDraft 已生成新的内存草稿对象，直接改当前草稿里的同 uid 条目。
+  if (draft && apply(draft.attachments)) return true
   let patched = false
   try {
     const stored = JSON.parse(localStorage.wyrmDraft || 'null')
@@ -116,11 +119,11 @@ function attSanitizeDraft(list) {
   }
   return list
 }
-// target 是否仍是当前活跃的待发送列表（切会话/切草稿后旧数组引用仍在，但已不是活跃列表）。
-function attListIsActive(target) {
-  if (!target) return false
-  if (draft) return target === draft.attachments
-  return !!id && id !== 'draft' && attPending.get(id) === target
+// target 是否已脱离当前草稿：只有草稿列表会在切换/新建草稿后被替换（draft 为 null 或换成
+// 新草稿对象）；会话的待发送列表存在 attPending 里，切会话后仍有效，应继续就地更新。
+function attTargetDetached(target, fromDraft) {
+  if (!fromDraft) return false
+  return !draft || draft.attachments !== target
 }
 // 上传途中用户已移除条目：服务端刚落盘的对象没有引用，主动解除，避免孤儿存储。
 function attDropOrphan(aid, entry) {
@@ -130,6 +133,7 @@ async function attAddFiles(files, source = 'local') {
   const list = [...(files || [])].filter((f) => f && (f.size || f.name))
   if (!list.length || !s) return
   const target = attList()
+  const fromDraft = !!draft
   const envId = draft ? draft.environment || 'local' : envIdOf(s)
   for (const file of list) {
     if (file.size > ATT_MAX_BYTES) {
@@ -171,8 +175,9 @@ async function attAddFiles(files, source = 'local') {
       })
       // 用户可能在上传期间已点 × 移除（回收孤儿）或切走草稿（写回持久化快照）。
       const patch = { id: meta.id, name: meta.name, mimeType: meta.mimeType, size: meta.size, source: meta.source, status: 'ready' }
-      if (!attListIsActive(target) || !target.includes(entry)) {
-        if (!attPatchStoredDraft(entry.uid, patch)) attDropOrphan(meta.id, entry)
+      if (attTargetDetached(target, fromDraft) || !target.includes(entry)) {
+        if (attPatchStoredDraft(entry.uid, patch)) attRefresh()
+        else attDropOrphan(meta.id, entry)
         continue
       }
       Object.assign(entry, patch)
@@ -182,7 +187,7 @@ async function attAddFiles(files, source = 'local') {
       entry.status = 'error'
       entry.error = error.message || '添加失败'
       entry.retry = { kind: 'file', file }
-      if (!attListIsActive(target) || !target.includes(entry)) attPatchStoredDraft(entry.uid, { status: 'error', error: entry.error })
+      if (attTargetDetached(target, fromDraft) || !target.includes(entry)) { if (attPatchStoredDraft(entry.uid, { status: 'error', error: entry.error })) attRefresh() }
     }
     attRefresh()
   }
@@ -191,6 +196,7 @@ async function attAddFiles(files, source = 'local') {
 async function attAddWorkspaceFile(path, filePreviewHint = null) {
   if (!s || !path) return
   const target = attList()
+  const fromDraft = !!draft
   const envId = envIdOf(s)
   const entry = {
     uid: crypto.randomUUID(),
@@ -214,8 +220,9 @@ async function attAddWorkspaceFile(path, filePreviewHint = null) {
       environmentId: envId,
     })
     const patch = { id: meta.id, name: meta.name, mimeType: meta.mimeType, size: meta.size, status: 'ready' }
-    if (!attListIsActive(target) || !target.includes(entry)) {
-      if (!attPatchStoredDraft(entry.uid, patch)) attDropOrphan(meta.id, entry)
+    if (attTargetDetached(target, fromDraft) || !target.includes(entry)) {
+      if (attPatchStoredDraft(entry.uid, patch)) attRefresh()
+      else attDropOrphan(meta.id, entry)
       return
     }
     Object.assign(entry, patch)
@@ -227,7 +234,7 @@ async function attAddWorkspaceFile(path, filePreviewHint = null) {
     entry.status = 'error'
     entry.error = error.message || '读取工作区文件失败'
     entry.retry = { kind: 'workspace', path }
-    if (!attListIsActive(target) || !target.includes(entry)) attPatchStoredDraft(entry.uid, { status: 'error', error: entry.error })
+    if (attTargetDetached(target, fromDraft) || !target.includes(entry)) { if (attPatchStoredDraft(entry.uid, { status: 'error', error: entry.error })) attRefresh() }
   }
   attRefresh()
 }
@@ -235,6 +242,7 @@ async function attAddWorkspaceFile(path, filePreviewHint = null) {
 async function attAddArtifact(art) {
   if (!art) return toast('产物不可用')
   const target = attList()
+  const fromDraft = !!draft
   const envId = envIdOf(s)
   const name = art.meta?.name || (typeof artifactName === 'function' ? artifactName(art) : art.type) || '产物'
   const entry = { uid: crypto.randomUUID(), name, mimeType: 'application/octet-stream', size: 0, source: 'artifact', status: 'uploading' }
@@ -257,8 +265,9 @@ async function attAddArtifact(art) {
     }
     const meta = await api('attachment_add', { name, mimeType: mime, data, source: 'artifact', environmentId: envId })
     const patch = { id: meta.id, name: meta.name, mimeType: meta.mimeType, size: meta.size, status: 'ready' }
-    if (!attListIsActive(target) || !target.includes(entry)) {
-      if (!attPatchStoredDraft(entry.uid, patch)) attDropOrphan(meta.id, entry)
+    if (attTargetDetached(target, fromDraft) || !target.includes(entry)) {
+      if (attPatchStoredDraft(entry.uid, patch)) attRefresh()
+      else attDropOrphan(meta.id, entry)
       return
     }
     Object.assign(entry, patch)
@@ -267,14 +276,14 @@ async function attAddArtifact(art) {
     entry.status = 'error'
     entry.error = error.message || '添加产物失败'
     entry.retry = { kind: 'artifact', art }
-    if (!attListIsActive(target) || !target.includes(entry)) attPatchStoredDraft(entry.uid, { status: 'error', error: entry.error })
+    if (attTargetDetached(target, fromDraft) || !target.includes(entry)) { if (attPatchStoredDraft(entry.uid, { status: 'error', error: entry.error })) attRefresh() }
   }
   attRefresh()
 }
 async function attRetry(uid) {
   const target = attList()
   const entry = target.find((x) => x.uid === uid)
-  if (!entry?.retry) return
+  if (!entry?.retry) return toast('该附件已无法重试（页面刷新或切换后原文件信息已丢失），请移除后重新添加')
   const retry = entry.retry
   target.splice(target.indexOf(entry), 1)
   attRefresh()
@@ -329,7 +338,7 @@ function attChipHtml(a) {
   return (
     '<div class="att-chip' + (failed ? ' failed' : '') + (busy ? ' busy' : '') + '" data-uid="' + esc(a.uid) + '">' +
     (click
-      ? '<button type="button" class="att-body" data-a="' + click + '" data-v="' + esc(a.uid) + '" title="' + esc(failed ? '点击重试：' + (a.error || '') : a.name) + '">'
+      ? '<button type="button" class="att-body" data-a="' + click + '" data-v="' + esc(a.uid) + '" title="' + esc(failed ? (a.retry ? '点击重试：' : '') + (a.error || '') : a.name) + '">'
       : '<span class="att-body">') +
     inner +
     '<span class="att-info"><b class="att-name">' + esc(a.name) + '</b><small>' + status + '</small></span>' +

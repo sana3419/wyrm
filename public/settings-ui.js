@@ -486,6 +486,7 @@ function providerEditForm(id) {
     '<footer class="row settings-footer provider-actions">' + btn('fetchprovider', '获取模型列表', 'outline') + btn('testprovider', '测试连接', 'outline') + btn('saveprovider', '保存供应商', 'primary') + '</footer>'
 }
 async function reloadSettingsData() {
+  modelsRefreshSeq++
   data = (await (await fetch('/state')).json()).payload
 }
 const modelDefaultQueue = new Map() // purpose → 串行链：同一 purpose 的提交按序执行，成功/失败不交错
@@ -512,12 +513,18 @@ document.addEventListener('change', (event) => {
       settingsInitial = JSON.stringify(settingsFields())
     } catch (error) {
       // 同 purpose 已串行：回读服务端为准，避免把更早一次成功提交回滚成旧值。
+      // 只合并本 purpose，且若后面还有排队提交则不回写控件（避免闪回旧值）。
       try {
         const fresh = (await (await fetch('/state')).json()).payload
-        if (fresh?.settings?.modelDefaults) data.settings.modelDefaults = fresh.settings.modelDefaults
-        if (fresh?.settings?.defaultModel != null) data.settings.defaultModel = fresh.settings.defaultModel
-        const el = modal.querySelector('select[data-model-purpose="' + CSS.escape(purpose) + '"]')
-        if (el) el.value = data.settings?.modelDefaults?.[purpose] || ''
+        if (fresh?.settings?.modelDefaults) {
+          if (!data.settings.modelDefaults) data.settings.modelDefaults = {}
+          data.settings.modelDefaults[purpose] = fresh.settings.modelDefaults[purpose] || ''
+        }
+        if (purpose === 'chat' && fresh?.settings?.defaultModel != null) data.settings.defaultModel = fresh.settings.defaultModel
+        if (modelDefaultQueue.get(purpose) === current) {
+          const el = modal.querySelector('select[data-model-purpose="' + CSS.escape(purpose) + '"]')
+          if (el) el.value = data.settings?.modelDefaults?.[purpose] || ''
+        }
       } catch {}
       toast('用途默认模型保存失败：' + error.message)
     }

@@ -384,6 +384,9 @@ function adoptSession(next, { keepBrowse = false } = {}) {
   refreshContext(next)
   terminalId = ''
   restoreFileView(next)
+  // 视图已按目标会话恢复：把当前文件归属键记为已检查，避免随后的 inspector()
+  // 因跨工作区切换（旧 inspectedScope 仍是上一会话）把刚恢复的列表清空。
+  inspectedScope = fileViewScope()
   if (panelMode !== 'terminal' && terminalMax) { terminalMax = false; applyTerminalMax() }
   panelArtifacts = []
   sticky = true
@@ -2292,7 +2295,13 @@ function patch({ type, sessionId, payload: p }) {
   if (type === 'providers_updated' && p?.mappingChanged?.length) {
     const lines = p.mappingChanged.map((c) => (c.id || '') + ': ' + (c.from || '?') + ' → ' + (c.to || '?')).join('\n')
     show('模型映射已更新', '<p>以下模型的上游映射发生变化，能力已重新识别：</p><pre class="output">' + esc(lines) + '</pre>', '知道了', null)
-    modelsRefreshSeq++; fetch('/state').then((r) => r.json()).then((j) => { if (j.payload?.providers) { data.providers = j.payload.providers; data.models = j.payload.models; if (modal.open && settingsCategory === 'models') renderSettingsPanel() } })
+    const seq = ++modelsRefreshSeq
+    fetch('/state').then((r) => r.json()).then((j) => {
+      if (seq !== modelsRefreshSeq || !j.payload?.providers) return
+      data.providers = j.payload.providers
+      data.models = j.payload.models
+      if (modal.open && settingsCategory === 'models') renderSettingsPanel()
+    }).catch(() => {})
     return
   }
   const target = data?.sessions.find((x) => x.id === sessionId)
@@ -2516,6 +2525,7 @@ events.onmessage = (e) => {
   if (event.type === 'snapshot') terminalBuffers.clear()
   const previousId = id
   const currentChanged = event.sessionId === id
+  modelsRefreshSeq++
   data = event.payload
   notifyApprovals()
   if (activeMailbox) void updateContacts(activeMailbox)
@@ -2731,8 +2741,11 @@ async function send(text, action = 'prompt') {
       if (typedNow === text) {
         input.value = ''
         input.style.height = ''
-      } else input.value = typedNow
-      suggest()
+        suggest()
+      } else {
+        input.value = typedNow
+        input.oninput() // 重算高度并刷新补全
+      }
       render()
       input.focus()
       return
