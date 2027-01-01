@@ -362,6 +362,10 @@ export interface ExtensionContext {
 	hasUI: boolean;
 	/** Current working directory */
 	cwd: string;
+	/** Workbench session ID when the extension runs inside a workbench session. */
+	sessionId?: string;
+	/** Workbench runtime environment ID (defaults to local outside the workbench). */
+	environmentId?: string;
 	/** Session manager (read-only) */
 	sessionManager: ReadonlySessionManager;
 	/** Model registry for API key resolution */
@@ -2218,6 +2222,10 @@ export type SetLabelHandler = (entryId: string, label: string | undefined) => vo
  * Contains flag values (defaults set during registration, CLI values set after).
  */
 export interface ExtensionRuntimeState {
+	/** Workbench session identity, when hosted inside a workbench session. */
+	sessionId?: string;
+	/** Workbench execution environment identity. */
+	environmentId?: string;
 	flagValues: Map<string, boolean | string>;
 	/** Legacy provider-config registrations queued during extension loading, processed when runner binds. */
 	pendingProviderRegistrations: Array<{ name: string; config: ProviderConfig; extensionPath: string }>;

@@ -3873,6 +3873,8 @@ export class AgentSession {
         if (this._extensionRunner)
             return this._extensionRunner;
         const extensionsResult = this._resourceLoader.getExtensions();
+        extensionsResult.runtime.sessionId = this.runtime.options.sessionId || this.sessionId;
+        extensionsResult.runtime.environmentId = this.runtime.options.environmentId || 'local';
         this._extensionRunner = new ExtensionRunner(extensionsResult.extensions, extensionsResult.runtime, this._cwd, this.sessionManager, new ModelRegistry(this._modelRuntime));
         if (this._extensionRunnerRef) {
             this._extensionRunnerRef.current = this._extensionRunner;

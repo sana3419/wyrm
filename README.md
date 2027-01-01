@@ -32,15 +32,16 @@ npm start
 
 ## Wyrm Flow
 
-当前为技术预览：核心引擎、工作流数据统一、Agent 发布/插件生命周期、用途默认模型与媒体预设已完成；媒体真实服务全类型适配与完整异步任务调度仍在专项整改。
+当前为技术预览：核心引擎、工作流数据统一、Agent 发布/插件生命周期、用途默认模型、媒体预设、异步任务状态机与运行时/依赖管理已完成；真实 ASR multipart、WSL 本地推理网络映射、旧 Bridge 的 `envMode=replace` 兼容与完整业务 UI 验收仍在整改。
 
 - 工作流目录与 Flow 画布共用 `workflows/` 单一数据源；旧 `flows/` 仅在启动时回填缺失项，不覆盖既有工作流。保存自动归档不可变版本，支持版本读取/恢复、JSON 导入导出与中断运行恢复。
 - 工作流目录「打开画布」进入原生宽画布：节点库拖放、端口连线、参数面板、验证/调试/运行/保存、撤销重做、缩放平移、自动布局。
 - 控制流：IF/Switch/Loop/ForEach/Parallel/子流程/人工确认；表达式 `{{input.x}}`/`{{nodes.id.outputs}}`/`{{loop.item}}` 受限解析。循环条件按每轮结果求值。
 - 模型节点复用 Host 已配置的对话模型并真实调用供应商接口；支持 chat/flow/title/summary 等用途默认，未配置模型时明确失败，不再返回模拟提示词。
-- 代码节点：Python/JS/Shell，结构化输入、日志分离；默认复用已有环境（只检测不安装）。
+- 代码节点：Python/JS/Shell，结构化输入、日志分离；默认复用已有环境（只检测不安装）。审批后可 prepare/install 隔离环境，Flow 代码节点按 envKey 自动 acquire/release 缓存租约。
+- 产物节点：将文本/结构化输出写入 Host 资源库，记录 runId/sourceNode，可经 resource_list/resource_read 追溯。
 - 人工节点：等待状态、工作流快照、运行参数和已完成结果落盘；支持 Host 重启后查询、继续审批与恢复，已完成节点不重复执行。
-- 媒体：图片/视频/语音/识别适配器与服务预设；正式模式缺配置/凭据返回 `MEDIA_NOT_CONFIGURED`，不会自动模拟，mock 仅显式开发启用。真实 ASR multipart、WSL 本地推理与完整视频任务生命周期尚未完成。
+- 媒体：图片/视频/语音/识别适配器与服务预设；正式模式缺配置/凭据返回 `MEDIA_NOT_CONFIGURED`，不会自动模拟，mock 仅显式开发启用。视频任务支持幂等提交、轮询、下载、取消、对账与重启恢复；真实 ASR multipart 与 WSL 本地推理网络映射尚未完成。
 - 插件：本地目录安装/启用/停用/回滚/卸载；备份位于 live 目录外，升级/回滚后能力始终唯一；工作流发布后可实际发现、描述并调用。在线索引预留。
 - 示例流程：`examples/flows/research-dedup.json`、`storyboard-media.json` 可导入。
 - Agent 经 `wyrm_manage` 编排：capability_search/flow_save/flow_debug/flow_run/flow_versions/flow_restore；恢复用 flow_run_get/flow_human_resolve/flow_resume。
@@ -50,7 +51,7 @@ npm start
 - 右栏切换会话权限（只读/询问/计划/完全访问）。Workspace、Host、Internal 三作用域独立；完全访问不自动授予 Host/管理权限。勿把服务暴露到公网。
 - `public/` 为界面源文件，修改后刷新即可；运行时在 `packages/*/src/`，修改后 `npm run build` 并重启（构建先写临时目录，全部编译成功再替换）。
 - `python3 scripts/package.py` 生成源码与品牌压缩包（含 Bridge 源码，不含会话/凭据/依赖/二进制）。
-- 测试：`npm run test:workbench`（隔离数据目录与临时 Git 仓库，不消耗真实模型额度）。
+- 测试：`npm run test:workbench`（隔离数据目录与临时 Git 仓库，不消耗真实模型额度）；`npm run verify:flow` 跑完整纵向 HTTP/进程重启/Agent 工具验收。
 
 ## 平台支持
 

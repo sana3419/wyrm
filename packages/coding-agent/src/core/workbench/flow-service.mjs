@@ -5,6 +5,8 @@ import { FLOW_WORKFLOW_SCHEMA, isFlowWorkflow } from '@wyrm/agent-core/runtime'
 import * as resources from '../flow/resources.mjs'
 import * as tasks from '../flow/tasks.mjs'
 import * as media from '../flow/media.mjs'
+import { putArtifact } from '../flow/artifact.mjs'
+import { runCode } from '../flow/code-runner.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
 
@@ -29,7 +31,7 @@ function writeJson(file, value) {
   fs.renameSync(tmp, file)
 }
 
-export function createFlowService({ home, registry, environments, backend, store, onHumanWaiting, onTaskChange, getModelDefaults, resolveCredential }) {
+export function createFlowService({ home, registry, environments, backend, store, onHumanWaiting, onTaskChange, getModelDefaults, resolveCredential, runtimeManager }) {
   const capability = createCapabilityRegistry({ home, registry, environments })
   const presets = media.presetStore(home)
   const modelDefaults = () => getModelDefaults?.() || {}
@@ -144,6 +146,21 @@ export function createFlowService({ home, registry, environments, backend, store
     const ctx = {
       runId: rid, cwd: effectiveCwd, environmentId: effectiveEnvironmentId,
       provider, signal, defaultModel: effectiveModel, modelDefaults: modelDefaults(), resolveCredential,
+      putArtifact: (params, context) => putArtifact(home, params, context),
+      runCode: async (options, context = {}) => {
+        let lease = null
+        try {
+          const opts = { ...options }
+          if (runtimeManager && opts.envKey) {
+            lease = await runtimeManager.acquire({ environmentId: effectiveEnvironmentId, envKey: opts.envKey, cacheKey: opts.cacheKey })
+            opts.interpreter = opts.interpreter || lease.interpreter
+            opts.runtimeLease = lease
+          }
+          return await runCode(provider, opts, { ...context, owner: rid, cwd: effectiveCwd, signal })
+        } finally {
+          if (lease) await runtimeManager.release(lease.cacheKey).catch(() => {})
+        }
+      },
       capability, media: {
         generateImage: (p, c) => mediaAction('image', p, { ...c, runId: rid }),
         submitVideo: (p, c) => mediaAction('video', p, { ...c, runId: rid, owner: effectiveOwner }),

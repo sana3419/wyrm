@@ -22,7 +22,8 @@
     "migrate:luma": "node scripts/migrate.mjs",
     "check:runtime": "tsc --noEmit --skipLibCheck --module NodeNext --target es2023 --moduleResolution NodeNext --allowJs --allowImportingTsExtensions packages/agent/src/runtime/index.ts",
     "test:workbench": "node test/run.mjs",
-    "test:e2e": "node test/run.mjs model-chat model-capability attachment-lifecycle agent-native branch-integration"
+    "test:e2e": "node test/run.mjs model-chat model-capability attachment-lifecycle agent-native branch-integration",
+    "verify:flow": "node scripts/verify-flow-vertical.mjs"
   },
   "dependencies": {
     "lucide": "0.468.0",

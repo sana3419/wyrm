@@ -29,7 +29,8 @@ export function putResource(home, { data, name, mimeType, kind = 'intermediate',
   const obj = path.join(d.objects, hash)
   if (!fs.existsSync(obj)) fs.writeFileSync(obj, buf, { mode: 0o600 })
   const list = readIndex(home)
-  let meta = list.find((m) => m.hash === hash && m.kind === kind && m.name === name)
+  let meta = list.find((m) => m.hash === hash && m.kind === kind && m.name === name &&
+    (kind !== 'artifact' || (m.runId === runId && m.sourceNode === sourceNode && m.environmentId === environmentId)))
   if (!meta) {
     meta = { id: 'res-' + randomUUID(), name: name || 'resource', mimeType: mimeType || 'application/octet-stream', kind, size: buf.length, hash, environmentId, sourceNode, runId, originalPath, createdAt: Date.now(), refs: 0 }
     list.push(meta)

@@ -915,6 +915,14 @@ export class ExtensionRunner {
 				runner.assertActive();
 				return runner.cwd;
 			},
+			get sessionId() {
+				runner.assertActive();
+				return runner.runtime.sessionId;
+			},
+			get environmentId() {
+				runner.assertActive();
+				return runner.runtime.environmentId || 'local';
+			},
 			get sessionManager() {
 				runner.assertActive();
 				return runner.sessionManager;

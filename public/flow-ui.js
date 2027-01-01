@@ -44,10 +44,11 @@
     video: { label: '视频生成', icon: 'video', group: '模型', hint: '异步任务：提交后在任务中心跟踪。需在设置 → 媒体预设配置服务；未配置不会创建任务。', fields: [A('prompt', '提示词', 3)], adv: [N('duration', '时长秒', '4'), T('ratio', '画幅', '16:9'), T('resolution', '分辨率', '720p'), T('preset', '服务预设 ID'), J('config', '服务配置（空对象不遮蔽预设）')] },
     tts: { label: '语音合成', icon: 'volume-2', group: '模型', hint: '文本转语音，产物入资源库。需在设置 → 媒体预设配置服务与凭据引用。', fields: [A('text', '文本', 4)], adv: [T('voice', '音色', 'default'), T('language', '语言', 'zh'), N('speed', '语速', '1'), T('format', '格式', 'wav'), T('preset', '服务预设 ID'), J('config', '服务配置（空对象不遮蔽预设）')] },
     asr: { label: '语音识别', icon: 'mic', group: '模型', hint: '音频转文字。需在设置 → 媒体预设配置服务与凭据引用。', fields: [T('audio', '音频路径或资源 ID')], adv: [T('language', '语言', 'zh'), T('preset', '服务预设 ID'), J('config', '服务配置（空对象不遮蔽预设）')] },
+    artifact: { label: '保存产物', icon: 'package', group: '工具', hint: '将文本或结构化输出保存到 Host 资源库，带 runId/sourceNode。', fields: [T('name', '文件名', 'report.md'), T('mimeType', 'MIME', 'text/markdown'), J('value', '内容', '{{nodes.report.outputs.text}}')] },
     subflow: { label: '子流程', icon: 'workflow', group: '逻辑', hint: '调用另一个已保存的工作流。', fields: [T('workflow', '工作流 ID')], adv: [J('params', '传入参数')] },
   }
   // 嵌套子图的简化编辑只放叶子节点（容器嵌套请用外层图或子流程）。
-  const LEAF_KINDS = ['set', 'wait', 'human', 'code', 'search', 'fetch', 'http', 'model', 'image', 'video', 'tts', 'asr', 'subflow', 'output']
+  const LEAF_KINDS = ['set', 'wait', 'human', 'code', 'search', 'fetch', 'http', 'model', 'image', 'video', 'tts', 'asr', 'artifact', 'subflow', 'output']
   const metaOf = (kind) => KINDS[kind] || { label: kind, icon: 'puzzle', group: '插件', generic: true, hint: '插件能力节点，参数按能力契约填写。', fields: [] }
 
   // —— 模块级状态（单实例对话框，跨开关保留运行/快照） ——

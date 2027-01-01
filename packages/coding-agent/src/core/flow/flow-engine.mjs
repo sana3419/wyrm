@@ -7,7 +7,7 @@ export const FLOW_LIMITS = { maxNodes: 200, maxDepth: 6, maxIterations: 1000, ma
 const BUILTIN_KINDS = new Set([
   'start', 'input', 'end', 'output', 'set', 'variable', 'if', 'switch', 'loop', 'while', 'for', 'foreach',
   'parallel', 'wait', 'human', 'approval', 'code', 'script', 'search', 'fetch', 'http', 'model', 'llm',
-  'image', 'video', 'tts', 'asr', 'subflow',
+  'image', 'video', 'tts', 'asr', 'subflow', 'artifact',
 ])
 
 // 受限表达式：整字段引用保留类型；字符串插值仅字符串；不展开文件/密钥。
@@ -244,7 +244,8 @@ async function execNode(n, inputs, scope, ctx, state, nodePath) {
       return await ctx.humanInput(n, p, ctx)
     }
     case 'code': case 'script': {
-      const r = await runCode(ctx.provider, { language: p.language || 'python', code: p.code, scriptPath: p.scriptPath, inputs: p.inputs || inputs, interpreter: p.interpreter, cwd: p.cwd || ctx.cwd, timeoutMs: p.timeoutMs }, { owner: ctx.runId, cwd: ctx.cwd })
+      const executeCode = ctx.runCode || ((options, context) => runCode(ctx.provider, options, context))
+      const r = await executeCode({ language: p.language || 'python', code: p.code, scriptPath: p.scriptPath, inputs: p.inputs || inputs, interpreter: p.interpreter, cwd: p.cwd || ctx.cwd, timeoutMs: p.timeoutMs, envKey: p.envKey, cacheKey: p.cacheKey, env: p.env }, ctx)
       if (!r.ok) throw Error('代码节点失败: ' + r.error)
       if (r.logs) state.logs.push({ nodeId: n.id, logs: r.logs })
       return r.outputs
@@ -257,6 +258,11 @@ async function execNode(n, inputs, scope, ctx, state, nodePath) {
     case 'video': return ctx.media.submitVideo(p, ctx)
     case 'tts': return ctx.media.synthesizeSpeech(p, ctx)
     case 'asr': return ctx.media.transcribeAudio(p, ctx)
+    case 'artifact': {
+      if (!ctx.putArtifact) throw Error('产物节点需要资源服务')
+      const value = p.value !== undefined ? p.value : inputs[Object.keys(inputs)[0]]
+      return ctx.putArtifact({ ...p, value }, { ...ctx, nodeId: n.id })
+    }
     case 'subflow': {
       if ((ctx.callPath || '').split('/').filter(Boolean).length > FLOW_LIMITS.maxDepth) throw Error('子流程递归超深度')
       const sub = ctx.loadFlow ? ctx.loadFlow(p.workflow) : null

@@ -39,7 +39,7 @@ import { probeMcp } from './mcp-probe.mjs'
 import { TerminalManager } from './terminal.mjs'
 import { deriveWorktree, branchOutcome, checkApplyConflicts, applyOutcome, clampPermission, withRepoLock, snapshotTree } from './branches.mjs'
 import { createFlowService, MODEL_PURPOSES } from './flow-service.mjs'
-import { detectRuntime } from '../flow/code-runner.mjs'
+import { createRuntimeManager } from '../env/runtime.mjs'
 import { pluginManager } from '../flow/plugin.mjs'
 import { addAttachment, listAttachments, getAttachment, readAttachment, removeAttachment, materializeAttachment, releaseSessionAttachments, buildAttachmentContent } from './attachments.mjs'
 import { EnvironmentManager } from '../env/bridge-manager.mjs'
@@ -341,11 +341,14 @@ async function historyProvider(x) { return envIdOf(x) !== LOCAL_ENV_ID ? provide
 const pluginsMgr = pluginManager(home, plugins)
 plugins.setFlowRunner((wfId, params, ctx) => flowService.run(flowService.loadFlow(wfId), params, ctx))
 const resources_list = (p) => flowService.resources.listResources(home, { runId: p.runId, kind: p.kind })
+const runtimeManager = createRuntimeManager({ home, environments })
 const flowService = createFlowService({
-  home, registry: plugins, environments, backend, store,
+  home, registry: plugins, environments, backend, store, runtimeManager,
   getModelDefaults: () => state.settings.modelDefaults,
   onHumanWaiting: ({ runId, nodeId, prompt }) => emit('flow_human_waiting', null, { runId, nodeId, prompt }),
+  onTaskChange: (task) => { if (task?.id) emit('task_updated', null, { task }) },
 })
+process.on('exit', () => flowService.stopTasks())
 // 目标环境路径解析：~ 按该环境 home 展开（远端 Bridge 不展开 ~）。
 async function realEnvPath(provider, p) {
   const str = String(p ?? '')
@@ -356,6 +359,7 @@ function envNameOf(id) { return getEnvironment(home, id || LOCAL_ENV_ID)?.name |
 process.on('exit', () => terminals.closeAll())
 process.on('SIGTERM', () => {
   terminals.closeAll()
+  flowService.stopTasks()
   process.exit(0)
 })
 const version = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).version
@@ -1377,7 +1381,7 @@ const GLOBAL_ACTIONS = new Set([
   'attachment_add', 'attachment_list', 'attachment_read', 'attachment_remove', 'attachment_materialize',
   'list_branches', 'inspect_branch', 'wait_branch', 'stop_branch',
   'settings_get', 'workspace_settings_get', 'session_settings_get', 'model_restore_auto',
-  'capability_search', 'capability_describe', 'capability_invoke', 'flow_list', 'flow_run_list', 'flow_run_get', 'flow_versions', 'flow_version_get', 'flow_restore', 'flow_save', 'flow_validate', 'flow_run', 'flow_resume', 'flow_debug', 'flow_human_resolve', 'flow_publish', 'resource_list', 'resource_read', 'resource_transfer', 'resource_release', 'task_list', 'task_get', 'task_poll', 'task_cancel', 'media_image', 'media_video', 'media_tts', 'media_asr', 'preset_save', 'preset_list', 'preset_test', 'preset_delete', 'plugin_list', 'plugin_inspect', 'plugin_install', 'plugin_enable', 'plugin_disable', 'plugin_rollback', 'plugin_uninstall', 'plugin_index', 'runtime_discover',
+  'capability_search', 'capability_describe', 'capability_invoke', 'flow_list', 'flow_run_list', 'flow_run_get', 'flow_versions', 'flow_version_get', 'flow_restore', 'flow_save', 'flow_validate', 'flow_run', 'flow_resume', 'flow_debug', 'flow_human_resolve', 'flow_publish', 'resource_list', 'resource_read', 'resource_transfer', 'resource_release', 'task_list', 'task_get', 'task_poll', 'task_cancel', 'task_reconcile', 'media_image', 'media_video', 'media_tts', 'media_asr', 'preset_save', 'preset_list', 'preset_test', 'preset_delete', 'plugin_list', 'plugin_inspect', 'plugin_install', 'plugin_enable', 'plugin_disable', 'plugin_rollback', 'plugin_uninstall', 'plugin_index', 'runtime_discover', 'runtime_prepare', 'runtime_install', 'runtime_cleanup', 'runtime_scripts',
 ])
 // The capability contract the frontend checks against. Every name here must
 // have a case in action(); unknown names are rejected before any state change.
@@ -1390,12 +1394,12 @@ const SERVER_ACTIONS = new Set([
   'move_session', 'history', 'start_child', 'prompt', 'plan', 'rename', 'fork', 'edit_message', 'fork_at', 'model', 'run', 'resume',
   'session_environment',
   'download_file', 'upload_file', 'transfer_file', 'model_restore_auto',
-  'capability_search', 'capability_describe', 'capability_invoke', 'flow_list', 'flow_run_list', 'flow_run_get', 'flow_versions', 'flow_version_get', 'flow_restore', 'flow_save', 'flow_validate', 'flow_run', 'flow_resume', 'flow_debug', 'flow_human_resolve', 'resource_list', 'resource_read', 'resource_transfer', 'resource_release', 'task_list', 'task_get', 'task_poll', 'task_cancel', 'media_image', 'media_video', 'media_tts', 'media_asr', 'preset_save', 'preset_list', 'preset_test', 'preset_delete',
+  'capability_search', 'capability_describe', 'capability_invoke', 'flow_list', 'flow_run_list', 'flow_run_get', 'flow_versions', 'flow_version_get', 'flow_restore', 'flow_save', 'flow_validate', 'flow_run', 'flow_resume', 'flow_debug', 'flow_human_resolve', 'resource_list', 'resource_read', 'resource_transfer', 'resource_release', 'task_list', 'task_get', 'task_poll', 'task_cancel', 'task_reconcile', 'media_image', 'media_video', 'media_tts', 'media_asr', 'preset_save', 'preset_list', 'preset_test', 'preset_delete',
   'create_branch_advanced', 'branch_diff', 'check_conflicts', 'apply_branch',
   'attachment_add', 'attachment_list', 'attachment_read', 'attachment_remove', 'attachment_materialize',
   'settings_get',
   'model_restore_auto',
-  'plugin_list', 'plugin_inspect', 'plugin_install', 'plugin_enable', 'plugin_disable', 'plugin_rollback', 'plugin_uninstall', 'plugin_index', 'flow_publish', 'runtime_discover',
+  'plugin_list', 'plugin_inspect', 'plugin_install', 'plugin_enable', 'plugin_disable', 'plugin_rollback', 'plugin_uninstall', 'plugin_index', 'flow_publish', 'runtime_discover', 'runtime_prepare', 'runtime_install', 'runtime_cleanup', 'runtime_scripts',
 ])
 // 管理目录必须与动作契约一一对应：既不能收录未注册动作，也不能漏掉可对 Agent
 // 开放的动作（deny 名单是有意保留给用户的运行控制/审批动作）。启动即校验。
@@ -2354,9 +2358,14 @@ async function action(p) {
     case 'task_poll': {
       const task = flowService.getTask(p.id)
       check(task, '任务不存在')
-      return task.kind === 'video' ? flowService.pollTask(p, {}) : task
+      return task.kind === 'video' ? flowService.pollTask(p, { owner: (real || s)?.id, environmentId: p.environmentId || envIdOf(real || s) }) : task
     }
-    case 'task_cancel': return flowService.tasks.cancelTask(home, p.id, { remoteCancelled: p.remoteCancelled })
+    case 'task_reconcile': {
+      const task = flowService.getTask(p.id)
+      check(task, '任务不存在')
+      return flowService.reconcileTask(p, { owner: (real || s)?.id, environmentId: p.environmentId || envIdOf(real || s) })
+    }
+    case 'task_cancel': return flowService.cancelTask(p, { owner: (real || s)?.id, environmentId: p.environmentId || envIdOf(real || s) })
     case 'media_image': return flowService.media.generateImage(p, { owner: (real || s)?.id, environmentId: p.environmentId || envIdOf(real || s) })
     case 'media_video': return flowService.media.submitVideo(p, { owner: (real || s)?.id, environmentId: p.environmentId || envIdOf(real || s) })
     case 'media_tts': return flowService.media.synthesizeSpeech(p, { owner: (real || s)?.id, environmentId: p.environmentId || envIdOf(real || s) })
@@ -2374,11 +2383,21 @@ async function action(p) {
     case 'plugin_uninstall': return pluginsMgr.uninstall(p.id, { keepConfig: p.keepConfig !== false })
     case 'plugin_index': return { reserved: !pluginsMgr.index.enabled, baseUrl: pluginsMgr.index.baseUrl }
     case 'runtime_discover': {
-      const provider = await environments.getProvider(p.environmentId || 'local')
+      const provider = await environments.getProvider(p.environmentId || envIdOf(real))
+      const args = { ...p, environmentId: p.environmentId || envIdOf(real), cwd: p.cwd || s.cwd || provider.info.home }
+      if (p.language) return runtimeManager.discover(args)
       const out = []
-      for (const lang of ['python', 'javascript', 'shell']) out.push(await detectRuntime(provider, { language: lang, interpreter: p.interpreter, cwd: p.cwd }))
+      for (const lang of ['python', 'javascript', 'shell']) out.push(await runtimeManager.discover({ ...args, language: lang }))
       return out
     }
+    case 'runtime_prepare':
+      return runtimeManager.prepare({ ...p, environmentId: p.environmentId || envIdOf(real), cwd: p.cwd || s.cwd, approved: p.approved === true })
+    case 'runtime_install':
+      return runtimeManager.install({ ...p, environmentId: p.environmentId || envIdOf(real), cwd: p.cwd || s.cwd, approved: p.approved === true })
+    case 'runtime_cleanup':
+      return runtimeManager.cleanup({ ...p, environmentId: p.environmentId || envIdOf(real), approved: p.approved === true })
+    case 'runtime_scripts':
+      return runtimeManager.runLifecycle({ ...p, environmentId: p.environmentId || envIdOf(real), approved: p.approved === true })
     case 'flow_publish': {
       const wf = p.workflow || flowService.loadFlow(p.id)
       const saved = flowService.saveFlow(wf)

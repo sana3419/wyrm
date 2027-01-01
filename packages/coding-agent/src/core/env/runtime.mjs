@@ -191,7 +191,7 @@ function versionArgs(provider, language, interpreter) {
   if (provider.info.os === 'windows' || /powershell(?:\.exe)?$/i.test(interpreter)) {
     return ['-NoProfile', '-NonInteractive', '-Command', '$PSVersionTable.PSVersion.ToString()']
   }
-  if (/(?:^|\/)(?:ba|z)?sh$/.test(interpreter)) return ['--version']
+  if (/(?:^|\/)(?:ba|z)sh$/.test(interpreter)) return ['--version']
   return ['-c', 'printf "%s" "${BASH_VERSION:-${ZSH_VERSION:-sh}}"']
 }
 export async function detectRuntime(provider, options = {}) {

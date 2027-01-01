@@ -34,7 +34,7 @@ export function createCapabilityRegistry({ home, registry, environments }) {
   def('code.run', {
     kind: 'code', scope: 'workspace', runLocation: 'environment', cancelable: true, sideEffects: true, retry: 'caution',
     description: '在指定环境运行 Python/JS/Shell 代码', input: { language: 'string', code: 'string', inputs: 'object' },
-    invoke: async (p, ctx) => runCode(ctx.provider || environments.local, p, { owner: ctx.runId, cwd: ctx.cwd }),
+    invoke: async (p, ctx) => ctx.runCode ? ctx.runCode(p, ctx) : runCode(ctx.provider || environments.local, p, { owner: ctx.runId, cwd: ctx.cwd }),
   })
   def('media.image', { kind: 'media', scope: 'internal', runLocation: 'host', cancelable: true, sideEffects: true, retry: 'caution', description: '图片生成/编辑', input: { prompt: 'string', n: 'number', size: 'string' }, invoke: async (p, ctx) => media.generateImage(home, p.config || {}, p, ctx) })
   def('media.video', { kind: 'media', scope: 'internal', runLocation: 'host', cancelable: true, sideEffects: true, retry: 'caution', description: '视频生成(异步)', input: { prompt: 'string' }, invoke: async (p, ctx) => media.submitVideo(home, p.config || {}, p, ctx) })

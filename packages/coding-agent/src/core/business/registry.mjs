@@ -272,8 +272,14 @@ export function registry(home) {
         description: m.description || m.name || key,
         parameters: Type.Object({ params: Type.Record(Type.String(), Type.Unknown()) }),
         async execute(_, args, signal, _update, context) {
-          const result = await handler([], { params: args.params }, signal || new AbortController().signal,
-            m.builtin ? { cwd: context?.cwd } : undefined)
+          const model = context?.model ? context.model.provider + '/' + context.model.id : undefined
+          const result = await handler([], { params: args.params }, signal || new AbortController().signal, {
+            cwd: context?.cwd,
+            sessionId: context?.sessionId,
+            owner: context?.sessionId,
+            environmentId: context?.environmentId,
+            model,
+          })
           return {
             content: [
               { type: 'text', text: typeof result === 'string' ? result : (JSON.stringify(result) ?? '') },

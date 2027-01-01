@@ -132,7 +132,8 @@ export const MANAGEMENT_CATALOG = [
   A('task_list', 'flow', 'internal', false, '列出异步任务', '{owner?, status?}', true),
   A('task_get', 'flow', 'internal', false, '查看异步任务', '{id}', true),
   A('task_poll', 'flow', 'internal', false, '轮询异步任务（视频查询远端，其他类型返回本地状态）', '{id, preset?, config?}', true),
-  A('task_cancel', 'flow', 'internal', true, '取消任务', '{id, remoteCancelled?}'),
+  A('task_reconcile', 'flow', 'internal', true, '对账不明任务（只查询远端，禁止自动重提）', '{id, preset?, config?}', true),
+  A('task_cancel', 'flow', 'internal', true, '取消任务（仅远端确认后标记 cancelled）', '{id, preset?, config?}'),
   A('media_image', 'media', 'internal', true, '图片生成', '{prompt, n?, size?, preset?, config?}'),
   A('media_video', 'media', 'internal', true, '视频生成', '{prompt, duration?, ratio?, resolution?, preset?, config?}'),
   A('media_tts', 'media', 'internal', true, '语音合成', '{text, voice?, language?, speed?, format?, preset?, config?}'),
@@ -150,7 +151,11 @@ export const MANAGEMENT_CATALOG = [
   A('plugin_uninstall', 'plugins', 'internal', true, '卸载插件', '{id, keepConfig?}'),
   A('plugin_index', 'plugins', 'internal', false, '在线索引(预留)', '{}', true),
   A('flow_publish', 'flow', 'internal', true, '发布工作流为可调用工具', '{id?, workflow?}'),
-  A('runtime_discover', 'flow', 'internal', true, '发现解释器/已有环境(只检测不安装，自定义解释器需审批)', '{environmentId?, interpreter?}', true),
+  A('runtime_discover', 'flow', 'internal', 'interpreter', '只读发现解释器/版本/锁哈希/缺失依赖（自定义解释器需审批）', '{environmentId?, language?, interpreter?, cwd?, envKey?, manifestHash?, lockHash?, installPolicy?}', true),
+  A('runtime_prepare', 'flow', 'workspace', true, '审批后准备隔离运行环境（不安装依赖）', '{environmentId?, language, interpreter?, cwd?, envKey?, manifestHash?, lockHash?, installPolicy?, approved?}'),
+  A('runtime_install', 'flow', 'workspace', true, '审批后按锁文件安装依赖（Node 忽略生命周期脚本）', '{environmentId?, language, interpreter?, cwd?, envKey?, manifestHash?, lockHash?, installPolicy?, timeoutMs?, approved?}'),
+  A('runtime_cleanup', 'flow', 'workspace', true, '清理过期且无引用的 Wyrm 自有运行环境', '{environmentId?, envKey?, cacheKey?, ttlMs?, all?, approved?}'),
+  A('runtime_scripts', 'flow', 'workspace', true, '单独审批后运行 Node 生命周期脚本', '{environmentId?, language?, envKey?, script, timeoutMs?, approved?}'),
   A('workspace_settings_get', 'config', 'internal', false, '读取工作区偏好', '{cwd?, environmentId?}', true),
   A('session_settings_get', 'config', 'internal', false, '读取会话偏好与生效权限', '{sessionId?}', true),
   A('list_artifacts', 'files', 'internal', false, '列出会话产物', '{}', true),
@@ -226,6 +231,7 @@ const NON_SESSION_ID = new Set([
   'resource_read', 'resource_transfer', 'resource_release', 'task_get', 'task_poll', 'task_cancel',
   'preset_save', 'preset_test', 'preset_delete',
   'plugin_inspect', 'plugin_enable', 'plugin_disable', 'plugin_rollback', 'plugin_uninstall',
+  'runtime_discover', 'runtime_prepare', 'runtime_install', 'runtime_cleanup', 'runtime_scripts',
 ])
 // 其余 global 动作中，这些以会话为默认目标（省略 id 时绑定当前会话）。
 const SESSION_DEFAULT_GLOBAL = new Set([
@@ -239,6 +245,7 @@ export const MANAGEMENT_DENIED = new Set([
   'allow', 'approve_plan', 'reject_plan',
   'stop', 'cancel_queued', 'steer', 'compact', 'context_policy', 'rewind_preview', 'rewind',
 ])
+const APPROVAL_TOKEN_ACTIONS = new Set(['plugin_install', 'runtime_prepare', 'runtime_install', 'runtime_cleanup', 'runtime_scripts'])
 
 // 权限策略字段：命中即敏感。Agent 不能通过改策略给自己提权。
 const PERMISSION_KEYS = ['mode', 'write', 'shell', 'web', 'allow', 'deny', 'permissionMode']
@@ -252,6 +259,7 @@ const hasCredentialField = (obj) =>
 const SESSION_CREATE = new Set(['create_and_prompt','create_and_run','new','fork','fork_at','create_branch_advanced','session_environment'])
 export function isSensitive(entry, params = {}) {
   if (entry.sensitive === true) return true
+  if (entry.sensitive === 'interpreter') return typeof params.interpreter === 'string' && !!params.interpreter.trim()
   if (SESSION_CREATE.has(entry.name) && (hasPermissionField(params) || hasPermissionField(params.preferences) || (params.permission && params.permission !== 'inherit'))) return true
   if (entry.sensitive === 'permission')
     return hasPermissionField(params) || hasPermissionField(params.patch)
@@ -396,7 +404,8 @@ const SCHEMAS = {
   resource_transfer: Type.Object({ id: Type.String(), environmentId: Type.String(), path: Type.String(), overwrite: Type.Optional(Type.Boolean()) }),
   resource_read: Type.Object({ id: Type.String(), maxBytes: Type.Optional(Type.Number()) }),
   resource_release: Type.Object({ id: Type.String() }),
-  task_cancel: Type.Object({ id: Type.String(), remoteCancelled: Type.Optional(Type.Boolean()) }),
+  task_reconcile: Type.Object({ id: Type.String(), preset: Type.Optional(Type.String()), config: Type.Optional(Type.Object({})) }),
+  task_cancel: Type.Object({ id: Type.String(), preset: Type.Optional(Type.String()), config: Type.Optional(Type.Object({})) }),
   task_get: Type.Object({ id: Type.String() }),
   task_poll: Type.Object({ id: Type.String(), preset: Type.Optional(Type.String()), config: Type.Optional(Type.Object({})) }),
   media_image: Type.Object({ prompt: Type.String(), n: Type.Optional(Type.Number()), size: Type.Optional(Type.String()), preset: Type.Optional(Type.String()), config: Type.Optional(Type.Object({})) }),
@@ -412,7 +421,11 @@ const SCHEMAS = {
   plugin_rollback: Type.Object({ id: Type.String() }),
   plugin_uninstall: Type.Object({ id: Type.String(), keepConfig: Type.Optional(Type.Boolean()) }),
   flow_publish: Type.Object({ id: Type.Optional(Type.String()), workflow: Type.Optional(Type.Object({})) }),
-  runtime_discover: Type.Object({ environmentId: Type.Optional(Type.String()), interpreter: Type.Optional(Type.String()) }),
+  runtime_discover: Type.Object({ environmentId: Type.Optional(Type.String()), language: Type.Optional(Type.Union([Type.Literal('python'), Type.Literal('javascript'), Type.Literal('shell')])), interpreter: Type.Optional(Type.String()), cwd: Type.Optional(Type.String()), envKey: Type.Optional(Type.String()), manifestHash: Type.Optional(Type.String()), lockHash: Type.Optional(Type.String()), installPolicy: Type.Optional(Type.Union([Type.Literal('detect-only'), Type.Literal('manual')])) }),
+  runtime_prepare: Type.Object({ environmentId: Type.Optional(Type.String()), language: Type.Union([Type.Literal('python'), Type.Literal('javascript'), Type.Literal('shell')]), interpreter: Type.Optional(Type.String()), cwd: Type.Optional(Type.String()), envKey: Type.Optional(Type.String()), manifestHash: Type.Optional(Type.String()), lockHash: Type.Optional(Type.String()), installPolicy: Type.Optional(Type.Union([Type.Literal('detect-only'), Type.Literal('manual')])), approved: Type.Optional(Type.Boolean()) }),
+  runtime_install: Type.Object({ environmentId: Type.Optional(Type.String()), language: Type.Union([Type.Literal('python'), Type.Literal('javascript'), Type.Literal('shell')]), interpreter: Type.Optional(Type.String()), cwd: Type.Optional(Type.String()), envKey: Type.Optional(Type.String()), manifestHash: Type.Optional(Type.String()), lockHash: Type.Optional(Type.String()), installPolicy: Type.Optional(Type.Union([Type.Literal('detect-only'), Type.Literal('manual')])), timeoutMs: Type.Optional(Type.Number()), approved: Type.Optional(Type.Boolean()) }),
+  runtime_cleanup: Type.Object({ environmentId: Type.Optional(Type.String()), envKey: Type.Optional(Type.String()), cacheKey: Type.Optional(Type.String()), ttlMs: Type.Optional(Type.Number()), all: Type.Optional(Type.Boolean()), approved: Type.Optional(Type.Boolean()) }),
+  runtime_scripts: Type.Object({ environmentId: Type.Optional(Type.String()), language: Type.Optional(Type.Union([Type.Literal('python'), Type.Literal('javascript'), Type.Literal('shell')])), envKey: Type.Optional(Type.String()), script: Type.String(), timeoutMs: Type.Optional(Type.Number()), approved: Type.Optional(Type.Boolean()) }),
 }
 export function actionSchema(name) { return SCHEMAS[name] || null }
 
@@ -541,6 +554,7 @@ export function createManagementService({ invoke, listSessions }) {
       }
       const allowed = await ctx.ask(view, ctx.signal)
       check(allowed === true && !ctx.signal?.aborted, '用户未批准该管理操作')
+      if (APPROVAL_TOKEN_ACTIONS.has(name)) p.approved = true
     }
     const result = await invoke({ ...p, action: name, ...(ctx.sessionId ? { callerSessionId: ctx.sessionId } : {}) })
     return {
