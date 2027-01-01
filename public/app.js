@@ -4524,6 +4524,9 @@ document.onclick = async (e) => {
         // 按编辑器最近渲染基线只保留已改动控件，其余自动字段采用恢复后的新值。
         renderProviderModelArea(providerModelEditorDirty ? providerModelEditorBaseline : null)
         toast('已恢复自动识别')
+      } else if (modal.open && modal.classList.contains('settings-modal') && settingsCategory === 'models' && settingsEditingProvider === null && !envEditing) {
+        // 等待期间已返回供应商列表：重绘列表以显示恢复后的能力与来源标记。
+        renderSettingsPanel()
       }
       break
     }
