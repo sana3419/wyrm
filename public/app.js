@@ -9,8 +9,9 @@ const esc = (v) =>
     (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c],
   )
 const logo = '<img class="logo" src="/brand/wyrm.svg" alt="Wyrm" width="28" height="28" />'
+const WYRM_PATH = 'M3 20Q15 23 20 34L31 64 43 34Q45 29 50 29Q55 29 57 34L68 64 77 36 66 38 71 25 67 12 80 19 93 8 91 23 99 30 96 39 89 40 77 78Q75 86 67 86Q60 86 57 78L50 59 42 78Q39 86 31 86Q24 86 21 77L11 44Q6 28 3 20ZM77 25 88 26 83 33 78 31Z'
 const brand =
-  '<img class="logo" src="/brand/wyrm.svg" alt="" width="35" height="35" /><span class="name">Wyrm</span>'
+  '<svg class="logo brand-wyrm" viewBox="0 0 100 100" width="35" height="35" role="img" aria-label="Wyrm"><path fill="#6951df" fill-rule="evenodd" d="' + WYRM_PATH + '"/></svg><span class="name">Wyrm</span>'
 const icon = (name, cl = '') => '<i data-lucide="' + name + '" class="' + cl + '"></i>'
 const btn = (a, txt, cl = '', v = '', title = '') =>
   '<button type="button" class="' +
@@ -1784,7 +1785,7 @@ dragon.setAttribute('viewBox', '0 0 100 100')
 dragon.setAttribute('class', 'logo swimming-wyrm')
 dragon.setAttribute('role', 'img')
 dragon.setAttribute('aria-label', 'Wyrm')
-const silhouette = 'M3 20Q15 23 20 34L31 64 43 34Q45 29 50 29Q55 29 57 34L68 64 77 36 66 38 71 25 67 12 80 19 93 8 91 23 99 30 96 39 89 40 77 78Q75 86 67 86Q60 86 57 78L50 59 42 78Q39 86 31 86Q24 86 21 77L11 44Q6 28 3 20ZM77 25 88 26 83 33 78 31Z'
+const silhouette = WYRM_PATH
 dragon.innerHTML = '<path fill="#6951df" fill-rule="evenodd" d="' + silhouette + '"/>'
 const dragonBody = dragon.firstChild
 const activity = document.createElement('div')
@@ -1802,16 +1803,30 @@ const poses = Array.from({ length: 48 }, (_, frame) => {
     const head = x >= 66 && y <= 40
     const u = head ? 0 : Math.max(0, (85 - x) / 82)
     const phase = t - u * 5.8
-    const angle = head ? Math.sin(t + 0.8) * 0.10 : 0
-    const dx = Math.cos(phase) * (1.8 + 2 * u) - (y - 28) * angle
-    const dy = Math.sin(phase) * (6.5 + 4 * u) + (x - 82) * angle
+    const angle = head ? Math.sin(t + 0.8) * 0.12 : 0
+    const dx = Math.cos(phase) * (2.6 + 3.2 * u) - (y - 28) * angle
+    const dy = Math.sin(phase) * (9 + 6 * u) + (x - 82) * angle
     return (x + dx).toFixed(1) + ' ' + (y + dy).toFixed(1)
   })
 })
+// The brand W swims continuously whenever the workbench is visible, independent
+// of run state, so the little dragon is always alive (not only during a reply).
+function brandTick(now) {
+  requestAnimationFrame(brandTick)
+  if (document.hidden || document.documentElement.classList.contains('reduce-motion')) return
+  const pose = Math.floor(((now / 2200) % 1) * poses.length)
+  for (const svg of document.querySelectorAll('svg.brand-wyrm')) {
+    if (svg.dataset.pose !== String(pose)) {
+      svg.firstChild.setAttribute('d', poses[pose])
+      svg.dataset.pose = String(pose)
+    }
+  }
+}
+requestAnimationFrame(brandTick)
 let swimFrame = 0, swimPhase = 0, swimTime = 0, lastPose = -1, swimPeriod = 1730
 function swim(now) {
   swimFrame = 0
-  if (!dragon.isConnected || feed.hidden || document.hidden || motionPreference.matches ||
+  if (!dragon.isConnected || feed.hidden || document.hidden ||
       document.documentElement.classList.contains('reduce-motion') || dragon.dataset.phase === 'approval') {
     dragonBody.setAttribute('d', silhouette)
     lastPose = -1
@@ -1830,18 +1845,12 @@ function swim(now) {
   swimFrame = requestAnimationFrame(swim)
 }
 function syncDragon(phase) {
-  let holder = null
-  if (phase !== 'idle') {
-    const user = s.messages.findLastIndex((m) => m.role === 'user' && !m.steering)
-    const first = s.messages.findIndex((m, i) => i > user && !['user', 'plan', 'diff'].includes(m.role))
-    holder = feed.querySelector('[data-message="' + first + '"] .who') || $('#thread')
-  }
+  // A single running status pinned to the bottom of the conversation, shown only
+  // while running. Reply avatars stay static — no per-message animated dragon.
+  const holder = phase !== 'idle' ? $('#thread') : null
   if (activity.parentElement !== holder) {
-    const old = activity.parentElement
-    if (old?.classList.contains('who')) old.innerHTML = logo
-    else activity.remove()
-    if (holder === $('#thread')) holder.append(activity)
-    else if (holder) holder.replaceChildren(activity)
+    activity.remove()
+    if (holder) holder.append(activity)
   }
   dragon.dataset.phase = phase
   if (!swimFrame && holder) swimFrame = requestAnimationFrame(swim)

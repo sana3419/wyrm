@@ -220,6 +220,17 @@ svg.swimming-wyrm {
   overflow: visible;
   pointer-events: none;
 }
+svg.brand-wyrm { overflow: visible; }
+/* CSS-driven swim so the W animates even where rAF is paused (background tabs /
+   embedded preview). The body wiggle from rAF path-morph layers on top when visible. */
+@keyframes wyrm-swim {
+  0%, 100% { transform: translateY(0) rotate(0deg) skewX(0deg); }
+  25% { transform: translateY(-1.6px) rotate(-2.5deg) skewX(-2deg); }
+  50% { transform: translateY(0.4px) rotate(0.5deg) skewX(1deg); }
+  75% { transform: translateY(1.6px) rotate(2.5deg) skewX(2deg); }
+}
+svg.brand-wyrm { animation: wyrm-swim 2.4s ease-in-out infinite; transform-origin: 50% 60%; }
+svg.swimming-wyrm { animation: wyrm-swim 1.7s ease-in-out infinite; transform-origin: 50% 60%; }
 .brand .icon {
   margin-left: auto;
 }
@@ -2312,10 +2323,8 @@ body, #modal { background: var(--surface); color: var(--ink) }
   transition: none !important;
   scroll-behavior: auto !important;
 }
-/* Honor the OS reduced-motion setting as well as the in-app toggle. */
-@media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; scroll-behavior: auto !important; }
-}
+/* Motion is governed by the in-app "动画效果" toggle (.reduce-motion class),
+   not the OS setting — some environments report reduced-motion incorrectly. */
 /* ── Unified motion: enter/exit for surfaces, messages, panels ─────────────── */
 @keyframes wyrm-pop { from { opacity: 0; transform: translateY(4px) scale(0.98); } to { opacity: 1; transform: none; } }
 @keyframes wyrm-pop-out { from { opacity: 1; transform: none; } to { opacity: 0; transform: translateY(4px) scale(0.98); } }
