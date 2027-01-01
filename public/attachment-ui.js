@@ -31,13 +31,8 @@ function attPersist() {
 // 每字符 saveDraft 失效而反复重解析整个对话）。
 // 客户端待发送附件登记：把本标签页所有待发送附件 id 告知服务端，供编辑/清空/回退/删除回收
 // 时保护跨标签页、草稿、编辑暂存里的引用；登记移除的 id 由服务端在无其他引用时打墓碑。
-const attClientId = (() => {
-  try {
-    let v = sessionStorage.wyrmAttClientId
-    if (!v) { v = 'c-' + crypto.randomUUID(); sessionStorage.wyrmAttClientId = v }
-    return v
-  } catch { return 'c-' + Math.random().toString(36).slice(2) }
-})()
+// 每次页面加载生成唯一 clientId（不用 sessionStorage：复制标签页会共享并互相覆盖登记）。
+const attClientId = 'c-' + (typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2) + Date.now().toString(36))
 function attSyncPending() {
   if (typeof api !== 'function') return
   const ids = attPendingIds()
@@ -709,4 +704,3 @@ function attInit() {
 function attPickFiles() {
   $('#attFileInput')?.click()
 }
-attSyncPending()

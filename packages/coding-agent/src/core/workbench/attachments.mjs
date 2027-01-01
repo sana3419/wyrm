@@ -61,6 +61,16 @@ export function listAttachments(home, ids) {
   return ids ? list.filter((m) => ids.includes(m.id)) : list
 }
 export function getAttachment(home, id) { return readIndex(home).find((m) => m.id === id) || null }
+// 客户端重新登记为待发送的附件：清除墓碑（避免宽限期后被 sweep 物理回收）。
+export function restoreAttachments(home, ids) {
+  const wanted = ids instanceof Set ? ids : new Set(ids || [])
+  if (!wanted.size) return 0
+  const list = readIndex(home)
+  let changed = 0
+  for (const meta of list) if (wanted.has(meta.id) && meta.removedAt) { delete meta.removedAt; changed++ }
+  if (changed) writeIndex(home, list)
+  return changed
+}
 
 export function readAttachment(home, id, { maxBytes = 512 * 1024 } = {}) {
   const meta = getAttachment(home, id)
@@ -116,14 +126,14 @@ export function removeAttachment(home, id, sessions, pendingEdits = null, keepId
   return { removed: true, stillReferenced: false, deferred: true }
 }
 // 物理回收：墓碑超期且没有任何会话/编辑中引用的元数据与对象；供启动、定时与 attachment_add 调用。
-export function sweepAttachments(home, sessions, { now = Date.now(), graceMs = ATTACHMENT_REMOVAL_GRACE_MS, pendingEdits = null } = {}) {
+export function sweepAttachments(home, sessions, { now = Date.now(), graceMs = ATTACHMENT_REMOVAL_GRACE_MS, pendingEdits = null, keepIds = null } = {}) {
   const list = readIndex(home)
   const kept = []
   const droppedObjects = new Set()
   let removed = 0
   for (const meta of list) {
     const expired = meta.removedAt && now - meta.removedAt >= graceMs
-    if (expired && attachmentRefs(sessions, meta.id, pendingEdits).length === 0) {
+    if (expired && !(keepIds && keepIds.has(meta.id)) && attachmentRefs(sessions, meta.id, pendingEdits).length === 0) {
       droppedObjects.add(meta.objectId)
       removed++
     } else kept.push(meta)

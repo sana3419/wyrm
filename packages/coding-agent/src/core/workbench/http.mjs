@@ -41,7 +41,7 @@ import { deriveWorktree, branchOutcome, checkApplyConflicts, applyOutcome, clamp
 import { createFlowService, MODEL_PURPOSES } from './flow-service.mjs'
 import { createRuntimeManager } from '../env/runtime.mjs'
 import { pluginManager } from '../flow/plugin.mjs'
-import { addAttachment, listAttachments, getAttachment, readAttachment, removeAttachment, sweepAttachments, materializeAttachment, releaseSessionAttachments, releaseMessageAttachments, buildAttachmentContent } from './attachments.mjs'
+import { addAttachment, listAttachments, getAttachment, readAttachment, removeAttachment, sweepAttachments, restoreAttachments, materializeAttachment, releaseSessionAttachments, releaseMessageAttachments, buildAttachmentContent } from './attachments.mjs'
 import { EnvironmentManager } from '../env/bridge-manager.mjs'
 import { readEnvironments, getEnvironment, addEnvironment, updateEnvironment, removeEnvironment, touchEnvironment, LOCAL_ENV_ID } from '../env/environments.mjs'
 import { ensureWorkspace, recentWorkspaces, migrateLegacyProjects, workspaceKey, readWorkspaces, renameWorkspace, removeWorkspaceByPath } from '../env/workspaces.mjs'
@@ -139,6 +139,19 @@ if (!state) {
   save(file, state)
 }
 const { sessions, config, projects } = state
+// 前端待发送附件登记：必须在启动恢复 pendingEdits（下方 restoreEdit）之前初始化。
+const clientPending = new Map() // clientId → { ids: Set<string>, at: number }（前端待发送附件登记）
+const CLIENT_PENDING_TTL = 24 * 60 * 60 * 1000
+function pruneClientPending() {
+  const now = Date.now()
+  for (const [k, v] of clientPending) if (now - v.at > CLIENT_PENDING_TTL) clientPending.delete(k)
+}
+function clientPendingUnion() {
+  pruneClientPending()
+  const ids = new Set()
+  for (const v of clientPending.values()) for (const id of v.ids) ids.add(id)
+  return ids
+}
 // Reopen the original SDK cursor if a replacement was interrupted by exit.
 for (const [id, edit] of Object.entries(state.pendingEdits || {})) {
   const session = sessions.find((x) => x.id === id)
@@ -286,13 +299,13 @@ function pruneRuns() {
 if (!recoveryNotice) {
   pruneRuns()
   // 与 pruneRuns 同理：工作区状态损坏/从空启动时 sessions 不完整，不能按「无引用」回收附件。
-  sweepAttachments(home, sessions, { pendingEdits: state.pendingEdits })
+  sweepAttachments(home, sessions, { pendingEdits: state.pendingEdits, keepIds: clientPendingUnion() })
 }
 // 长期运行时墓碑也要能到期回收（启动后不再上传附件时不能只靠 attachment_add 触发）。
 // 索引缺失/损坏恢复期间（recoveryNotice）sessions 不完整，禁止自动回收；回调异常不得带崩服务。
 setInterval(() => {
   if (recoveryNotice) return
-  try { sweepAttachments(home, sessions, { pendingEdits: state.pendingEdits }) } catch {}
+  try { sweepAttachments(home, sessions, { pendingEdits: state.pendingEdits, keepIds: clientPendingUnion() }) } catch {}
 }, 60 * 60 * 1000).unref?.()
 // A persisted in_progress run with no live job is an interrupted run, never an
 // automatic replay. Keep its snapshot intact so the user can inspect/resume.
@@ -346,18 +359,6 @@ const environments = new EnvironmentManager(home, {
 })
 const envIdOf = (x) => x?.environmentId || LOCAL_ENV_ID
 // 前端待发送（草稿/暂存草稿/会话输入框/编辑暂存）仍持有的附件 id：清空/回退/编辑重发时保留，不打墓碑。
-const clientPending = new Map() // clientId → { ids: Set<string>, at: number }（前端待发送附件登记）
-const CLIENT_PENDING_TTL = 24 * 60 * 60 * 1000
-function pruneClientPending() {
-  const now = Date.now()
-  for (const [k, v] of clientPending) if (now - v.at > CLIENT_PENDING_TTL) clientPending.delete(k)
-}
-function clientPendingUnion() {
-  pruneClientPending()
-  const ids = new Set()
-  for (const v of clientPending.values()) for (const id of v.ids) ids.add(id)
-  return ids
-}
 function clientKeepAttachments(p) {
   const raw = Array.isArray(p?.keepAttachments) ? p.keepAttachments : []
   const keep = new Set(raw.filter((x) => typeof x === 'string' && x.length > 0 && x.length <= 128).slice(0, 5000))
@@ -1619,7 +1620,10 @@ async function beginEdit(s, index, keepAttachments = null) {
 // 编辑回收附件时使用的保留集合：编辑请求时前端声明的 keepAttachments，加上各客户端登记的
 // 待发送附件（其他标签页/会话/草稿里仍持有的同内容附件）。
 function editKeepIds(edit) {
-  return clientKeepAttachments({ keepAttachments: edit.keepAttachments || [] })
+  // 在回收时点实时合并客户端待发送登记（编辑期间其他客户端丢弃的 id 不再被冻结保留）。
+  const keep = new Set(edit.keepAttachments || [])
+  for (const id of clientPendingUnion()) keep.add(id)
+  return keep
 }
 function restoreEdit(s, edit, reason) {
   const attempted = s.messages[edit.index]
@@ -2386,6 +2390,8 @@ async function action(p) {
       const prev = clientPending.get(p.clientId)?.ids || new Set()
       clientPending.set(p.clientId, { ids, at: Date.now() })
       pruneClientPending()
+      // 重新登记为待发送的附件清除墓碑，避免宽限期后被 sweep 回收。
+      restoreAttachments(home, ids)
       const dropped = [...prev].filter((id) => !ids.has(id))
       const keep = clientPendingUnion()
       // 客户端不再持有的附件：若已无会话/编辑/其他客户端引用则打墓碑（由 sweep 延迟回收）。
@@ -2394,7 +2400,7 @@ async function action(p) {
     }
     case 'attachment_add': {
       const meta = addAttachment(home, { name: p.name, mimeType: p.mimeType, data: p.data, source: p.source, originalPath: p.originalPath, environmentId: p.environmentId })
-      if (!recoveryNotice) sweepAttachments(home, sessions, { pendingEdits: state.pendingEdits })
+      if (!recoveryNotice) sweepAttachments(home, sessions, { pendingEdits: state.pendingEdits, keepIds: clientPendingUnion() })
       changed('attachments_updated')
       return meta
     }
@@ -3019,7 +3025,10 @@ async function action(p) {
             check(s.model, '尚未连接模型，无法重新发送；原对话未改动。请先选择模型。')
             check(backend.models.some((m) => m.key === s.model), '当前模型已失效，无法重新发送；原对话未改动。请先重选模型。')
           }
-          const edit = await beginEdit(s, index, clientKeepAttachments(p))
+          const editKeep = Array.isArray(p.keepAttachments)
+            ? p.keepAttachments.filter((x) => typeof x === 'string' && x.length > 0 && x.length <= 128).slice(0, 5000)
+            : []
+          const edit = await beginEdit(s, index, editKeep)
           void run(s, text, false, {}, false, edit, p.attachments || [])
           return s.id
         }
