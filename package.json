@@ -20,7 +20,8 @@
     "prepare": "npm run build",
     "extensions:install": "node scripts/install-extensions.mjs",
     "migrate:luma": "node scripts/migrate.mjs",
-    "check:runtime": "tsc --noEmit --skipLibCheck --module NodeNext --target es2023 --moduleResolution NodeNext --allowJs --allowImportingTsExtensions packages/agent/src/runtime/index.ts"
+    "check:runtime": "tsc --noEmit --skipLibCheck --module NodeNext --target es2023 --moduleResolution NodeNext --allowJs --allowImportingTsExtensions packages/agent/src/runtime/index.ts",
+    "test:workbench": "node test/run.mjs"
   },
   "dependencies": {
     "lucide": "0.468.0",

@@ -2,6 +2,7 @@
 // action() 入口。本模块只做目录、校验、审批分级、脱敏与生效说明，不复制业务逻辑。
 import { Type } from 'typebox'
 import { check } from '@wyrm/agent-core/runtime'
+import { clampPermission } from './branches.mjs'
 
 // ── 动作目录 ────────────────────────────────────────────────────────────────
 // 与 http.mjs 的 SERVER_ACTIONS 一一对应（模块加载时互相校验，防止漂移）。
@@ -77,7 +78,7 @@ export const MANAGEMENT_CATALOG = [
   A('git_branches', 'git', 'workspace', false, '列出分支与仓库根', '{cwd?, environmentId?}', true),
   A('git_create_branch', 'git', 'workspace', true, '创建并切换到新分支', '{cwd?, name, environmentId?}'),
   A('git_checkout', 'git', 'workspace', true, '切换分支（会话空闲时）', '{name}'),
-  A('git_changes', 'git', 'workspace', false, '查看变更（uncommitted/commit/session）', '{mode?, commit?}', true),
+  A('git_changes', 'git', 'workspace', false, '查看变更（uncommitted/commit/session）', '{scope?: uncommitted|session|commit, commit?, file?, offset?, listOnly?, recent?}', true),
   A('create_worktree', 'git', 'workspace', true, '为会话创建独立 worktree 工作目录', '{branch?}'),
   A('cleanup_worktree', 'git', 'workspace', true, '清理会话 worktree（占用/未提交检查）', '{expectedPath}'),
   // 终端（会话所属运行环境内）
@@ -94,6 +95,10 @@ export const MANAGEMENT_CATALOG = [
   A('download_file', 'files', 'workspace', false, '下载工作区文件（base64）', '{relativePath}', true),
   A('upload_file', 'files', 'workspace', true, '上传文件到工作区（覆盖需确认）', '{relativePath, data, overwrite?}'),
   A('transfer_file', 'files', 'workspace', true, '跨环境文件中转（Host 中继）', '{fromEnvironmentId, fromPath, toEnvironmentId, toPath, overwrite?}'),
+  A('create_branch_advanced', 'branches', 'workspace', false, '创建会话分支（可选独立Worktree/未提交继承/环境/权限）', '{mode, title?, workspace?, environmentId?, model?, thinkingLevel?, permission?, start?, task?}'),
+  A('branch_diff', 'branches', 'workspace', false, '查看分支相对起点的成果', '{sessionId?}', true),
+  A('check_conflicts', 'branches', 'workspace', false, '预检分支成果应用到目标的冲突', '{sessionId, targetSessionId?}', true),
+  A('apply_branch', 'branches', 'workspace', true, '应用分支成果到目标工作区（需审批）', '{sessionId, targetSessionId?, overwrite?}'),
   A('list_artifacts', 'files', 'internal', false, '列出会话产物', '{}', true),
   // 搜索（Web 搜索/抓取设置；apiKey/auth 为凭据）
   A('search_settings', 'search', 'internal', 'credentials', '更新 Web 搜索/抓取设置（返回已脱敏视图）', '{search?:{provider, apiKey?, clearKey?, baseUrl?, auth?, custom?, ...}, fetch?:{...}}'),
@@ -179,8 +184,10 @@ const CREDENTIAL_KEYS = ['key', 'apiKey', 'headers', 'auth', 'clearKey']
 const hasCredentialField = (obj) =>
   !!obj && typeof obj === 'object' && CREDENTIAL_KEYS.some((key) => Object.hasOwn(obj, key) && obj[key] != null && obj[key] !== '')
 
+const SESSION_CREATE = new Set(['create_and_prompt','create_and_run','new','fork','fork_at','create_branch_advanced','session_environment'])
 export function isSensitive(entry, params = {}) {
   if (entry.sensitive === true) return true
+  if (SESSION_CREATE.has(entry.name) && (hasPermissionField(params) || hasPermissionField(params.preferences) || (params.permission && params.permission !== 'inherit'))) return true
   if (entry.sensitive === 'permission')
     return hasPermissionField(params) || hasPermissionField(params.patch)
   if (entry.sensitive === 'credentials')
@@ -285,6 +292,16 @@ export function createManagementService({ invoke, listSessions }) {
     else if (ctx.sessionId && SESSION_DEFAULT_GLOBAL.has(name) && p.id == null) p.id = ctx.sessionId
     if (p.id != null && !NON_SESSION_ID.has(name) && typeof listSessions === 'function')
       check(listSessions().some((s) => s.id === p.id), '会话不存在')
+    // 跨入口权限一致性：Agent 经管理入口创建/派生会话时，权限不得宽于发起会话。
+    if (ctx.sessionId && SESSION_CREATE.has(name) && typeof listSessions === 'function') {
+      const caller = listSessions().find((x) => x.id === ctx.sessionId)
+      const callerMode = caller?.preferences?.permissionMode || 'ask'
+      if (p.preferences && typeof p.preferences === 'object') {
+        if (p.preferences.permissionMode) p.preferences.permissionMode = clampPermission(callerMode, p.preferences.permissionMode)
+        if (callerMode !== 'full') { delete p.preferences.allow; delete p.preferences.deny; delete p.preferences.write; delete p.preferences.shell; delete p.preferences.web }
+      }
+      if (p.permission && p.permission !== 'inherit') p.permission = clampPermission(callerMode, p.permission)
+    }
     if (isSensitive(entry, p)) {
       check(typeof ctx.ask === 'function', '敏感操作需要用户审批，当前上下文不可审批')
       const target = p.id

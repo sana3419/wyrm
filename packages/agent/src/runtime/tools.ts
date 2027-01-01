@@ -35,16 +35,29 @@ export function nativeTools(host) {
     if (host.createBranch)
         tools.push({
             name: 'create_branch', label: '创建会话分支', executionMode: 'sequential',
-            description: '仅主对话可创建持久分支。blank 从空白开始，full 继承当前完整对话。沿用工作目录、模型和权限。提供 task 会立即独立运行一次并可用 send_message 向主对话报告，否则仅创建。按用户意图创建，勿重复派生。',
+            description: '仅主对话可创建持久分支。blank 空白/full 继承对话。workspace.mode=worktree 创建独立 Git Worktree（运行中也可派生，不改动本会话目录），includeUncommitted 可继承未提交修改；shared 共享目录。permission 不得宽于父。提供 task+start 立即独立运行。按用户意图创建，勿重复派生。',
             parameters: Type.Object({
                 mode: Type.Union([Type.Literal('blank'), Type.Literal('full')]),
                 title: Type.Optional(Type.String({ minLength: 1, maxLength: 100 })),
                 task: Type.Optional(Type.String({ minLength: 1, maxLength: 32000 })),
+                workspace: Type.Optional(Type.Object({
+                    mode: Type.Union([Type.Literal('shared'), Type.Literal('worktree'), Type.Literal('existing-worktree'), Type.Literal('directory')]),
+                    base: Type.Optional(Type.String()),
+                    includeUncommitted: Type.Optional(Type.Boolean()),
+                    includeUntracked: Type.Optional(Type.Union([Type.Boolean(), Type.Array(Type.String())])),
+                    branchName: Type.Optional(Type.String()),
+                    path: Type.Optional(Type.String()),
+                })),
+                environmentId: Type.Optional(Type.String()),
+                model: Type.Optional(Type.String()),
+                thinkingLevel: Type.Optional(Type.String()),
+                permission: Type.Optional(Type.String()),
+                start: Type.Optional(Type.Boolean()),
             }),
             async execute(_, p) {
                 if (!host.createBranch)
                     throw Error('只有活动的主对话可以派生分支');
-                return answer(JSON.stringify(host.createBranch(p)));
+                return answer(JSON.stringify(await host.createBranch(p)));
             },
         });
     tools.push({
