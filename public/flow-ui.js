@@ -776,9 +776,9 @@
   }
   async function resolveHuman(approved) {
     if (!humanReq) return
-    const { runId, nodeId } = humanReq
+    const { runId, nodeId, nodePath } = humanReq
     try {
-      const r = await api('flow_human_resolve', { runId, nodeId, approved })
+      const r = await api('flow_human_resolve', { runId, nodeId, nodePath, approved })
       if (!r.resolved) notify('该等待已失效（可能已处理或服务重启）')
       log('人工' + (approved ? '批准' : '拒绝') + ' · ' + nodeId)
     } catch (e) { notify('提交失败：' + e.message) }

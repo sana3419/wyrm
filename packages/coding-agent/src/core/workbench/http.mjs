@@ -2348,7 +2348,7 @@ async function action(p) {
     case 'flow_run': return flowService.run(p.workflow || flowService.loadFlow(p.id), p.params, { runId: p.runId, environmentId: p.environmentId || envIdOf(real), cwd: p.cwd, owner: (real || s).id, model: p.model || real?.model || s.model || undefined })
     case 'flow_resume': return flowService.resume(p.workflow || flowService.loadFlow(p.id), p.params, { runId: p.runId, environmentId: p.environmentId || envIdOf(real), cwd: p.cwd, owner: (real || s).id, model: p.model || real?.model || s.model || undefined })
     case 'flow_debug': return flowService.debugNode(p.workflow || flowService.loadFlow(p.id), p.nodeId, p.params, { runId: p.runId, environmentId: p.environmentId || envIdOf(real), cwd: p.cwd, owner: (real || s).id, model: p.model || real?.model || s.model || undefined })
-    case 'flow_human_resolve': return { resolved: flowService.resolveHuman(p.runId, p.nodeId, p.value ?? { approved: p.approved !== false }) }
+    case 'flow_human_resolve': return { resolved: flowService.resolveHuman(p.runId, p.nodeId, p.value ?? { approved: p.approved !== false }, p.nodePath) }
     case 'resource_list': return resources_list(p)
     case 'resource_read': return flowService.resources.readResource(home, p.id, { maxBytes: p.maxBytes })
     case 'resource_transfer': return flowService.resources.transferResource(home, p.id, await environments.getProvider(p.environmentId || 'local'), p.path, { overwrite: p.overwrite })

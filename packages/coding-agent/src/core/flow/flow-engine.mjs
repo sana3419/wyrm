@@ -241,7 +241,7 @@ async function execNode(n, inputs, scope, ctx, state, nodePath) {
     }
     case 'human': case 'approval': {
       if (!ctx.humanInput) throw Error('人工节点需要人工输入通道')
-      return await ctx.humanInput(n, p, ctx)
+      return await ctx.humanInput(n, p, { ...ctx, nodeId: n.id, nodePath })
     }
     case 'code': case 'script': {
       const executeCode = ctx.runCode || ((options, context) => runCode(ctx.provider, options, context))

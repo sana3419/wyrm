@@ -86,43 +86,52 @@ export function createFlowService({ home, registry, environments, backend, store
     if (interrupted?.status === 'running') writeRun(id, { status: 'interrupted', interruptedAt: Date.now() })
   }
   const humanWaiters = new Map()
-  const humanKey = (runId, nodeId) => runId + '/' + nodeId
+  const humanKey = (runId, nodePath) => runId + '/' + nodePath
   const waitHuman = async (n, p, ctx) => {
     const run = readRun(ctx.runId)
-    if (run?.resolutions && Object.hasOwn(run.resolutions, n.id)) return run.resolutions[n.id]
-    const key = humanKey(ctx.runId, n.id)
+    const nodePath = ctx.nodePath || n.id
+    if (run?.resolutions && Object.hasOwn(run.resolutions, nodePath)) return run.resolutions[nodePath]
+    if (!ctx.nodePath && run?.resolutions && Object.hasOwn(run.resolutions, n.id)) return run.resolutions[n.id]
+    const key = humanKey(ctx.runId, nodePath)
     if (humanWaiters.has(key)) {
       const prompt = p.prompt || p.title || '需要人工确认'
-      writeRun(ctx.runId, { status: 'waiting', waiting: { nodeId: n.id, prompt }, resolutions: run?.resolutions || {} })
-      onHumanWaiting?.({ runId: ctx.runId, nodeId: n.id, prompt })
+      writeRun(ctx.runId, { status: 'waiting', waiting: { nodeId: n.id, nodePath, prompt }, resolutions: run?.resolutions || {} })
+      onHumanWaiting?.({ runId: ctx.runId, nodeId: n.id, nodePath, prompt })
       return humanWaiters.get(key).promise
     }
     const prompt = p.prompt || p.title || '需要人工确认'
     let resolveWaiter
     const promise = new Promise((resolve) => { resolveWaiter = resolve })
     humanWaiters.set(key, { promise, resolve: resolveWaiter })
-    writeRun(ctx.runId, { status: 'waiting', waiting: { nodeId: n.id, prompt }, resolutions: run?.resolutions || {} })
-    onHumanWaiting?.({ runId: ctx.runId, nodeId: n.id, prompt })
+    writeRun(ctx.runId, { status: 'waiting', waiting: { nodeId: n.id, nodePath, prompt }, resolutions: run?.resolutions || {} })
+    onHumanWaiting?.({ runId: ctx.runId, nodeId: n.id, nodePath, prompt })
     return promise
   }
-  const resolveHuman = (runId, nodeId, value) => {
+  const resolveHuman = (runId, nodeId, value, nodePath) => {
     safeId(runId, '运行')
-    const key = humanKey(runId, nodeId)
-    const waiter = humanWaiters.get(key)
     const run = readRun(runId)
+    let path = nodePath
+    if (!path && run?.waiting?.nodeId === nodeId) path = run.waiting.nodePath
+    if (!path) {
+      const matches = [...humanWaiters.keys()].filter((key) => key.startsWith(runId + '/') && (key === runId + '/' + nodeId || key.endsWith('/' + nodeId)))
+      if (matches.length === 1) path = matches[0].slice(runId.length + 1)
+    }
+    const keyPath = path || nodeId
+    const key = humanKey(runId, keyPath)
+    const waiter = humanWaiters.get(key)
     if (waiter) {
       humanWaiters.delete(key)
-      writeRun(runId, { status: 'running', waiting: null, resolutions: { ...(run?.resolutions || {}), [nodeId]: value } })
+      writeRun(runId, { status: 'running', waiting: null, resolutions: { ...(run?.resolutions || {}), [keyPath]: value } })
       waiter.resolve(value)
       return true
     }
-    if (run?.status === 'waiting' && run.waiting?.nodeId === nodeId) {
-      writeRun(runId, { status: 'ready', waiting: null, resolutions: { ...(run?.resolutions || {}), [nodeId]: value } })
+    if (run?.status === 'waiting' && run.waiting?.nodeId === nodeId && (!path || run.waiting.nodePath === path)) {
+      writeRun(runId, { status: 'ready', waiting: null, resolutions: { ...(run?.resolutions || {}), [keyPath]: value } })
       return true
     }
     return false
   }
-  async function run(wf, params, { runId, environmentId, cwd, owner, signal, resumeValues, model: defaultModel } = {}) {
+  async function executeRun(wf, params, { runId, environmentId, cwd, owner, signal, resumeValues, model: defaultModel } = {}) {
     const rid = safeId(runId || ('fr-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8)), '运行')
     const prior = readRun(rid)
     if (prior && !resumeValues) throw Object.assign(Error('运行 ID 已存在，请使用 flow_resume 恢复或新建 runId'), { code: 'EEXIST' })
@@ -163,7 +172,19 @@ export function createFlowService({ home, registry, environments, backend, store
       },
       capability, media: {
         generateImage: (p, c) => mediaAction('image', p, { ...c, runId: rid }),
-        submitVideo: (p, c) => mediaAction('video', p, { ...c, runId: rid, owner: effectiveOwner }),
+        submitVideo: async (p, c) => {
+          let task = await mediaAction('video', p, { ...c, runId: rid, owner: effectiveOwner })
+          if (task.status === 'unknown') throw Object.assign(Error('视频任务状态未知，请先对账'), { code: 'MEDIA_TASK_UNKNOWN' })
+          while (!tasks.TERMINAL_TASK_STATUSES.includes(task.status)) {
+            if (signal?.aborted) throw Object.assign(Error('Flow 已取消'), { code: 'ECANCELLED' })
+            await new Promise((resolve) => setTimeout(resolve, 250))
+            task = tasks.getTask(home, task.id)
+            if (!task) throw Object.assign(Error('视频任务记录丢失'), { code: 'ENOENT' })
+            if (task.status === 'unknown') throw Object.assign(Error('视频任务状态未知，请先对账'), { code: 'MEDIA_TASK_UNKNOWN' })
+          }
+          if (task.status !== 'completed') throw Object.assign(Error('视频任务未成功完成：' + task.status), { code: 'MEDIA_TASK_FAILED' })
+          return task
+        },
         synthesizeSpeech: (p, c) => mediaAction('tts', p, { ...c, runId: rid }),
         transcribeAudio: (p, c) => mediaAction('asr', p, { ...c, runId: rid }),
       },
@@ -197,9 +218,19 @@ export function createFlowService({ home, registry, environments, backend, store
       throw error
     }
   }
+  const activeRuns = new Map()
+  async function run(wf, params, opts = {}) {
+    const requested = opts.runId
+    if (requested && activeRuns.has(requested)) return activeRuns.get(requested)
+    const execution = executeRun(wf, params, opts)
+    if (requested) activeRuns.set(requested, execution)
+    try { return await execution } finally {
+      if (requested && activeRuns.get(requested) === execution) activeRuns.delete(requested)
+    }
+  }
   const resume = (wf, params, opts = {}) => {
     const prior = readRun(opts.runId)
-    return run(wf || prior?.workflow, params ?? prior?.params, {
+    return run(prior?.workflow || wf, params ?? prior?.params, {
       ...opts, resumeValues: new Map(Object.entries(readState(opts.runId))),
     })
   }
