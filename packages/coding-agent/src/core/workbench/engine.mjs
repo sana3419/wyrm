@@ -313,6 +313,8 @@ export async function engine(home, workflows, registry) {
   function gatewayDeclared(gw) {
     const decl = {}
     for (const f of ['name', 'contextWindow', 'maxTokens', 'reasoning', 'input', 'thinkingLevelMap']) if (gw?.[f] != null) decl[f] = gw[f]
+    // 与 resolveModelCapabilities 的 supports1m 合成规则保持一致，否则恢复自动会丢掉 1M 上下文。
+    if (gw?.contextWindow == null && gw?.supports1m) decl.contextWindow = 1000000
     if (gw?.provider) decl.provider = gw.provider
     if (gw?.upstreamModel) decl.upstreamModel = gw.upstreamModel
     return decl
@@ -328,7 +330,9 @@ export async function engine(home, workflows, registry) {
     const dev = await loadModelsDev(home).catch(() => null)
     const mappingChanged = []
     p.models = (p.models || []).map((m) => {
-      const gw = byId.get(m.id) || {}
+      // 网关本次未返回该模型（列表暂缺/临时省略）：保持原样，不清空网关声明基线。
+      if (!byId.has(m.id)) return m
+      const gw = byId.get(m.id)
       const r = resolveModelCapabilities(m, gw, { modelsDev: dev })
       if (r.mappingChanged) mappingChanged.push({ id: m.id, from: m.upstreamModel, to: r.model.upstreamModel })
       // 只保留网关当前声明（裁剪已不再声明的过期键，映射变更后不复活旧值）。
@@ -350,7 +354,8 @@ export async function engine(home, workflows, registry) {
         const discovered = await discoverProviderModels({ id: pid, baseUrl: p.baseUrl, api: p.api, key: '' }, p)
         const byId = new Map(discovered.map((d) => [d.id, d]))
         p.models = (p.models || []).map((m) => {
-          const gw = byId.get(m.id) || {}
+          if (!byId.has(m.id)) return m
+          const gw = byId.get(m.id)
           const r = resolveModelCapabilities(m, gw, { modelsDev: dev })
           if (r.mappingChanged) notices.push({ provider: pid, id: m.id, from: m.upstreamModel, to: r.model.upstreamModel })
           r.model.declared = gatewayDeclared(gw)
