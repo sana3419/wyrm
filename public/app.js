@@ -247,9 +247,10 @@ function newDraft() {
   // 继承当前会话/草稿的运行环境，避免「远程会话新建草稿」落回本机却带远程目录。
   const inhEnv = (s ? (s.environmentId || s.environment) : null) || 'local'
   const env = inhEnv !== 'local' ? envOf(inhEnv) : null
+  const localProject = data.projects.find((p) => envIdOf(p) === 'local')
   const cwd = inhEnv !== 'local'
     ? (s?.cwd || env?.defaultCwd || env?.info?.home || '~')
-    : (data.settings?.defaultCwd || s?.cwd || data.projects[0]?.cwd || '')
+    : (data.settings?.defaultCwd || s?.cwd || localProject?.cwd || '')
   return {
     draftId: crypto.randomUUID(),
     environment: inhEnv,
@@ -2999,8 +3000,12 @@ document.onclick = async (e) => {
       const d = draftStash().find((x) => x.draftId === v)
       if (!d) return toast('草稿已不存在')
       // 先把目标草稿移出暂存栈，再压入当前草稿：避免栈满 20 条时把要恢复的这条挤出并被释放附件。
+      // startDraft 若抛异常则把目标放回暂存栈，避免丢失。
       localStorage.wyrmDraftStash = JSON.stringify(draftStash().filter((x) => x.draftId !== v))
-      startDraft(undefined, true)
+      try { startDraft(undefined, true) } catch (error) {
+        try { localStorage.wyrmDraftStash = JSON.stringify([d, ...draftStash().filter((x) => x.draftId !== v)].slice(0, 20)) } catch {}
+        throw error
+      }
       draft = { ...newDraft(), branch: '', createBranch: false, independent: false, ...d,
         preferences: { ...(d.preferences || {}) }, draftId: crypto.randomUUID() }
       if (typeof attSanitizeDraft === 'function') attSanitizeDraft(draft.attachments)

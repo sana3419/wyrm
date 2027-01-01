@@ -158,7 +158,7 @@ function settingsCategoryContent() {
   if (settingsCategory === 'general') return '<h3>常规</h3>' +
     settingsRow('界面语言', settingsSelect('language', 'zh-CN', [['zh-CN', '简体中文']]), '当前版本仅提供简体中文') +
     settingsRow('启动行为', settingsSelect('startup', localStorage.wyrmStartup || 'restore', [['restore', '恢复上次会话'], ['draft', '新建空白会话']])) +
-    settingsRow('默认工作目录', '<button class="outline" data-a="settingsdefaultcwd">' + esc(st.defaultCwd || data.projects.find((p) => envIdOf(p) === 'local')?.cwd || '未设置') + '</button>') +
+    settingsRow('默认工作目录', '<button class="outline" data-a="settingsdefaultcwd">' + esc(st.defaultCwd || data.projects.find((p) => envIdOf(p) === 'local')?.cwd || '主目录（~）') + '</button>') +
     settingsRow('消息发送快捷键', settingsSelect('sendKey', localStorage.wyrmSendKey || 'enter', [['enter', 'Enter 发送 / Shift+Enter 换行'], ['ctrl-enter', 'Ctrl+Enter 发送']])) +
     settingsRow('自动生成会话标题', '<input type="checkbox" name="autoTitle" ' + (st.autoTitle !== false ? 'checked' : '') + '>') +
     '<p class="hint">保存后应用于本机。</p>'
