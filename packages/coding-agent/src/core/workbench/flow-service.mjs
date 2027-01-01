@@ -8,6 +8,12 @@ import * as media from '../flow/media.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
 
+export const MODEL_PURPOSES = Object.freeze(['chat', 'flow', 'title', 'summary', 'image', 'video', 'tts', 'asr'])
+export function resolveModelChoice({ override, purpose = 'flow', defaults = {}, fallback = '' } = {}) {
+  const clean = (value) => typeof value === 'string' ? value.trim() : ''
+  return clean(override) || clean(defaults[purpose]) || clean(defaults.chat) || clean(fallback)
+}
+
 function safeId(value, label) {
   const id = String(value ?? '')
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(id) || id.includes('..')) {
@@ -23,9 +29,22 @@ function writeJson(file, value) {
   fs.renameSync(tmp, file)
 }
 
-export function createFlowService({ home, registry, environments, backend, store, onHumanWaiting }) {
+export function createFlowService({ home, registry, environments, backend, store, onHumanWaiting, getModelDefaults, resolveCredential }) {
   const capability = createCapabilityRegistry({ home, registry, environments })
   const presets = media.presetStore(home)
+  const modelDefaults = () => getModelDefaults?.() || {}
+  const mediaContext = (ctx = {}) => ({ ...ctx, modelDefaults: modelDefaults(), resolveCredential })
+  const mediaAction = (kind, params, ctx = {}) => {
+    const p = params || {}, c = mediaContext(ctx)
+    if (kind === 'image') return media.generateImage(home, p.config || {}, p, c)
+    if (kind === 'video') return media.submitVideo(home, p.config || {}, p, c)
+    if (kind === 'tts') return media.synthesizeSpeech(home, p.config || {}, p, c)
+    return media.transcribeAudio(home, p.config || {}, p, c)
+  }
+  // capability.mjs 保留旧默认值；服务入口在这里统一拦截，避免正式模式隐式 mock。
+  const invokeCapability = capability.invoke.bind(capability)
+  const capabilityMedia = { 'media.image': 'image', 'media.video': 'video', 'media.tts': 'tts', 'media.asr': 'asr' }
+  capability.invoke = (id, params, ctx = {}) => capabilityMedia[id] ? mediaAction(capabilityMedia[id], params, ctx) : invokeCapability(id, params, ctx)
   const legacyFlowDir = path.join(home, 'flows')
   const runRoot = path.join(home, 'flow-runs')
   fs.mkdirSync(runRoot, { recursive: true })
@@ -104,7 +123,6 @@ export function createFlowService({ home, registry, environments, backend, store
     }
     return false
   }
-  const presetConfig = (id) => presets.list().find((p) => p.id === id)?.config
   async function run(wf, params, { runId, environmentId, cwd, owner, signal, resumeValues, model: defaultModel } = {}) {
     const rid = safeId(runId || ('fr-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8)), '运行')
     const prior = readRun(rid)
@@ -128,16 +146,16 @@ export function createFlowService({ home, registry, environments, backend, store
     }
     const ctx = {
       runId: rid, cwd: effectiveCwd, environmentId: effectiveEnvironmentId,
-      provider, signal, defaultModel: effectiveModel,
+      provider, signal, defaultModel: effectiveModel, modelDefaults: modelDefaults(), resolveCredential,
       capability, media: {
-        generateImage: (p, c) => media.generateImage(home, p.config || presetConfig(p.preset) || { mode: 'mock' }, p, { ...c, runId: rid }),
-        submitVideo: (p, c) => media.submitVideo(home, p.config || presetConfig(p.preset) || { mode: 'mock' }, p, { ...c, runId: rid, owner: effectiveOwner }),
-        synthesizeSpeech: (p, c) => media.synthesizeSpeech(home, p.config || { mode: 'mock' }, p, { ...c, runId: rid }),
-        transcribeAudio: (p, c) => media.transcribeAudio(home, p.config || { mode: 'mock' }, p, { ...c, runId: rid }),
+        generateImage: (p, c) => mediaAction('image', p, { ...c, runId: rid }),
+        submitVideo: (p, c) => mediaAction('video', p, { ...c, runId: rid, owner: effectiveOwner }),
+        synthesizeSpeech: (p, c) => mediaAction('tts', p, { ...c, runId: rid }),
+        transcribeAudio: (p, c) => mediaAction('asr', p, { ...c, runId: rid }),
       },
       callModel: async (p, inputs, c) => {
-        const model = p.model || c.defaultModel
-        if (!model) throw Object.assign(Error('模型节点未选择模型，且当前运行没有默认模型'), { code: 'EINVAL' })
+        const model = resolveModelChoice({ override: p.model, purpose: p.purpose || 'flow', defaults: c.modelDefaults, fallback: c.defaultModel })
+        if (!model) throw Object.assign(Error('模型节点未选择模型，且用途默认与 chat 默认均未配置'), { code: 'EINVAL' })
         if (typeof backend?.completeModel !== 'function') throw Error('模型服务尚未就绪')
         const prompt = p.prompt
         if (typeof prompt !== 'string' || !prompt.trim()) throw Object.assign(Error('模型节点提示词不能为空'), { code: 'EINVAL' })
@@ -172,7 +190,24 @@ export function createFlowService({ home, registry, environments, backend, store
     })
   }
   return {
-    capability, resources, tasks, media, presets,
+    capability, resources, tasks, media: {
+      generateImage: (p, c = {}) => mediaAction('image', p, c),
+      submitVideo: (p, c = {}) => mediaAction('video', p, c),
+      synthesizeSpeech: (p, c = {}) => mediaAction('tts', p, c),
+      transcribeAudio: (p, c = {}) => mediaAction('asr', p, c),
+      queryVideo: (p, c = {}) => {
+        const task = tasks.getTask(home, p.id)
+        const preset = p.preset ? presets.get(p.preset) : null
+        return media.queryVideo(home, p.config || preset || {}, task, mediaContext(c))
+      },
+      testPreset: (p, c = {}) => media.testMediaPreset(home, p.id, p, mediaContext(c)),
+    }, presets,
+    getTask: (id) => tasks.getTask(home, id),
+    pollTask: (p, c = {}) => {
+      const task = tasks.getTask(home, p.id)
+      const preset = p.preset ? presets.get(p.preset) : null
+      return media.queryVideo(home, p.config || preset || {}, task, mediaContext(c))
+    },
     validate, saveFlow, loadFlow,
     listFlows: () => store.search(''),
     listVersions: (id) => store.versions(safeId(id, '工作流')),

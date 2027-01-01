@@ -10,6 +10,11 @@ let providerClearKey = false
 let providerFetchSeq = 0
 let providerExpanded = null
 let searchClearKeys = []
+const MODEL_PURPOSES = [
+  ['chat', '对话'], ['flow', 'Flow'], ['title', '标题'], ['summary', '摘要'],
+  ['image', '图片'], ['video', '视频'], ['tts', '语音合成'], ['asr', '语音识别'],
+]
+let mediaPresetDraft = null
 // Keep only edited pages, scoped to this window and never persisted to disk.
 const settingsDraft = {}
 let settingsInitial = ''
@@ -21,7 +26,7 @@ function settingsFields() {
   return draft
 }
 function captureSettingsForm() {
-  if (!modal.querySelector('.settings-shell') || !settingsCategory || settingsEditingProvider || envEditing) return
+  if (!modal.querySelector('.settings-shell') || !settingsCategory || settingsEditingProvider || envEditing || settingsCategory === 'media') return
   const draft = settingsFields()
   if (JSON.stringify(draft) === settingsInitial) delete settingsDraft[settingsCategory]
   else settingsDraft[settingsCategory] = draft
@@ -45,7 +50,7 @@ function restoreSettingsForm() {
 }
 const settingsCategories = [
   ['general', '常规', 'settings-2'], ['appearance', '外观', 'palette'], ['models', '模型与供应商', 'cpu'],
-  ['agent', 'Agent', 'bot'], ['permissions', '权限与安全', 'shield-check'], ['search', '联网搜索', 'globe'],
+  ['media', '媒体预设', 'image'], ['agent', 'Agent', 'bot'], ['permissions', '权限与安全', 'shield-check'], ['search', '联网搜索', 'globe'],
   ['workspace', '工作区与 Git', 'folder-git'], ['environments', '运行环境', 'server'],
   ['notifications', '通知', 'bell'], ['hooks', 'Hooks', 'webhook'],
   ['data', '数据管理', 'database'], ['about', '关于 Wyrm', 'info'],
@@ -55,6 +60,10 @@ function settingsRow(label, control, hint = '') {
 }
 function settingsSelect(name, value, options, autosave = '') {
   return '<select name="' + name + '"' + (autosave ? ' data-autosave="1"' : '') + '>' + options.map(([v, t]) => '<option value="' + esc(v) + '"' + (String(v) === String(value) ? ' selected' : '') + '>' + esc(t) + '</option>').join('') + '</select>'
+}
+function modelPurposeSelect(purpose, value) {
+  const options = [['', purpose === 'chat' ? '未设置' : '未设置（回退 chat）'], ...(data.models || []).map((m) => [m.key, m.label])]
+  return settingsSelect('modelDefault_' + purpose, value, options).replace('<select ', '<select data-model-purpose="' + purpose + '" ')
 }
 function applyAppearance() {
   const a = JSON.parse(localStorage.wyrmAppearance || '{}')
@@ -162,7 +171,10 @@ function settingsCategoryContent() {
   }
   if (settingsCategory === 'models') {
     if (settingsEditingProvider) return providerEditForm(settingsEditingProvider)
-    return settingsRow('默认模型', settingsSelect('defaultModel', st.defaultModel || '', [['', '未设置'], ...(data.models || []).map((m) => [m.key, m.label])], 'autosave')) +
+    const defaults = st.modelDefaults || {}
+    return '<h3>用途默认模型</h3><p class="hint">模型节点按「节点覆盖 → 用途默认 → chat 默认」解析；媒体服务未指定 model 时使用对应用途默认。</p>' +
+      settingsRow('对话默认（chat）', modelPurposeSelect('chat', defaults.chat || st.defaultModel || '')) +
+      MODEL_PURPOSES.slice(1).map(([purpose, label]) => settingsRow(label + '默认（' + purpose + '）', modelPurposeSelect(purpose, defaults[purpose] || ''))).join('') +
       settingsRow('默认推理力度', settingsSelect('defaultThinking', st.defaultThinking || 'medium', defaultThinkingOptions(), 'autosave')) +
       '<div class="row prov-head"><span class="grow">供应商</span>' + btn('addprovider', icon('plus') + '添加', 'outline tiny') + '</div>' +
       (data.providers || []).map((p) => {
@@ -175,6 +187,7 @@ function settingsCategoryContent() {
       }).join('') +
       (!data.providers?.length ? '<p class="hint">尚未配置供应商。添加后可选择多个模型。</p>' : '')
   }
+  if (settingsCategory === 'media') return mediaPresetsHtml()
   if (settingsCategory === 'agent') return '<h3>Agent 默认行为</h3>' +
     settingsRow('默认输出风格', '<input name="outputStyle" value="' + esc(st.outputStyle || '') + '" placeholder="例如：简洁、先结论后证据">') +
     settingsRow('子代理并发上限', '<input type="number" name="concurrency" min="0" value="' + (st.concurrency || 0) + '">', '0 表示不限制') +
@@ -221,6 +234,40 @@ function settingsCategoryContent() {
       '<p class="hint">仅导出 workspace.json（会话文本、工具输出与设置）；不含模型密钥、技能、工作流模板与底层会话文件，不是完整数据目录备份。</p>'
   }
   return '<div class="about"><img src="/brand/wyrm.svg" width="64" height="64"><h2>Wyrm</h2><p>v' + esc(data.version || '') + '</p><p>独立 Agent 工作台 · Node.js · SQLite · HTTP/SSE</p><p>Fork 自 Pi v1.12.0，保留 MIT 许可与上游署名。</p><p class="hint">诊断信息：' + esc(data.home) + '</p></div>'
+}
+// ── 媒体预设设置页 ────────────────────────────────────────────────────────
+function mediaPresetsHtml() {
+  if (mediaPresetDraft) return mediaPresetForm()
+  const presets = data.presets || []
+  return '<div class="row"><h3 class="grow">媒体预设</h3>' + btn('presetnew', icon('plus') + '添加预设', 'primary') + '</div>' +
+    '<p class="hint">正式模式缺少 baseUrl、model 或凭据引用时返回 MEDIA_NOT_CONFIGURED，不会自动模拟。凭据仅保存 provider:供应商ID / env:环境变量 / auth:认证ID 引用，不保存明文。</p>' +
+    (presets.length ? presets.map((p) => {
+      const effectiveModel = p.model || data.settings?.modelDefaults?.[p.kind] || data.settings?.modelDefaults?.chat || data.settings?.defaultModel
+      const missing = [!p.baseUrl && 'baseUrl', !effectiveModel && 'model', !p.credentialRef && 'credentialRef'].filter(Boolean)
+      return '<div class="provider-row"><div class="grow"><b>' + esc(p.id) + '</b> <small>' + esc(p.kind) + ' · ' + esc(p.protocol || 'openai') + '</small>' +
+        '<small>' + esc([p.provider, p.model, p.baseUrl, p.credentialRef].filter(Boolean).join(' · ')) + '</small>' +
+        (missing.length ? '<small class="env-error">未配置：' + esc(missing.join(', ')) + '</small>' : '<small>timeout ' + esc(p.timeoutMs || 30000) + 'ms' + (p.costLimit != null ? ' · costLimit ' + esc(p.costLimit) : '') + '</small>') + '</div>' +
+        btn('presettest', '测试', 'outline tiny', p.id) + btn('presetedit', '编辑', 'outline tiny', p.id) + btn('presetdelete', '删除', 'outline tiny danger', p.id) + '</div>'
+    }).join('') : '<p class="hint">尚未配置媒体预设。Flow 媒体节点可选择预设；空 config 不会遮蔽预设。</p>') +
+    '<p class="hint">仅开发调试可使用 WYRM_MEDIA_MOCK=1，或在单次节点 config 中显式设置 mode: "mock"。</p>'
+}
+function mediaPresetForm() {
+  const p = mediaPresetDraft
+  const json = (value) => JSON.stringify(value || {}, null, 2)
+  return '<div class="row"><h3 class="grow">' + (p.__new ? '添加媒体预设' : '编辑媒体预设') + '</h3>' + btn('presetcancel', '返回', 'outline tiny') + '</div>' +
+    '<div class="grid2"><label>预设 ID<input name="presetId" value="' + esc(p.id || '') + '"' + (p.__new ? '' : ' readonly') + ' placeholder="例如 openai-image"></label>' +
+    '<label>类型' + settingsSelect('presetKind', p.kind || 'image', [['image', '图片'], ['video', '视频'], ['tts', '语音合成'], ['asr', '语音识别']]) + '</label></div>' +
+    '<div class="grid2"><label>Provider<input name="presetProvider" value="' + esc(p.provider || '') + '" placeholder="openai / custom"></label>' +
+    '<label>协议' + settingsSelect('presetProtocol', p.protocol || 'openai', [['openai', 'OpenAI 兼容'], ['http-json', 'HTTP JSON']]) + '</label></div>' +
+    '<label>Base URL</label><input name="presetBaseUrl" value="' + esc(p.baseUrl || '') + '" placeholder="https://api.example.com/v1">' +
+    '<div class="grid2"><label>模型<input name="presetModel" value="' + esc(p.model || '') + '" placeholder="留空使用用途默认模型"></label>' +
+    '<label>凭据引用<input name="presetCredentialRef" value="' + esc(p.credentialRef || '') + '" placeholder="provider:wyrm 或 env:MEDIA_API_KEY"></label></div>' +
+    '<label>默认参数（JSON）</label><textarea name="presetDefaults" rows="3">' + esc(json(p.defaults)) + '</textarea>' +
+    '<label>参数 Schema（JSON，可含 required/properties/default）</label><textarea name="presetParamSchema" rows="4">' + esc(json(p.paramSchema)) + '</textarea>' +
+    '<label>路径（JSON）</label><textarea name="presetPaths" rows="3" placeholder="{&quot;generate&quot;:&quot;/v1/images/generations&quot;}">' + esc(json(p.paths)) + '</textarea>' +
+    '<div class="grid2"><label>超时（ms）<input type="number" name="presetTimeout" min="1" max="600000" value="' + esc(p.timeoutMs || 30000) + '"></label>' +
+    '<label>费用上限<input type="number" name="presetCostLimit" min="0" step="0.01" value="' + esc(p.costLimit ?? '') + '" placeholder="未知"></label></div>' +
+    '<div class="row" style="justify-content:flex-end;margin-top:14px">' + btn('presetsave', '保存预设', 'primary') + '</div>'
 }
 // ── 运行环境设置页 ────────────────────────────────────────────────────────
 // 列表 / 添加 / 编辑 / 删除（会话保留）/ 检测连接 / 重连 / 更新 Bridge / 清理缓存。
@@ -429,5 +476,70 @@ function providerEditForm(id) {
     '<div class="row"><input name="manualModel" placeholder="手动输入模型 ID"><button type="button" class="outline" data-a="addmanualmodel">添加</button></div>' +
     '<footer class="row settings-footer provider-actions">' + btn('fetchprovider', '获取模型列表', 'outline') + btn('testprovider', '测试连接', 'outline') + btn('saveprovider', '保存供应商', 'primary') + '</footer>'
 }
+async function reloadSettingsData() {
+  data = (await (await fetch('/state')).json()).payload
+}
+document.addEventListener('change', async (event) => {
+  const select = event.target.closest('select[data-model-purpose]')
+  if (!select || !modal.open || settingsCategory !== 'models') return
+  event.preventDefault()
+  event.stopImmediatePropagation()
+  const previous = select.value, purpose = select.dataset.modelPurpose
+  const modelDefaults = { ...(data.settings?.modelDefaults || {}) }
+  modelDefaults[purpose] = select.value
+  try {
+    const saved = await api('settings_update', { modelDefaults })
+    if (saved?.modelDefaults) data.settings.modelDefaults = saved.modelDefaults
+    if (purpose === 'chat') data.settings.defaultModel = select.value
+    settingsInitial = JSON.stringify(settingsFields())
+  } catch (error) {
+    select.value = previous
+    toast('用途默认模型保存失败：' + error.message)
+  }
+}, true)
+document.addEventListener('click', async (event) => {
+  const button = event.target.closest('[data-a^="preset"]')
+  if (!button || !modal.open || settingsCategory !== 'media') return
+  event.preventDefault()
+  event.stopImmediatePropagation()
+  const action = button.dataset.a, id = button.dataset.v
+  try {
+    if (action === 'presetnew') mediaPresetDraft = { __new: true, kind: 'image', protocol: 'openai', timeoutMs: 30000 }
+    else if (action === 'presetcancel') mediaPresetDraft = null
+    else if (action === 'presetedit') mediaPresetDraft = { ...(data.presets || []).find((p) => p.id === id) }
+    else if (action === 'presetdelete') {
+      if (!confirm('删除媒体预设「' + id + '」？已引用它的节点将变为未配置。')) return
+      await api('preset_delete', { id })
+      await reloadSettingsData()
+      toast('媒体预设已删除')
+    } else if (action === 'presettest') {
+      await api('preset_test', { id })
+      toast('媒体预设测试成功')
+    } else if (action === 'presetsave') {
+      const form = Object.fromEntries(new FormData(modal.querySelector('form')))
+      const parseObject = (name) => {
+        const raw = String(form[name] || '').trim()
+        if (!raw) return {}
+        let value
+        try { value = JSON.parse(raw) } catch { throw Error(name + ' 必须是有效 JSON') }
+        if (!value || typeof value !== 'object' || Array.isArray(value)) throw Error(name + ' 必须是 JSON 对象')
+        return value
+      }
+      const preset = {
+        id: String(form.presetId || '').trim(), kind: form.presetKind,
+        provider: String(form.presetProvider || '').trim(), protocol: form.presetProtocol,
+        baseUrl: String(form.presetBaseUrl || '').trim(), model: String(form.presetModel || '').trim(),
+        credentialRef: String(form.presetCredentialRef || '').trim(),
+        defaults: parseObject('presetDefaults'), paramSchema: parseObject('presetParamSchema'), paths: parseObject('presetPaths'),
+        timeoutMs: Number(form.presetTimeout || 30000), costLimit: form.presetCostLimit === '' ? null : Number(form.presetCostLimit),
+      }
+      await api('preset_save', { preset })
+      await reloadSettingsData()
+      mediaPresetDraft = null
+      toast('媒体预设已保存')
+    }
+    renderSettingsPanel()
+  } catch (error) { toast(error.message || String(error)) }
+}, true)
 applyAppearance()
 matchMedia('(prefers-color-scheme: dark)').addEventListener('change', applyAppearance)

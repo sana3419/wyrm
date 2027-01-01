@@ -39,11 +39,11 @@
     search: { label: '搜索', icon: 'search', group: '工具', hint: '调用已配置的 Web Search。', fields: [T('query', '查询', '{{input.q}}')], adv: [N('maxResults', '结果数', '5')] },
     fetch: { label: '抓取网页', icon: 'globe', group: '工具', hint: '调用已配置的 Web Fetch。', fields: [T('url', '网址', 'https://…')], adv: [N('maxChars', '最大字符', '4000')] },
     http: { label: 'HTTP', icon: 'send', group: '工具', hint: '自定义请求；认证经密钥库引用，不写明文。', fields: [S('method', '方法', ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD'].map((m) => [m, m])), T('url', '地址', 'https://…')], adv: [J('headers', '请求头'), J('body', '请求体'), T('authRef', '密钥引用')] },
-    model: { label: '模型', icon: 'sparkles', group: '模型', hint: '调用已配置的对话模型；未选择时使用运行默认模型。', fields: [A('prompt', '提示词', 5, '{{input.task}}')], adv: [T('model', '模型标识（provider/model）'), T('systemPrompt', '系统提示词'), N('maxTokens', '最大输出 Token', '4096'), N('temperature', '温度', '0.7'), S('format', '输出格式', [['text', '文本'], ['json', 'JSON']])] },
-    image: { label: '图片生成', icon: 'image', group: '模型', hint: '生成图片，产物入资源库（底部「产物」页）。', fields: [A('prompt', '提示词', 3), N('n', '数量', '1'), T('size', '尺寸', '1024x1024')], adv: [T('preset', '服务预设 ID'), J('config', '服务配置'), T('reference', '参考图'), N('seed', '种子')] },
-    video: { label: '视频生成', icon: 'video', group: '模型', hint: '异步任务：提交后在任务中心跟踪。', fields: [A('prompt', '提示词', 3)], adv: [N('duration', '时长秒', '4'), T('ratio', '画幅', '16:9'), T('resolution', '分辨率', '720p'), T('preset', '服务预设 ID'), J('config', '服务配置')] },
-    tts: { label: '语音合成', icon: 'volume-2', group: '模型', hint: '文本转语音，产物入资源库。', fields: [A('text', '文本', 4)], adv: [T('voice', '音色', 'default'), T('language', '语言', 'zh'), N('speed', '语速', '1'), T('format', '格式', 'wav'), J('config', '服务配置')] },
-    asr: { label: '语音识别', icon: 'mic', group: '模型', hint: '音频转文字。', fields: [T('audio', '音频路径或资源 ID')], adv: [T('language', '语言', 'zh'), J('config', '服务配置')] },
+    model: { label: '模型', icon: 'sparkles', group: '模型', hint: '调用已配置模型；按节点 model → 用途默认（默认 flow）→ chat 默认解析。', fields: [A('prompt', '提示词', 5, '{{input.task}}')], adv: [T('model', '模型标识（provider/model）'), S('purpose', '用途', [['flow', 'Flow'], ['chat', '对话'], ['title', '标题'], ['summary', '摘要']]), T('systemPrompt', '系统提示词'), N('maxTokens', '最大输出 Token', '4096'), N('temperature', '温度', '0.7'), S('format', '输出格式', [['text', '文本'], ['json', 'JSON']])] },
+    image: { label: '图片生成', icon: 'image', group: '模型', hint: '生成图片，产物入资源库。需在设置 → 媒体预设配置服务；未配置会明确失败，不自动模拟。', fields: [A('prompt', '提示词', 3), N('n', '数量', '1'), T('size', '尺寸', '1024x1024')], adv: [T('preset', '服务预设 ID'), J('config', '服务配置（空对象不遮蔽预设）'), T('reference', '参考图'), N('seed', '种子')] },
+    video: { label: '视频生成', icon: 'video', group: '模型', hint: '异步任务：提交后在任务中心跟踪。需在设置 → 媒体预设配置服务；未配置不会创建任务。', fields: [A('prompt', '提示词', 3)], adv: [N('duration', '时长秒', '4'), T('ratio', '画幅', '16:9'), T('resolution', '分辨率', '720p'), T('preset', '服务预设 ID'), J('config', '服务配置（空对象不遮蔽预设）')] },
+    tts: { label: '语音合成', icon: 'volume-2', group: '模型', hint: '文本转语音，产物入资源库。需在设置 → 媒体预设配置服务与凭据引用。', fields: [A('text', '文本', 4)], adv: [T('voice', '音色', 'default'), T('language', '语言', 'zh'), N('speed', '语速', '1'), T('format', '格式', 'wav'), T('preset', '服务预设 ID'), J('config', '服务配置（空对象不遮蔽预设）')] },
+    asr: { label: '语音识别', icon: 'mic', group: '模型', hint: '音频转文字。需在设置 → 媒体预设配置服务与凭据引用。', fields: [T('audio', '音频路径或资源 ID')], adv: [T('language', '语言', 'zh'), T('preset', '服务预设 ID'), J('config', '服务配置（空对象不遮蔽预设）')] },
     subflow: { label: '子流程', icon: 'workflow', group: '逻辑', hint: '调用另一个已保存的工作流。', fields: [T('workflow', '工作流 ID')], adv: [J('params', '传入参数')] },
   }
   // 嵌套子图的简化编辑只放叶子节点（容器嵌套请用外层图或子流程）。
@@ -760,6 +760,7 @@
       if (dlg.open) { notify(debugId ? '调试完成' : '运行完成'); activeTab = 'rec' }
       else if (typeof toast === 'function') toast('工作流运行完成：' + (wf.name || wf.id))
     } catch (e) {
+      if (e.code === 'MEDIA_NOT_CONFIGURED') e.message += '。请打开设置 → 媒体预设，配置 baseUrl、model 与凭据引用；正式模式不会自动模拟。'
       runError = e.message
       runErrNode = allIds().find((nid) => e.message.includes(nid)) || ''
       log('运行失败：' + e.message, 'err')
@@ -884,6 +885,7 @@
       log('恢复运行完成 · ' + runInfo.ms + ' ms')
       notify('恢复运行完成')
     } catch (e) {
+      if (e.code === 'MEDIA_NOT_CONFIGURED') e.message += '。请打开设置 → 媒体预设完成配置；正式模式不会自动模拟。'
       runError = e.message
       log('恢复失败：' + e.message, 'err')
       notify('恢复失败：' + e.message)
