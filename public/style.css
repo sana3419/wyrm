@@ -2417,6 +2417,71 @@ select {
   font-size: 28px;
   margin: 12px 0 4px;
 }
+.about-author a {
+  color: var(--violet);
+  text-decoration: none;
+  font-weight: 600;
+}
+.about-author a:hover {
+  text-decoration: underline;
+}
+.about-update {
+  width: min(520px, 100%);
+  margin: 28px auto 0;
+  padding: var(--space-5);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-lg);
+  background: var(--surface-2);
+  text-align: left;
+}
+.about-update-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+}
+.about-update-head b,
+.about-update-head small {
+  display: block;
+}
+.about-update-head small {
+  margin-top: 2px;
+  color: var(--sub);
+  font-size: var(--font-caption);
+}
+.about-update .update-status {
+  margin: var(--space-4) 0 0;
+}
+.update-progress {
+  display: block;
+  width: 100%;
+  height: 6px;
+  margin-top: var(--space-3);
+  accent-color: var(--accent);
+}
+.update-notes {
+  margin-top: var(--space-4);
+}
+.update-notes summary {
+  cursor: pointer;
+  color: var(--violet);
+  font-size: var(--font-control);
+}
+.update-notes pre {
+  max-height: 220px;
+  overflow: auto;
+  margin-top: var(--space-3);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--muted);
+  font: inherit;
+  font-size: var(--font-caption);
+}
+.update-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: var(--space-4);
+}
 
 /* Shared surfaces and application preferences */
 :root[data-theme="dark"] {

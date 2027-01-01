@@ -49,6 +49,7 @@ import { nextPlanApproval, structuralVersion } from '@wyrm/agent-core/runtime'
 import { registry, flowToolKey } from '../business/registry.mjs'
 import { searchSettingsView, readSearchConfig, applySearchPatch, runWebSearch, runWebFetch } from '../business/websearch.mjs'
 import { createManagementService, MANAGEMENT_CATALOG, MANAGEMENT_DENIED } from './management.mjs'
+import { checkAppUpdate, githubUpdateInfo } from './updates.mjs'
 const root = path.resolve(import.meta.dirname, '../../../../..'),
   home = path.resolve(process.env.WYRM_HOME || path.join(os.homedir(), '.wyrm'))
 const scratchCwd = path.join(home, 'scratch')
@@ -362,7 +363,9 @@ process.on('SIGTERM', () => {
   flowService.stopTasks()
   process.exit(0)
 })
-const version = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).version
+const packageInfo = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'))
+const version = packageInfo.version
+const updateInfo = githubUpdateInfo(packageInfo)
 // Written by scripts/build.mjs next to the compiled workbench. A missing marker
 // means the server runs from source or an old build; the frontend warns once.
 const buildInfo = load(path.join(import.meta.dirname, '../../build-info.json'), null)
@@ -399,6 +402,9 @@ function snapshot() {
     home,
     scratchCwd,
     version,
+    update: updateInfo,
+    desktop: process.env.WYRM_DESKTOP === '1',
+    platform: process.platform,
     build: buildInfo || { builtAt: null, source: true },
     actions: [...SERVER_ACTIONS],
     recoveryNotice,
@@ -1380,7 +1386,7 @@ const GLOBAL_ACTIONS = new Set([
   'transfer_file',
   'attachment_add', 'attachment_list', 'attachment_read', 'attachment_remove', 'attachment_materialize',
   'list_branches', 'inspect_branch', 'wait_branch', 'stop_branch',
-  'settings_get', 'workspace_settings_get', 'session_settings_get', 'model_restore_auto',
+  'settings_get', 'workspace_settings_get', 'session_settings_get', 'model_restore_auto', 'app_update_check',
   'capability_search', 'capability_describe', 'capability_invoke', 'flow_list', 'flow_run_list', 'flow_run_get', 'flow_versions', 'flow_version_get', 'flow_restore', 'flow_save', 'flow_validate', 'flow_run', 'flow_resume', 'flow_debug', 'flow_human_resolve', 'flow_publish', 'resource_list', 'resource_read', 'resource_transfer', 'resource_release', 'task_list', 'task_get', 'task_poll', 'task_cancel', 'task_reconcile', 'media_image', 'media_video', 'media_tts', 'media_asr', 'preset_save', 'preset_list', 'preset_test', 'preset_delete', 'plugin_list', 'plugin_inspect', 'plugin_install', 'plugin_enable', 'plugin_disable', 'plugin_rollback', 'plugin_uninstall', 'plugin_index', 'runtime_discover', 'runtime_prepare', 'runtime_install', 'runtime_cleanup', 'runtime_scripts',
 ])
 // The capability contract the frontend checks against. Every name here must
@@ -2265,6 +2271,8 @@ async function action(p) {
     }
     case 'settings_get':
       return { settings: state.settings, config, ui: state.ui }
+    case 'app_update_check':
+      return checkAppUpdate({ version, update: updateInfo })
     case 'workspace_settings_get': {
       const envId = p.environmentId || envIdOf(real)
       const provider = await environments.getProvider(envId)

@@ -241,7 +241,10 @@ function settingsCategoryContent() {
       '<h3>导出</h3>' + btn('backupconfig', '导出会话与设置（workspace.json）', 'outline') +
       '<p class="hint">仅导出 workspace.json（会话文本、工具输出与设置）；不含模型密钥、技能、工作流模板与底层会话文件，不是完整数据目录备份。</p>'
   }
-  return '<div class="about"><img src="/brand/wyrm.svg" width="64" height="64"><h2>Wyrm</h2><p>v' + esc(data.version || '') + '</p><p>独立 Agent 工作台 · Node.js · SQLite · HTTP/SSE</p><p>Fork 自 Pi v1.12.0，保留 MIT 许可与上游署名。</p><p class="hint">诊断信息：' + esc(data.home) + '</p></div>'
+  return '<div class="about"><img src="/brand/wyrm.svg" width="64" height="64"><h2>Wyrm</h2><p>v' + esc(data.version || '') + '</p>' +
+    '<p class="about-author">作者 <a href="https://github.com/sana3419" target="_blank" rel="noopener noreferrer">sana3419</a></p>' +
+    '<p>独立 Agent 工作台 · Node.js · SQLite · HTTP/SSE</p><p>Fork 自 Pi v1.12.0，保留 MIT 许可与上游署名。</p>' +
+    wyrmUpdatePanelHtml() + '<p class="hint">诊断信息：' + esc(data.home) + '</p></div>'
 }
 // ── 媒体预设设置页 ────────────────────────────────────────────────────────
 function mediaPresetsHtml() {

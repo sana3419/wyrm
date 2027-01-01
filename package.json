@@ -3,6 +3,16 @@
   "version": "0.6.2",
   "private": true,
   "type": "module",
+  "description": "Wyrm local Agent workbench",
+  "productName": "Wyrm",
+  "main": "electron/main.cjs",
+  "author": "sana3419",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sana3419/wyrm.git"
+  },
+  "homepage": "https://github.com/sana3419/wyrm",
+  "license": "MIT",
   "piConfig": {
     "name": "wyrm",
     "configDir": ".wyrm"
@@ -23,18 +33,102 @@
     "check:runtime": "tsc --noEmit --skipLibCheck --module NodeNext --target es2023 --moduleResolution NodeNext --allowJs --allowImportingTsExtensions packages/agent/src/runtime/index.ts",
     "test:workbench": "node test/run.mjs",
     "test:e2e": "node test/run.mjs model-chat model-capability attachment-lifecycle agent-native branch-integration",
-    "verify:flow": "node scripts/verify-flow-vertical.mjs"
+    "verify:flow": "node scripts/verify-flow-vertical.mjs",
+    "desktop": "electron .",
+    "desktop:start": "npm run build && electron .",
+    "icon:build": "node scripts/render-icon.mjs",
+    "dist:win": "npm run build && npm run icon:build && electron-builder --win portable --x64",
+    "dist:win:installer": "npm run build && npm run icon:build && electron-builder --win nsis --x64",
+    "dist:win:all": "npm run build && npm run icon:build && electron-builder --win --x64"
   },
   "dependencies": {
     "lucide": "0.468.0",
     "marked": "15.0.12",
-    "dompurify": "3.2.6",
+    "dompurify": "3.5.3",
     "typebox": "1.3.27"
   },
   "devDependencies": {
+    "@resvg/resvg-js": "2.6.2",
+    "electron": "45.8.3",
+    "electron-builder": "26.18.0",
+    "electron-updater": "6.8.11",
     "typescript": "5.9.3"
   },
   "workspaces": [
     "packages/*"
-  ]
+  ],
+  "overrides": {
+    "tar": "8.2.4"
+  },
+  "build": {
+    "appId": "com.sana3419.wyrm",
+    "productName": "Wyrm",
+    "asar": false,
+    "compression": "normal",
+    "npmRebuild": false,
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "electron/**/*",
+      "public/**/*",
+      "extensions/**/*",
+      "server.mjs",
+      "package.json",
+      "packages/*/package.json",
+      "packages/*/dist/**/*",
+      "node_modules/**/*",
+      "!**/*.map",
+      "!**/.wyrm/**",
+      "!**/.wyrm-*/**",
+      "!**/.qa*/**",
+      "!**/sessions/**",
+      "!**/runs/**",
+      "!**/workspace.json",
+      "!**/workspace.json.prev",
+      "!**/.env",
+      "!**/.env.*",
+      "!**/credentials.json",
+      "!**/*secret*.json",
+      "!**/*.pem",
+      "!**/*.key",
+      "!**/*.log"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "build/icon.ico"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Wyrm",
+      "artifactName": "Wyrm-Setup-${version}-${arch}.${ext}"
+    },
+    "portable": {
+      "artifactName": "Wyrm-Portable-${version}-${arch}.${ext}"
+    },
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "sana3419",
+        "repo": "wyrm"
+      }
+    ]
+  }
 }

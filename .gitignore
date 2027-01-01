@@ -5,6 +5,8 @@ node_modules/
 *.zip
 
 packages/*/dist/
+build/
+release/
 
 .wyrm-build-*/
 bridge/bin/

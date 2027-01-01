@@ -3976,6 +3976,18 @@ document.onclick = async (e) => {
       })
       renderSettingsPanel()
       break
+    case 'checkupdate':
+      void WyrmUpdate.check()
+      break
+    case 'downloadupdate':
+      void WyrmUpdate.download()
+      break
+    case 'installupdate':
+      void WyrmUpdate.install()
+      break
+    case 'openupdaterelease':
+      WyrmUpdate.openRelease()
+      break
     case 'closesettings':
       rememberSettingsOnClose()
       modal.close()

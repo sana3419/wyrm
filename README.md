@@ -17,6 +17,23 @@ npm start
 
 默认数据目录 `~/.wyrm`；用 `WYRM_HOME` 指定同一绝对路径以复用已有数据。演示数据仅 `WYRM_DEMO=1` 初始化。
 
+## Windows 桌面版
+
+桌面壳使用 Electron（Chromium + Node.js），与 Claude 桌面客户端同类。先安装依赖并构建，再打包 Windows x64 安装版与便携版：
+
+```sh
+npm ci
+npm run dist:win
+```
+
+`npm run dist:win` 产出可直接运行的 `release/Wyrm-Portable-<version>-x64.exe`，可在 WSL 或 Windows 上构建。Windows 上再运行 `npm run dist:win:all` 可同时产出 `Wyrm-Setup-<version>-x64.exe` 安装包；NSIS 安装包生成卸载器需要 Windows 或 Wine。默认窗口为 1440×900（16:10），最小 1024×680，并记住上次窗口位置与尺寸。
+
+- 安装版数据目录：`%APPDATA%\Wyrm`；便携版默认使用程序目录旁的 `WyrmData` 可由 `WYRM_HOME` 覆盖。
+- 安装包只包含程序代码、前端资源、内置扩展和运行依赖；`.wyrm/`、会话、模型配置、密钥、运行记录、缓存与日志均不会打包。
+- 「设置 → 关于 Wyrm」显示作者 `sana3419`，并提供检查更新。安装版支持下载更新与重启安装；便携版检查后打开 GitHub Release 下载页，不尝试原地替换。
+- 更新源为 GitHub Releases：`sana3419/wyrm`。发布 Release 时需上传安装包、便携版、`latest.yml` 和对应 blockmap；未配置代码签名时 Windows 可能显示 SmartScreen 提示。
+- 仓库已提供 `.github/workflows/windows-release.yml`：推送 `v*` 标签后会在 Windows 上构建并自动发布 Release。
+
 ## 运行环境与 Bridge
 
 - 输入框下方三个联动选择器：工作目录 / 运行环境 / Git 分支。设置「运行环境」页管理本机/WSL/SSH 环境（SSH 复用系统 `~/.ssh/config` 与密钥，不存密码）。
