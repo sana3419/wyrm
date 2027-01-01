@@ -280,9 +280,16 @@ export async function engine(home, workflows, registry) {
         if (entry.capabilitySources[f] === 'gateway' && entry[f] != null) declared[f] = entry[f]
       if (entry.provider) declared.provider = entry.provider
       if (entry.upstreamModel) declared.upstreamModel = entry.upstreamModel
-      // 并入旧 declared：清空手动字段后回到自动识别时仍以原网关声明为第一层输入，
-      // 与「恢复自动识别」使用 mm.declared 的行为一致（不被目录/库值临时覆盖）。
-      const mergedDeclared = { ...(oldModels.get(modelId)?.declared || {}), ...declared }
+      // 并入旧 declared，但只限仍为网关来源（或刚被清空、旧来源为 gateway）的字段：
+      // 清空手动字段后回到自动识别仍以网关声明为第一层输入，同时避免刷新/映射变更后
+      // 过期的网关声明压过新的目录/库值。
+      const oldCap = oldModels.get(modelId)?.capabilitySources || {}
+      const oldDeclared = oldModels.get(modelId)?.declared || {}
+      const mergedDeclared = { ...declared }
+      for (const [k, v] of Object.entries(oldDeclared)) {
+        if (mergedDeclared[k] != null) continue
+        if (oldCap[k] === 'gateway' && (entry.capabilitySources?.[k] == null || entry.capabilitySources[k] === 'gateway')) mergedDeclared[k] = v
+      }
       const resolved = resolveModelCapabilities(entry, mergedDeclared).model
       // 已清空的手动字段不再保留手动标记（否则界面仍显示手动覆盖）。
       resolved.manualFields = manual.filter((f) => resolved.capabilitySources?.[f] === 'user')
@@ -357,8 +364,15 @@ export async function engine(home, workflows, registry) {
     const mm = (cfg.providers[providerId].models || []).find((x) => x.id === modelId)
     check(mm, '模型不存在')
     const dev = await loadModelsDev(home).catch(() => null)
-    const r = resolveModelCapabilities(mm, mm.declared || {}, { modelsDev: dev, resetFields: fields || 'all' })
+    const resetFields = fields || 'all'
+    const r = resolveModelCapabilities(mm, mm.declared || {}, { modelsDev: dev, resetFields })
     Object.assign(mm, r.model)
+    // 恢复自动后同步移除对应字段的手动覆盖标记（否则下次保存供应商会把它们重新标回 user）。
+    if (Array.isArray(mm.manualFields)) {
+      const resetSet = resetFields === 'all' ? null : new Set(Array.isArray(resetFields) ? resetFields : [resetFields])
+      mm.manualFields = resetSet ? mm.manualFields.filter((f) => !resetSet.has(f)) : []
+      if (!mm.manualFields.length) delete mm.manualFields
+    }
     await commitProviders(previous, cfg, providerId)
     return providerList().find((x) => x.id === providerId)
   }

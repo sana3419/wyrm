@@ -4477,7 +4477,7 @@ document.onclick = async (e) => {
                   // 手动字段即使服务端来源表里没有该键（未知模型 src={}）也标记为 user；
                   // 已被清空（草稿值 null）的手动字段不标 user，避免列表误显「含手动覆盖」。
                   for (const k of manual) {
-                    if (merged[k] != null) src[k] = 'user'
+                    if (merged[k] != null && merged[k] !== '') src[k] = 'user'
                     else delete src[k]
                   }
                   merged.capabilitySources = src
