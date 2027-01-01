@@ -145,7 +145,6 @@ const REQUIRED_ACTIONS = [
 ]
 let compatWarned = false, recoveryShown = false, modelsRefreshSeq = 0, providersRefreshSeq = 0, snapshotSeq = 0, stateReloadSeq = 0
 const restoreAutoSeq = new Map() // providerId → 最近一次恢复自动识别序号
-let providersDataSeq = 0 // data.providers 被外部快照/重载更新的版本号
 // 已提交永久删除的会话 id：删除请求在途/刚完成时 SSE 可能先触发切走，禁止把其输入写回 drafts。
 const purgedSessions = new Set()
 function checkServerCompat(payload) {
@@ -379,7 +378,12 @@ function startDraft(cwd, fresh = false, envId = null, { keepBrowse = false } = {
     if (purgedSessions.has(id)) purgedSessions.delete(id) // 永久删除的会话不写回 drafts
     else drafts.set(id, input.value)
   }
-  saveDraft()
+  const savedOk = saveDraft()
+  if (!fresh && !savedOk) {
+    // 本地存储已满：写不进最新草稿，回读 localStorage 会拿到旧快照并覆盖当前输入，因此中止。
+    toast('本地存储空间不足，未能保存当前草稿；已取消切换')
+    return false
+  }
   // Explicit "new session" always starts blank; the previous unsent draft is
   // stashed for recovery. Startup/switch restore the saved draft instead.
   draft = fresh ? newDraft() : loadDraft()
@@ -2422,7 +2426,6 @@ function patch({ type, sessionId, payload: p }) {
     fetch('/state').then((r) => r.json()).then((j) => {
       if (pseq !== providersRefreshSeq || !j.payload?.providers) return
       data.providers = j.payload.providers
-      providersDataSeq++
       if (mseq === modelsRefreshSeq) data.models = j.payload.models
       if (modal.open && modal.classList.contains('settings-modal') && settingsCategory === 'models') {
         if (settingsEditingProvider === null && !providerEditingModel) renderSettingsPanel()
@@ -2669,7 +2672,6 @@ events.onmessage = (e) => {
   modelsRefreshSeq++
   providersRefreshSeq++
   snapshotSeq++
-  providersDataSeq++
   data = event.payload
   notifyApprovals()
   if (activeMailbox) void updateContacts(activeMailbox)
@@ -4379,17 +4381,19 @@ document.onclick = async (e) => {
       const restoreKey = pid + '/' + mid
       const rseq = (restoreAutoSeq.get(restoreKey) || 0) + 1
       restoreAutoSeq.set(restoreKey, rseq)
-      const pvAtStart = providersDataSeq
       const updated = await api('model_restore_auto', { providerId: pid, modelId: mid })
       const freshModel = updated?.models?.find((m) => m.id === mid)
-      // 该响应已过期（被更新的同模型恢复/保存取代，或等待期间已有外部供应商快照/映射刷新）：
-      // 不回写旧视图，改为重读服务端权威状态；仍在编辑该供应商时把最新模型并入草稿并重绘。
-      if (restoreAutoSeq.get(restoreKey) !== rseq || providersDataSeq !== pvAtStart) {
-        const fresh = await reloadState().catch(() => null)
+      // 外部更新判定：本操作自身触发的整包快照会把 data.providers 里的该模型更新为与响应相同的值，
+      // 不算过期；若当前 data.providers 中该模型已与响应不同（后台映射刷新/另一窗口更新），
+      // 或序号已被更新的操作取代，则视为过期，改为重读服务端权威状态。
+      const currentModel = (data.providers || []).find((x) => x.id === pid)?.models?.find((m) => m.id === mid)
+      const externalChanged = !!(currentModel && freshModel && JSON.stringify(currentModel) !== JSON.stringify(freshModel))
+      if (restoreAutoSeq.get(restoreKey) !== rseq || externalChanged) {
+        await reloadState().catch(() => {})
         refreshModelControl()
         if (modal.open && modal.classList.contains('settings-modal') && settingsCategory === 'models') {
           if (settingsEditingProvider === pid) {
-            const sp = (fresh?.providers || data.providers || []).find((x) => x.id === pid)
+            const sp = (data.providers || []).find((x) => x.id === pid)
             if (sp) {
               mergeServerModelsIntoDraft(sp.models || [])
               renderProviderModelArea(providerModelEditorDirty ? providerModelEditorBaseline : null)
