@@ -34,9 +34,15 @@ function attPersist() {
 // 每次页面加载生成唯一 clientId（不用 sessionStorage：复制标签页会共享并互相覆盖登记）。
 const attClientId = 'c-' + (typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2) + Date.now().toString(36))
 function attSyncPending() {
-  if (typeof api !== 'function') return
+  if (typeof api !== 'function' || typeof data === 'undefined' || !data) return
   const ids = attPendingIds()
   api('pending_attachments', { clientId: attClientId, ids }).catch(() => {})
+}
+// 心跳续期（服务端登记 TTL 5 分钟）：页面可见/网络恢复/定时重新登记，服务重启后也能恢复登记。
+if (typeof window !== 'undefined') {
+  setInterval(() => { if (!document.hidden) attSyncPending() }, 2 * 60 * 1000)
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) attSyncPending() })
+  window.addEventListener('online', () => attSyncPending())
 }
 function attRefresh() {
   attPersist()

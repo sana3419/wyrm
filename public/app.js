@@ -2762,7 +2762,8 @@ events.onmessage = (e) => {
   } else render()
   // 已从快照确认消失的永久删除会话：清理守卫条目（当前会话已在 adoptSession/startDraft 中消费）。
   for (const pid of [...purgedSessions]) if (!data.sessions.some((x) => x.id === pid)) purgedSessions.delete(pid)
-  if (firstSnapshot && typeof attSyncPending === 'function') attSyncPending()
+  // 每次整包快照后重新登记待发送附件（服务重启/重连后 clientPending 为空时恢复保护）。
+  if (typeof attSyncPending === 'function') attSyncPending()
   syncLog()
 }
 events.onerror = () => {
