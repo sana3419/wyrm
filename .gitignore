@@ -8,3 +8,4 @@ packages/*/dist/
 
 .wyrm-build-*/
 bridge/bin/
+.claude/worktrees/
