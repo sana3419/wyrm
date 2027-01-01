@@ -445,6 +445,33 @@ function renderProviderModelEditor(editor) {
   providerModelEditorDirty = false
   editor.oninput = () => { providerModelEditorDirty = true }
 }
+// 模型区域（列表+编辑器）统一重绘：若编辑器里有未保存输入则按控件名保留并在重绘后恢复，
+// 同时为新编辑器重新绑定脏标记监听。
+function renderProviderModelArea() {
+  const area = modal.querySelector('#providerModelArea')
+  if (!area) return
+  const oldEditor = area.querySelector('#providerModelEditor')
+  let preserved = null
+  if (oldEditor && providerEditingModel && providerModelEditorDirty) {
+    preserved = new Map()
+    for (const el of oldEditor.querySelectorAll('input[name],select[name],textarea[name]')) {
+      preserved.set(el.name, el.type === 'checkbox' ? { checked: el.checked } : { value: el.value })
+    }
+  }
+  area.innerHTML = providerModelRows()
+  const editor = area.querySelector('#providerModelEditor')
+  if (!editor) return
+  if (preserved) {
+    for (const el of editor.querySelectorAll('input[name],select[name],textarea[name]')) {
+      const saved = preserved.get(el.name)
+      if (!saved) continue
+      if ('checked' in saved) el.checked = saved.checked
+      else el.value = saved.value
+    }
+  }
+  providerModelEditorDirty = !!preserved
+  editor.oninput = () => { providerModelEditorDirty = true }
+}
 function providerModelEditor() {
   const m = providerDraftModels.find((x) => x.id === providerEditingModel)
   if (!m) return ''

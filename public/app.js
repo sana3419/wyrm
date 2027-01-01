@@ -4309,8 +4309,8 @@ document.onclick = async (e) => {
       const rseq = (restoreAutoSeq.get(restoreKey) || 0) + 1
       restoreAutoSeq.set(restoreKey, rseq)
       const updated = await api('model_restore_auto', { providerId: pid, modelId: mid })
-      if (restoreAutoSeq.get(restoreKey) !== rseq) break
-      // 只取本次恢复的模型条目：不覆盖同供应商其他模型（含草稿里尚未保存的改动）。
+      // 服务端恢复已生效：无论草稿是否采纳（可能已被用户更新的编辑/保存取代），
+      // 都同步 data.providers 与全局模型列表，避免取消供应商编辑后全局能力保持旧值。
       const freshModel = updated?.models?.find((m) => m.id === mid)
       const idx = (data.providers || []).findIndex((x) => x.id === pid)
       if (freshModel && idx >= 0) {
@@ -4325,6 +4325,8 @@ document.onclick = async (e) => {
         data.models = j.payload.models
         refreshModelControl()
       }).catch(() => {})
+      // 草稿/编辑器/提示只采纳最新发起的请求响应。
+      if (restoreAutoSeq.get(restoreKey) !== rseq) break
       // 等待期间关闭设置/返回列表/切换供应商：只更新 data.providers 与模型列表，不回写草稿或重绘。
       if (modal.open && settingsCategory === 'models' && settingsEditingProvider === pid) {
         const di = providerDraftModels.findIndex((m) => m.id === mid)
@@ -4349,7 +4351,7 @@ document.onclick = async (e) => {
       providerModelEditorDirty = false
       modal.querySelector('#providerModelEditor').innerHTML = ''
       // 行列表按草稿重绘，带回编辑期间合并进来的恢复结果。
-      modal.querySelector('#providerModelArea').innerHTML = providerModelRows()
+      renderProviderModelArea()
       break
     case 'savemodel': {
       const model = providerDraftModels.find((m) => m.id === providerEditingModel)
@@ -4391,7 +4393,7 @@ document.onclick = async (e) => {
       model.manualFields = [...new Set([...(model.manualFields || []), ...changedFields])]
       providerEditingModel = null
       providerModelEditorDirty = false
-      modal.querySelector('#providerModelArea').innerHTML = providerModelRows()
+      renderProviderModelArea()
       toast('模型详情已更新，保存供应商后生效')
       break
     }
@@ -4405,7 +4407,7 @@ document.onclick = async (e) => {
     case 'removemodel':
       providerDraftModels = providerDraftModels.filter((m) => m.id !== v)
       if (providerEditingModel === v) providerEditingModel = null
-      modal.querySelector('#providerModelArea').innerHTML = providerModelRows()
+      renderProviderModelArea()
       break
     case 'addmanualmodel': {
       const input = modal.querySelector('[name=manualModel]')
@@ -4414,7 +4416,7 @@ document.onclick = async (e) => {
       if (!providerDraftModels.some((m) => m.id === id)) providerDraftModels.push({ id })
       providerModelQuery = ''
       input.value = ''
-      modal.querySelector('#providerModelArea').innerHTML = providerModelRows()
+      renderProviderModelArea()
       break
     }
     case 'saveprovider': {
@@ -4445,9 +4447,13 @@ document.onclick = async (e) => {
         // 避免陈旧草稿在下一次保存时覆盖服务端已恢复的能力。
         for (const [k, prev] of bumped) if (restoreAutoSeq.get(k) === prev + 1) restoreAutoSeq.set(k, prev)
         try {
-          const fresh = await reloadState()
-          const sp = (fresh?.providers || []).find((x) => x.id === id)
-          if (sp && settingsEditingProvider === id) providerDraftModels = sp.models.map((m) => ({ ...m }))
+          await reloadState()
+          if (settingsEditingProvider === id && (data.providers || []).some((x) => x.id === id)) {
+            // 以服务端状态重建草稿与界面，列表/编辑器与数据保持一致。
+            providerEditingModel = null
+            providerModelEditorDirty = false
+            renderSettingsPanel()
+          }
         } catch {}
         throw error
       }
@@ -4482,7 +4488,7 @@ document.onclick = async (e) => {
         if (!ex) { const m = { id }; for (const f of ['name', 'contextWindow', 'maxTokens', 'reasoning', 'input', 'provider', 'upstreamModel']) if (meta[f] != null) m[f] = meta[f]; m.capabilitySources = {}; for (const f of ['name', 'contextWindow', 'maxTokens', 'reasoning', 'input']) if (meta[f] != null) m.capabilitySources[f] = 'gateway'; providerDraftModels.push(m); known.set(id, m) }
         else for (const f of ['name', 'contextWindow', 'maxTokens', 'reasoning', 'input']) if (ex[f] == null && meta[f] != null) ex[f] = meta[f]
       }
-      modal.querySelector('#providerModelArea').innerHTML = providerModelRows()
+      renderProviderModelArea()
       toast('获取到 ' + list.length + ' 个模型，能力已自动填充')
       break
     }
