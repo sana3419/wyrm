@@ -180,7 +180,10 @@ export function resolveModelCapabilities(saved, gatewayMeta = {}, { modelsDev = 
   const sources = { ...(saved.capabilitySources || {}) }
   const mappingChanged = !!gwUp && !!saved.upstreamModel && gwUp !== saved.upstreamModel
   // 恢复自动：清除指定字段（或全部）的 user/legacy 标记。
-  if (resetFields) for (const f of resetFields === 'all' ? CAP_FIELDS : resetFields) delete sources[f]
+  const resetAll = resetFields === 'all'
+  const resetSet = resetFields && !resetAll ? new Set(Array.isArray(resetFields) ? resetFields : [resetFields]) : null
+  if (resetAll) for (const f of CAP_FIELDS) delete sources[f]
+  else if (resetSet) for (const f of resetSet) delete sources[f]
   const out = { ...saved }
   // 映射真实变化：清除旧模型自动识别字段（保留 user），避免残留旧能力。
   if (mappingChanged) for (const f of CAP_FIELDS) if (sources[f] !== 'user') delete out[f]
@@ -193,8 +196,9 @@ export function resolveModelCapabilities(saved, gatewayMeta = {}, { modelsDev = 
   const nextSources = {}
   for (const f of CAP_FIELDS) {
     if (sources[f] === 'user') { nextSources[f] = 'user'; continue }
-    // legacy（旧配置来源不明）保留原始值，不被自动覆盖；可经恢复自动重置。
-    const isLegacy = sources[f] === 'legacy' || (!saved.capabilitySources && saved[f] != null)
+    // legacy（旧配置来源不明）保留原始值，不被自动覆盖；恢复自动（resetFields 命中）时不再按 legacy 保留。
+    const resetHit = resetAll || (resetSet && resetSet.has(f))
+    const isLegacy = !resetHit && (sources[f] === 'legacy' || (!saved.capabilitySources && saved[f] != null))
     if (isLegacy) { nextSources[f] = 'legacy'; continue }
     const tiers = [['gateway', gw[f]], ['catalog', catalog[f]], ['models.dev', dev[f]], ['library', lib[f]]]
     let val, src

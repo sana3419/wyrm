@@ -274,22 +274,19 @@ export async function engine(home, workflows, registry) {
         if (entry[f] != null) entry.capabilitySources[f] = 'user'
         else delete entry.capabilitySources[f]
       }
-      // 网关原始声明单独作为 gateway 层输入，首次保存不被目录/默认覆盖。
+      // 网关原始声明单独作为 gateway 层输入，首次保存不被目录/默认覆盖；
+      // 手动覆盖/清空的字段沿用旧 declared 里的网关基线（刷新时会按网关当前声明裁剪），
+      // 以便清空或恢复自动时能回到网关声明值。
+      const oldDeclared = oldModels.get(modelId)?.declared || {}
       const declared = {}
-      for (const f of ['name', 'contextWindow', 'maxTokens', 'reasoning', 'input', 'thinkingLevelMap'])
+      for (const f of ['name', 'contextWindow', 'maxTokens', 'reasoning', 'input', 'thinkingLevelMap']) {
         if (entry.capabilitySources[f] === 'gateway' && entry[f] != null) declared[f] = entry[f]
+        else if (oldDeclared[f] != null) declared[f] = oldDeclared[f]
+      }
       if (entry.provider) declared.provider = entry.provider
       if (entry.upstreamModel) declared.upstreamModel = entry.upstreamModel
-      // 并入旧 declared，但只限仍为网关来源（或刚被清空、旧来源为 gateway）的字段：
-      // 清空手动字段后回到自动识别仍以网关声明为第一层输入，同时避免刷新/映射变更后
-      // 过期的网关声明压过新的目录/库值。
-      const oldCap = oldModels.get(modelId)?.capabilitySources || {}
-      const oldDeclared = oldModels.get(modelId)?.declared || {}
-      const mergedDeclared = { ...declared }
-      for (const [k, v] of Object.entries(oldDeclared)) {
-        if (mergedDeclared[k] != null) continue
-        if (oldCap[k] === 'gateway' && (entry.capabilitySources?.[k] == null || entry.capabilitySources[k] === 'gateway')) mergedDeclared[k] = v
-      }
+      // declared 已含网关当前声明基线（刷新时裁剪），直接作为网关层输入。
+      const mergedDeclared = declared
       const resolved = resolveModelCapabilities(entry, mergedDeclared).model
       // 已清空的手动字段不再保留手动标记（否则界面仍显示手动覆盖）。
       resolved.manualFields = manual.filter((f) => resolved.capabilitySources?.[f] === 'user')
@@ -312,6 +309,14 @@ export async function engine(home, workflows, registry) {
     return providerList().find((p) => p.id === id)
   }
   // Re-discover upstream capabilities for an existing provider and update its
+  // 网关当前声明的能力字段：只保留网关实际提供的键，刷新时据此裁剪过期的旧 declared。
+  function gatewayDeclared(gw) {
+    const decl = {}
+    for (const f of ['name', 'contextWindow', 'maxTokens', 'reasoning', 'input', 'thinkingLevelMap']) if (gw?.[f] != null) decl[f] = gw[f]
+    if (gw?.provider) decl.provider = gw.provider
+    if (gw?.upstreamModel) decl.upstreamModel = gw.upstreamModel
+    return decl
+  }
   // saved models (upstream over library, user overrides preserved). User-initiated.
   async function refreshCapabilities(id) {
     const previous = readProviderConfig()
@@ -326,11 +331,8 @@ export async function engine(home, workflows, registry) {
       const gw = byId.get(m.id) || {}
       const r = resolveModelCapabilities(m, gw, { modelsDev: dev })
       if (r.mappingChanged) mappingChanged.push({ id: m.id, from: m.upstreamModel, to: r.model.upstreamModel })
-      const decl = {}
-      for (const f of ['name', 'contextWindow', 'maxTokens', 'reasoning', 'input', 'thinkingLevelMap']) if (gw[f] != null) decl[f] = gw[f]
-      if (gw.provider) decl.provider = gw.provider
-      if (gw.upstreamModel) decl.upstreamModel = gw.upstreamModel
-      r.model.declared = { ...(m.declared || {}), ...decl }
+      // 只保留网关当前声明（裁剪已不再声明的过期键，映射变更后不复活旧值）。
+      r.model.declared = gatewayDeclared(gw)
       return r.model
     })
     await commitProviders(previous, cfg, id)
@@ -348,8 +350,10 @@ export async function engine(home, workflows, registry) {
         const discovered = await discoverProviderModels({ id: pid, baseUrl: p.baseUrl, api: p.api, key: '' }, p)
         const byId = new Map(discovered.map((d) => [d.id, d]))
         p.models = (p.models || []).map((m) => {
-          const r = resolveModelCapabilities(m, byId.get(m.id) || {}, { modelsDev: dev })
+          const gw = byId.get(m.id) || {}
+          const r = resolveModelCapabilities(m, gw, { modelsDev: dev })
           if (r.mappingChanged) notices.push({ provider: pid, id: m.id, from: m.upstreamModel, to: r.model.upstreamModel })
+          r.model.declared = gatewayDeclared(gw)
           return r.model
         })
       } catch {}
