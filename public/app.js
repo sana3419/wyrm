@@ -4430,8 +4430,13 @@ document.onclick = async (e) => {
           applied = res.applied
         }
         refreshModelControl()
-        // 报错时服务端未必执行了恢复：不整体替换草稿（保留未保存编辑），仅做外部删除清理与自动字段合并。
-        if (applied) syncProviderDraftAfterExternalChange(pid, mid, { authoritative: false })
+        if (applied) {
+          // 报错时服务端未必执行了恢复：若服务端该模型状态与发起前不同（说明恢复实际已生效/被外部改动）
+          // 且序号仍最新，则以服务端为准同步；否则保留草稿里的未保存编辑，仅做外部删除清理与自动字段合并。
+          const afterJson = JSON.stringify((data.providers || []).find((x) => x.id === pid)?.models?.find((m) => m.id === mid) ?? null)
+          const serverChanged = afterJson !== modelAtStart
+          syncProviderDraftAfterExternalChange(pid, mid, { authoritative: serverChanged && restoreAutoSeq.get(restoreKey) === rseq })
+        }
         toast('恢复自动识别失败：' + (error.message || error))
         break
       }
@@ -4453,9 +4458,10 @@ document.onclick = async (e) => {
           applied = res.applied
         }
         refreshModelControl()
-        // 序号仍是最新且因外部数据变化而重读：被恢复模型以服务端为准清除草稿旧手动覆盖；
+        // 重载完成后再确认序号仍是最新（重载期间可能有人保存模型详情/发起新恢复）：
+        // 仍最新且因外部数据变化而重读时，被恢复模型以服务端为准清除草稿旧手动覆盖；
         // 若已被更新的同模型请求/保存取代，则保留草稿里的较新编辑。
-        if (applied) syncProviderDraftAfterExternalChange(pid, mid, { authoritative: externalChanged && seqCurrent })
+        if (applied) syncProviderDraftAfterExternalChange(pid, mid, { authoritative: externalChanged && seqCurrent && restoreAutoSeq.get(restoreKey) === rseq })
         break
       }
       const idx = (data.providers || []).findIndex((x) => x.id === pid)
