@@ -2338,6 +2338,14 @@ body, #modal { background: var(--surface); color: var(--ink) }
   animation: wyrm-spin 0.9s linear infinite;
   transform-origin: center;
 }
+/* Claude-style activity block: live status header with pulsing dots. */
+.act-dots { display: inline-flex; gap: 3px; align-items: center; flex: none; }
+.act-dots i { width: 4px; height: 4px; border-radius: 50%; background: #e0794f; animation: act-blink 1.2s ease-in-out infinite; }
+.act-dots i:nth-child(2) { animation-delay: 0.2s; }
+.act-dots i:nth-child(3) { animation-delay: 0.4s; }
+@keyframes act-blink { 0%, 100% { opacity: 0.3; } 50% { opacity: 1; } }
+.tools.active > summary { color: var(--ink); }
+.tools-head { font-weight: 500; }
 .ctx-menu, .ctx-popover { animation: wyrm-pop var(--dur-2) var(--ease-out); transform-origin: top left; }
 .ctx-menu[data-rise="true"], .ctx-popover[data-rise="true"] { transform-origin: bottom left; }
 .ctx-menu.closing, .ctx-popover.closing { animation: wyrm-pop-out var(--dur-1) var(--ease-in) forwards; pointer-events: none; }
