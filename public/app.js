@@ -248,10 +248,14 @@ function mergeServerModelsIntoDraft(serverModels) {
 }
 // 恢复请求响应丢失但服务端可能仍在执行恢复：等下一次服务端快照/映射刷新到达后再权威同步草稿。
 const pendingRestoreSync = new Map() // restoreKey → { pid, mid, rseq }
+const PENDING_RESTORE_TTL_MS = 15000
 function reconcilePendingRestoreSync() {
   if (!pendingRestoreSync.size) return
+  const now = Date.now()
   for (const [key, item] of [...pendingRestoreSync]) {
-    if (restoreAutoSeq.get(key) !== item.rseq) { pendingRestoreSync.delete(key); continue }
+    // 序号被更新（用户保存/新恢复）或超时（恢复本为空操作/请求未到达服务端）则放弃待同步，
+    // 避免之后无关字段变化被误判为恢复已落库而权威覆盖草稿里的未保存编辑。
+    if (restoreAutoSeq.get(key) !== item.rseq || now > item.expiresAt) { pendingRestoreSync.delete(key); continue }
     // 只有服务端该模型相对发起前确实发生变化（恢复已落库/被外部改动或删除）才权威同步；
     // 若快照早于恢复执行（状态仍等于发起前值），保留待同步继续等下一次快照/重载。
     const current = (data.providers || []).find((x) => x.id === item.pid)?.models?.find((m) => m.id === item.mid) ?? null
@@ -4449,17 +4453,21 @@ document.onclick = async (e) => {
           applied = res.applied
         }
         refreshModelControl()
+        const seqOk = restoreAutoSeq.get(restoreKey) === rseq
+        const pendingItem = { pid, mid, rseq, modelAtStart, expiresAt: Date.now() + PENDING_RESTORE_TTL_MS }
         if (applied) {
           // 报错时服务端未必执行了恢复：若服务端该模型状态与发起前不同（说明恢复实际已生效/被外部改动）
           // 且序号仍最新，则以服务端为准同步；否则保留草稿里的未保存编辑，仅做外部删除清理与自动字段合并。
           const afterJson = JSON.stringify((data.providers || []).find((x) => x.id === pid)?.models?.find((m) => m.id === mid) ?? null)
           const serverChanged = afterJson !== modelAtStart
-          const seqOk = restoreAutoSeq.get(restoreKey) === rseq
           syncProviderDraftAfterExternalChange(pid, mid, { authoritative: serverChanged && seqOk })
           // 响应丢失但服务端恢复可能仍在排队执行：服务端状态暂未变化时登记待同步，
           // 等下一次服务端快照/映射刷新到达后再权威合并草稿（期间用户若保存详情则序号失效自动放弃）。
           // 仅网络/响应丢失类错误（非服务端明确拒绝）才登记待同步，避免校验错误后覆盖草稿未保存字段。
-          if (!serverChanged && seqOk && !error?.http) pendingRestoreSync.set(restoreKey, { pid, mid, rseq, modelAtStart })
+          if (!serverChanged && seqOk && !error?.http) pendingRestoreSync.set(restoreKey, pendingItem)
+        } else if (seqOk && !error?.http) {
+          // 重读也未落定（网络持续失败）：仍登记待同步，等后续成功的 reloadState/快照到达再对账。
+          pendingRestoreSync.set(restoreKey, pendingItem)
         }
         toast('恢复自动识别失败：' + (error.message || error))
         break
