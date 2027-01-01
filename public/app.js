@@ -11,10 +11,11 @@ const esc = (v) =>
 const logo = '<img class="logo" src="/brand/wyrm.svg" alt="Wyrm" width="28" height="28" />'
 const WYRM_PATH = 'M3 20Q15 23 20 34L31 64 43 34Q45 29 50 29Q55 29 57 34L68 64 77 36 66 38 71 25 67 12 80 19 93 8 91 23 99 30 96 39 89 40 77 78Q75 86 67 86Q60 86 57 78L50 59 42 78Q39 86 31 86Q24 86 21 77L11 44Q6 28 3 20ZM77 25 88 26 83 33 78 31Z'
 const brand =
-  '<svg class="logo brand-wyrm" viewBox="0 0 100 100" width="35" height="35" role="img" aria-label="Wyrm"><path fill="#6951df" fill-rule="evenodd" d="' + WYRM_PATH + '"/></svg><span class="name">Wyrm</span>'
+  '<svg class="logo brand-wyrm" viewBox="0 0 100 100" width="32" height="32" role="img" aria-label="Wyrm"><path fill="#6951df" fill-rule="evenodd" d="' + WYRM_PATH + '"/></svg><span class="name">Wyrm</span>'
 const icon = (name, cl = '') => '<i data-lucide="' + name + '" class="' + cl + '"></i>'
-const btn = (a, txt, cl = '', v = '', title = '') =>
-  '<button type="button" class="btn ' +
+const btn = (a, txt, cl = '', v = '', title = '') => {
+  window.UIActionRegistry?.register(a, { source: 'helper', title })
+  return '<button type="button" class="btn ' +
   cl +
   '" data-a="' +
   a +
@@ -27,6 +28,7 @@ const btn = (a, txt, cl = '', v = '', title = '') =>
   '>' +
   txt +
   '</button>'
+}
 const ib = (a, i, title, v = '', cl = '') => btn(a, icon(i), 'icon-btn icon ' + cl, v, title)
 const nav = (a, i, txt, v = '', active = false) =>
   btn(a, icon(i) + esc(txt), 'nav ' + (active ? 'active' : ''), v)
@@ -3052,19 +3054,6 @@ document.onclick = async (e) => {
       dismissedActions.add(v)
       render()
       break
-    case 'reviewplan':
-      layout.classList.remove('rightOff')
-      if (innerWidth <= 920) layout.classList.add('showRight')
-      flash($('#inspector .approval'))
-      break
-    case 'flowfailure':
-      openFlowSession()
-      if (s.lastRun) {
-        history = s.lastRun
-        workflow = s.lastRun.workflowId
-        inspector()
-      }
-      break
     case 'compact':
       await api('compact')
       await refreshContext(id)
@@ -3176,9 +3165,6 @@ document.onclick = async (e) => {
       selection.mcp = v
       query = ''
       openDirectory('mcp')
-      break
-    case 'connectordetail':
-      openSettingsPanel('search')
       break
     case 'terminalmax':
       terminalMax = !terminalMax
@@ -3795,12 +3781,6 @@ document.onclick = async (e) => {
       closeMenu()
       break
     }
-    case 'changecwd':
-      openLocalFolder()
-      break
-    case 'addcwd':
-      openLocalFolder(undefined, 'add')
-      break
     case 'copycwd':
       await navigator.clipboard.writeText(s.cwd)
       closeMenu()
