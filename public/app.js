@@ -2778,7 +2778,7 @@ async function send(text, action = 'prompt') {
     const source = id
     edit.sending = true
     try {
-      await api('edit_message', { messageId: edit.messageId, text, attachments, keepAttachments: typeof attPendingIds === 'function' ? attPendingIds() : [] })
+      await api('edit_message', { messageId: edit.messageId, text, attachments, keepAttachments: typeof attPendingIdsExceptList === 'function' ? attPendingIdsExceptList(attPending.get(source)) : [] })
       const prevAtts = edit.previousAttachments
       revisions.delete(source)
       attClearSent(source)
@@ -4300,8 +4300,6 @@ document.onclick = async (e) => {
       if (restoreAutoSeq.get(pid) !== rseq) break
       const idx = (data.providers || []).findIndex((x) => x.id === pid)
       if (updated && idx >= 0) data.providers[idx] = updated
-      const provider = updated || (idx >= 0 ? data.providers[idx] : null)
-      if (provider) providerDraftModels = (provider.models || []).map((m) => ({ ...m }))
       // 扁平模型列表（模型选择器用的能力字段）同步刷新，但不重绘设置面板以免关掉编辑区。
       // 带序号：连续恢复/保存时旧响应不得覆盖较新的 data.models。
       const seq = ++modelsRefreshSeq
@@ -4310,8 +4308,14 @@ document.onclick = async (e) => {
         data.models = j.payload.models
         refreshModelControl()
       }).catch(() => {})
-      modal.querySelector('#providerModelEditor').innerHTML = providerModelEditor()
-      toast('已恢复自动识别')
+      // 等待期间关闭设置/返回列表/切换供应商：只更新 data.providers 与模型列表，不回写共享草稿或重绘。
+      if (modal.open && settingsCategory === 'models' && settingsEditingProvider === pid && providerEditingModel === mid) {
+        const provider = updated || (idx >= 0 ? data.providers[idx] : null)
+        if (provider) providerDraftModels = (provider.models || []).map((m) => ({ ...m }))
+        const editor = modal.querySelector('#providerModelEditor')
+        if (editor) editor.innerHTML = providerModelEditor()
+        toast('已恢复自动识别')
+      }
       break
     }
     case 'cancelmodel':
