@@ -36,7 +36,8 @@
   --z-sticky: 10;
   --z-dropdown: 1000;
   --z-modal: 1001;
-  --z-toast: 1002;
+  --z-popover: 1002;
+  --z-toast: 1003;
   --focus-ring: 0 0 0 2px var(--surface), 0 0 0 4px color-mix(in srgb, var(--accent) 55%, transparent);
   --inline-code-bg: #f1f2f6;
   --code-link: #5540b8;
@@ -132,6 +133,13 @@ summary:focus-visible,
 .icon-btn:focus-visible {
   outline: none;
   box-shadow: var(--focus-ring);
+}
+input:focus-visible,
+textarea:focus-visible,
+select:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  outline-offset: 2px;
 }
 svg {
   display: block;
@@ -925,6 +933,14 @@ details[open] > summary > .arrow {
 .permission .dot {
   margin-right: 7px;
 }
+.empty,
+.catalog-empty,
+.changes-empty,
+.mail-empty,
+.ins-empty {
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
 .empty {
   text-align: center;
   padding: 23px 0 1px;
@@ -1123,18 +1139,18 @@ select {
   transform: translateX(-50%);
   background: #2f3041;
   color: white;
-  padding: 10px 17px;
-  border-radius: 9px;
+  padding: var(--space-2) var(--space-5);
+  border-radius: var(--radius-md);
   display: none;
-  z-index: 8;
-  font-size: 13px;
+  z-index: var(--z-toast);
+  font-size: var(--font-control);
 }
 #suggest:not(:empty) {
   position: absolute;
   bottom: calc(100% + 7px);
   left: 0;
   right: 0;
-  z-index: 3;
+  z-index: var(--z-sticky);
   background: var(--surface);
   border-radius: 12px;
   border: 1px solid var(--rule);
@@ -2163,7 +2179,7 @@ select {
 }
 .ctx-menu {
   position: fixed;
-  z-index: 1000;
+  z-index: var(--z-dropdown);
   width: max-content;
   min-width: min(148px, calc(100vw - 16px));
   max-width: min(280px, calc(100vw - 16px));
@@ -2171,12 +2187,14 @@ select {
   overscroll-behavior: contain;
   scrollbar-width: thin;
   color: var(--ink);
-  padding: 5px;
+  padding: var(--space-1);
   border: 1px solid var(--border-strong, #dfe1e8);
-  border-radius: 10px;
+  border-radius: var(--radius-lg);
   background: var(--surface-2, white);
-  box-shadow: 0 12px 40px #1c16302b;
+  box-shadow: 0 6px 22px #17122e1c, 0 1px 4px #17122e0d;
+  isolation: isolate;
 }
+:root[data-theme="dark"] .ctx-menu { box-shadow: 0 6px 20px #0004, 0 1px 4px #0002 }
 .menu-item {
   display: flex;
   align-items: center;
@@ -2496,9 +2514,7 @@ details.tool[open] .tool-body, details.tools[open] > .tool-list, details.art[ope
 }
 
 /* One opaque, anchored surface for all menus. */
-.ctx-menu { isolation: isolate; box-shadow: 0 6px 22px #17122e1c, 0 1px 4px #17122e0d; padding: 4px; border-radius: 11px }
-:root[data-theme="dark"] .ctx-menu { box-shadow: 0 6px 20px #0004, 0 1px 4px #0002 }
-.ctx-menu.sub-menu { z-index: 1001 }
+.ctx-menu.sub-menu { z-index: calc(var(--z-dropdown) + 1) }
 .ctx-menu.permission-menu { width: min(264px, calc(100vw - 16px)) }
 .menu-copy { display: grid; flex: 1 1 auto; min-width: 0; gap: 2px; overflow-wrap: anywhere; line-height: 1.45 }
 .menu-copy small, .menu-hint { color: var(--muted); font-size: 12px; line-height: 1.45 }
@@ -2934,7 +2950,7 @@ button.danger:hover { background: #da383814 }
 .ctx-bar { height: 5px; display: flex; background: var(--rule); border-radius: 5px; overflow: hidden; }
 .ctx-bar i { min-width: 0; height: 100%; }
 .ctx-popover {
-  position: fixed; z-index: 1002; width: min(326px, calc(100vw - 16px));
+  position: fixed; z-index: var(--z-popover); width: min(326px, calc(100vw - 16px));
   max-height: calc(100dvh - 16px); overflow-y: auto; overscroll-behavior: contain;
   display: flex; flex-direction: column; gap: 8px; font-variant-numeric: tabular-nums;
   padding: 13px 15px; border: 1px solid var(--border-strong); border-radius: 13px;
@@ -3538,6 +3554,23 @@ button.att-body:hover, .msg-att:hover { background: var(--soft) }
 .prov-model-row .grow { flex: 1; min-width: 0; color: var(--muted); }
 .prov-model-row small { color: var(--muted); }
 .mini-ico { width: 12px; height: 12px; color: var(--muted); }
+
+/* 检查器概览整改（运行状态置顶 / 完成计划折叠 / 深链行） */
+.ins-run-state { padding: 2px 2px 6px; font-size: 12.5px }
+.ins-run-state b { font-weight: 600 }
+.ins-run-state.running .env-dot { background: var(--accent); animation: act-blink 1.2s ease-in-out infinite }
+.ins-run-state.failed b, .ins-run-state.approval b, .ins-run-state.plan b { color: #c04545 }
+.ins-perm { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--rule) }
+.ins-perm .ins-note { margin-top: 4px; overflow-wrap: anywhere }
+.ins-perm-row .permission-picker { flex: none }
+.ins-plan-details > summary { padding: 4px 2px; border-radius: 6px; font-size: 12.5px }
+.ins-plan-details > summary > svg:first-child { width: 14px; height: 14px; color: var(--ok) }
+.ins-plan-details > summary .arrow { width: 14px; height: 14px; color: var(--muted); transition: transform var(--dur-1) var(--ease-out) }
+.ins-plan-details[open] > summary .arrow { transform: rotate(90deg) }
+.ins-plan-body { margin-top: 4px }
+.ins-empty > svg { width: 14px; height: 14px; flex: none; color: var(--muted) }
+.ins-changes-slot .ins-link { margin-top: 4px }
+.ins-artifact.flash { border-radius: 8px }
 
 /* Flow 宽画布 */
 #flowCanvas { width: 96vw; height: 92vh; max-width: none; border: 1px solid var(--rule); border-radius: 10px; padding: 0; background: var(--surface); }

@@ -2913,6 +2913,18 @@ document.onclick = async (e) => {
       inspector()
       break
     }
+    case 'artifactopen':
+      openInspectorArtifact(v)
+      break
+    case 'changedeep': {
+      let target = {}
+      try { target = JSON.parse(v) } catch {}
+      openInspectorChange(target.scope, target.file)
+      break
+    }
+    case 'overviewretry':
+      retryOverviewSummary()
+      break
     case 'panelretry':
       await loadInspectorPanel()
       break
