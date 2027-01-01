@@ -66,6 +66,12 @@ function attPendingLists() {
   if (typeof revisions !== 'undefined') for (const edit of revisions.values()) if (Array.isArray(edit?.previousAttachments)) lists.push(edit.previousAttachments)
   return lists
 }
+// 前端所有待发送位置仍持有的附件 id：清空/回退/编辑重发时告知后端保留，避免误打墓碑。
+function attPendingIds() {
+  const ids = new Set()
+  for (const list of attPendingLists()) for (const x of list || []) if (x && x.id) ids.add(x.id)
+  return [...ids]
+}
 // probe：正在移除/回收的条目。除同 id 外，还要认「尚未拿到 id 的同内容上传中条目」——
 // 服务端按 hash+name+source 去重，它们可能绑定到同一个 id，保守视为仍在引用。
 function attSamePendingContent(x, probe) {
@@ -168,6 +174,9 @@ async function attAddFiles(files, source = 'local') {
   const fromDraft = !!draft
   const ownerSession = id
   const envId = draft ? draft.environment || 'local' : envIdOf(s)
+  // 先把整批条目都放进列表再逐个上传：中途切走草稿时持久化快照也包含后续条目，
+  // 否则后面的文件完成时找不到快照条目会被误判为孤儿。
+  const queue = []
   for (const file of list) {
     if (file.size > ATT_MAX_BYTES) {
       toast('「' + file.name + '」超过 50MB 上限，已跳过')
@@ -182,8 +191,12 @@ async function attAddFiles(files, source = 'local') {
       status: 'reading',
       progress: 0,
     }
+    queue.push([entry, file])
     target.push(entry)
-    attRefresh()
+  }
+  if (!queue.length) return
+  attRefresh()
+  for (const [entry, file] of queue) {
     try {
       const data = await new Promise((resolve, reject) => {
         const reader = new FileReader()

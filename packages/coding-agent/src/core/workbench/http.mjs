@@ -345,6 +345,11 @@ const environments = new EnvironmentManager(home, {
   onState: () => emit('environments_updated', null, { environments: environments.views() }),
 })
 const envIdOf = (x) => x?.environmentId || LOCAL_ENV_ID
+// 前端待发送（草稿/暂存草稿/会话输入框/编辑暂存）仍持有的附件 id：清空/回退/编辑重发时保留，不打墓碑。
+function clientKeepAttachments(p) {
+  const raw = Array.isArray(p?.keepAttachments) ? p.keepAttachments : []
+  return new Set(raw.filter((x) => typeof x === 'string' && x.length > 0 && x.length <= 128).slice(0, 5000))
+}
 async function providerFor(x) { return environments.getProvider(envIdOf(x)) }
 // 文件历史 Provider：远端按需连接（失败抛错），绝不因离线回落本机；本机缺省 undefined。
 async function historyProvider(x) { return envIdOf(x) !== LOCAL_ENV_ID ? providerFor(x) : undefined }
@@ -1577,8 +1582,9 @@ function resetBranchApproval(branch) {
 }
 // Keep the old projection and SDK leaf until the replacement succeeds.
 // pendingEdits is persisted privately and excluded from SSE snapshots.
-async function beginEdit(s, index) {
+async function beginEdit(s, index, keepAttachments = null) {
   const edit = {
+    keepAttachments: keepAttachments ? [...keepAttachments] : null,
     index, leaf: turnCheckpoint(s).leaf, file: s.file, messages: s.messages.slice(index),
     cards: structuredClone(s.messages.slice(0, index).filter((m) => m.role === 'plan')),
     plan: structuredClone(s.plan), revision: s.planRevision, approval: structuredClone(s.planApproval),
@@ -1609,7 +1615,7 @@ function restoreEdit(s, edit, reason) {
   s.messages = prefix.concat(edit.messages)
   try {
     // 前缀与恢复的原消息附件仍被 s.messages 引用，removeAttachment 会判 stillReferenced 不误删。
-    releaseMessageAttachments(home, discarded, sessions, state.pendingEdits)
+    releaseMessageAttachments(home, discarded, sessions, state.pendingEdits, edit.keepAttachments ? new Set(edit.keepAttachments) : null)
   } catch (error) {
     console.error('回收重发消息附件失败:', error.message)
   }
@@ -1650,7 +1656,7 @@ function finishEdit(s, edit, aborted) {
       try {
         releaseHistory(home, edit.messages, sessions.filter((x) => x !== s))
         // 被替换掉的旧消息里的附件：不再被任何会话/编辑快照引用时打墓碑，避免永久残留。
-        releaseMessageAttachments(home, edit.messages, sessions, state.pendingEdits)
+        releaseMessageAttachments(home, edit.messages, sessions, state.pendingEdits, edit.keepAttachments ? new Set(edit.keepAttachments) : null)
       } catch (error) {
         console.error('回收旧快照失败:', error.message)
       }
@@ -1705,7 +1711,7 @@ async function rewind(s, p, editing = false) {
     if (!editing) {
       releaseHistory(home, removed, sessions.filter(other => other !== s))
       // 回退丢弃的消息附件：无其他引用时打墓碑。
-      releaseMessageAttachments(home, removed, sessions, state.pendingEdits)
+      releaseMessageAttachments(home, removed, sessions, state.pendingEdits, clientKeepAttachments(p))
     }
     changed('session_rewound', s.id)
   } else changed('files_restored', s.id)
@@ -2678,7 +2684,7 @@ async function action(p) {
       real.manualTitle = true
       real.resultRevision = (real.resultRevision || 0) + 1
       // 清空后原消息附件不再被本会话引用：无其他引用时打墓碑。
-      releaseMessageAttachments(home, clearedMessages, sessions, state.pendingEdits)
+      releaseMessageAttachments(home, clearedMessages, sessions, state.pendingEdits, clientKeepAttachments(p))
       changed('session_cleared', real.id)
       return { cleared: true }
     case 'move_session':
@@ -2977,7 +2983,7 @@ async function action(p) {
             check(s.model, '尚未连接模型，无法重新发送；原对话未改动。请先选择模型。')
             check(backend.models.some((m) => m.key === s.model), '当前模型已失效，无法重新发送；原对话未改动。请先重选模型。')
           }
-          const edit = await beginEdit(s, index)
+          const edit = await beginEdit(s, index, clientKeepAttachments(p))
           void run(s, text, false, {}, false, edit, p.attachments || [])
           return s.id
         }

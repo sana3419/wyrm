@@ -549,7 +549,7 @@ function openLocalFolder(initial, intent = 'switch', query = '', envOverride = n
     try {
       if (intent === 'worktree') {
         if (!withinBase(cwd)) throw Error('请选择仓库内部的文件夹')
-        modal.querySelector('[name=worktreeRoot]').value = cwd.slice(base.length).replace(/^[\\/]+/, '')
+        modal.querySelector('[name=worktreeRoot]').value = cwd.slice(base.length).replace(winPaths ? /^[\\/]+/ : /^\/+/, '')
       } else if (intent === 'default') {
         const result = await api('project', { path: cwd, setDefault: true, environmentId: envId })
         if (envId === 'local') {

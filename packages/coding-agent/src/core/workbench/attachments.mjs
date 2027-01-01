@@ -99,10 +99,12 @@ export function attachmentRefs(sessions, id, pendingEdits = null) {
   }
   return [...new Set(refs)]
 }
-export function removeAttachment(home, id, sessions, pendingEdits = null) {
+export function removeAttachment(home, id, sessions, pendingEdits = null, keepIds = null) {
   const list = readIndex(home)
   const meta = list.find((m) => m.id === id)
   if (!meta) return { removed: false }
+  // 客户端待发送（草稿/暂存/编辑暂存）仍持有的附件由调用方显式声明保留，不能打墓碑。
+  if (keepIds && keepIds.has(id)) return { removed: false, stillReferenced: true, refs: [] }
   const refs = attachmentRefs(sessions, id, pendingEdits).filter((r) => r !== undefined)
   // 仍有引用（历史消息/分支/其他会话/编辑中）时只解除本次引用，不删除元数据与对象。
   if (refs.length > 0) return { removed: false, stillReferenced: true, refs }
@@ -137,9 +139,9 @@ export function sweepAttachments(home, sessions, { now = Date.now(), graceMs = A
 }
 // 消息被丢弃/替换后（回退、清空会话、编辑重发成功），为其中不再被任何会话或编辑快照
 // 引用的附件打墓碑；仍被引用时 removeAttachment 只返回 stillReferenced，不删对象。
-export function releaseMessageAttachments(home, messages, sessions, pendingEdits = null) {
+export function releaseMessageAttachments(home, messages, sessions, pendingEdits = null, keepIds = null) {
   const ids = new Set((messages || []).flatMap((m) => (m && Array.isArray(m.attachments) ? m.attachments : [])))
-  for (const id of ids) removeAttachment(home, id, sessions, pendingEdits)
+  for (const id of ids) if (!keepIds || !keepIds.has(id)) removeAttachment(home, id, sessions, pendingEdits, keepIds)
 }
 // 会话删除时回收其独占附件对象（元数据保留与否由调用方决定）。
 export function releaseSessionAttachments(home, session, sessions, pendingEdits = null) {

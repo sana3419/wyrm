@@ -295,7 +295,7 @@ function stashDraft(d) {
   const { draftId, text, cwd, environment, model, preferences, branch, createBranch, independent, attachments, createdAt } = d
   stash.unshift({ draftId, text, cwd, environment: environment || 'local', model, preferences, branch, createBranch, independent, attachments, createdAt: createdAt || Date.now() })
   const kept = stash.slice(0, 20), dropped = stash.slice(20)
-  try { localStorage.wyrmDraftStash = JSON.stringify(kept) } catch { /* 超配额忽略 */ }
+  try { localStorage.wyrmDraftStash = JSON.stringify(kept) } catch { return null } // 写失败：调用方保留当前草稿
   return dropped
 }
 function resetDraftFolder(cwd, envId) {
@@ -331,7 +331,15 @@ function startDraft(cwd, fresh = false, envId = null, { keepBrowse = false } = {
   if (fresh) {
     const prev = draft || loadDraft()
     // 有文本或仅有附件都暂存，供「恢复未发送草稿」找回，不丢弃用户已添加的附件。
-    if (prev?.text?.trim() || prev?.attachments?.length) droppedStash = stashDraft(prev) || []
+    if (prev?.text?.trim() || prev?.attachments?.length) {
+      const stashed = stashDraft(prev)
+      if (stashed === null) {
+        // 暂存写入失败（如 localStorage 配额不足）：保留当前草稿，不新建，避免丢失未发送内容。
+        toast('本地存储空间不足，未能暂存当前草稿；已保留当前草稿')
+        return false
+      }
+      droppedStash = stashed
+    }
     draft = newDraft()
   } else draft = loadDraft()
   input.value = draft.text || ''
@@ -368,6 +376,7 @@ function startDraft(cwd, fresh = false, envId = null, { keepBrowse = false } = {
   closePanels()
   render()
   input.focus()
+  return true
 }
 function current() {
   return history?.snapshot || data.workflows.find((w) => w.id === workflow) || data.workflows[0]
@@ -683,7 +692,7 @@ async function showRewind(message) {
       if (scope !== 'conversation' && conflict && !overwrite) return false
       for (const button of form.querySelectorAll('button, select, input')) button.disabled = true
       try {
-        const result = await api('rewind', { ...request, mode: scope, token: preview.token, overwrite })
+        const result = await api('rewind', { ...request, mode: scope, token: preview.token, overwrite, keepAttachments: typeof attPendingIds === 'function' ? attPendingIds() : [] })
         modal.close()
         if (scope !== 'code') {
           drafts.set(result.id, message.text)
@@ -2768,7 +2777,7 @@ async function send(text, action = 'prompt') {
     const source = id
     edit.sending = true
     try {
-      await api('edit_message', { messageId: edit.messageId, text, attachments })
+      await api('edit_message', { messageId: edit.messageId, text, attachments, keepAttachments: typeof attPendingIds === 'function' ? attPendingIds() : [] })
       const prevAtts = edit.previousAttachments
       revisions.delete(source)
       attClearSent(source)
@@ -3004,7 +3013,8 @@ document.onclick = async (e) => {
       // 先把目标草稿移出暂存栈，再压入当前草稿：避免栈满 20 条时把要恢复的这条挤出并被释放附件。
       // startDraft 若抛异常则按原位置把目标放回暂存栈，超 20 条挤出的旧草稿释放其附件。
       localStorage.wyrmDraftStash = JSON.stringify(prevStash.filter((x) => x.draftId !== v))
-      try { startDraft(undefined, true) } catch (error) {
+      let started = false
+      try { started = startDraft(undefined, true) } catch (error) {
         try {
           const restored = draftStash().filter((x) => x.draftId !== v)
           // startDraft 若已把当前草稿压入栈首（unshift），原位置整体后移一位。
@@ -3021,6 +3031,11 @@ document.onclick = async (e) => {
             for (const x of dropped) if (x.attachments?.length) attReleaseEntries(x.attachments)
         } catch {}
         throw error
+      }
+      if (!started) {
+        // 当前草稿未能暂存（配额不足）：把目标放回暂存栈并中止恢复，当前草稿保持原样。
+        try { localStorage.wyrmDraftStash = JSON.stringify([d, ...draftStash().filter((x) => x.draftId !== v)].slice(0, 20)) } catch {}
+        return
       }
       draft = { ...newDraft(), branch: '', createBranch: false, independent: false, ...d,
         preferences: { ...(d.preferences || {}) }, draftId: crypto.randomUUID() }
@@ -3366,8 +3381,16 @@ document.onclick = async (e) => {
     }
     case 'clearsession':
       show('清空对话', '<p>将清空「' + esc(targetSession(v).title) + '」的消息、计划和审批记录。此操作不可撤销。</p>', '清空', async () => {
-        await api('clear_session', { id: v })
         const clearedEdit = revisions.get(v)
+        // 前端其他位置（输入框/草稿/暂存/编辑暂存）仍持有的附件告知后端保留；编辑预填列表中
+        // 即将被前端释放的附件不作为保留项。
+        let keepAttachments = typeof attPendingIds === 'function' ? attPendingIds() : []
+        if (clearedEdit) {
+          const keepSet = new Set((clearedEdit.previousAttachments || []).map((x) => x.id).filter(Boolean))
+          const drop = new Set((attPending.get(v) || []).map((x) => x.id).filter((id) => id && !keepSet.has(id)))
+          keepAttachments = keepAttachments.filter((id) => !drop.has(id))
+        }
+        await api('clear_session', { id: v, keepAttachments })
         if (id === v && clearedEdit) input.value = clearedEdit.previous
         revisions.delete(v)
         drafts.delete(v)
@@ -4264,7 +4287,10 @@ document.onclick = async (e) => {
       if (!pid || !mid) break
       // 用后端返回的最新供应商视图重填草稿：旧 data.providers 里的能力值已过期，
       // 用它重填会把刚恢复的能力又显示回错误值。
+      const pseq = ++providersRefreshSeq
       const updated = await api('model_restore_auto', { providerId: pid, modelId: mid })
+      // 期间有更新的恢复/整包刷新：丢弃较旧响应，避免旧供应商快照覆盖新状态。
+      if (pseq !== providersRefreshSeq) break
       const idx = (data.providers || []).findIndex((x) => x.id === pid)
       if (updated && idx >= 0) data.providers[idx] = updated
       const provider = updated || (idx >= 0 ? data.providers[idx] : null)
