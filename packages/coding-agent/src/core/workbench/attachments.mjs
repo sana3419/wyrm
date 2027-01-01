@@ -88,13 +88,14 @@ export function removeAttachment(home, id, sessions) {
   const meta = list.find((m) => m.id === id)
   if (!meta) return { removed: false }
   const refs = attachmentRefs(sessions, id).filter((r) => r !== undefined)
+  // 仍有引用（历史消息/分支/其他会话）时只解除本次引用，不删除元数据与对象。
+  if (refs.length > 0) return { removed: false, stillReferenced: true, refs }
   const next = list.filter((m) => m.id !== id)
   writeIndex(home, next)
-  // 对象无其他元数据引用时回收
   if (!next.some((m) => m.objectId === meta.objectId)) {
     try { fs.rmSync(path.join(dirs(home).objects, meta.objectId), { force: true }) } catch {}
   }
-  return { removed: true, stillReferenced: refs.length > 0 }
+  return { removed: true, stillReferenced: false }
 }
 // 会话删除时回收其独占附件对象（元数据保留与否由调用方决定）。
 export function releaseSessionAttachments(home, session, sessions) {

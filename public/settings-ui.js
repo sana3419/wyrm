@@ -8,6 +8,7 @@ let providerEditingModel = null
 let providerDraftId = ''
 let providerClearKey = false
 let providerFetchSeq = 0
+let providerExpanded = null
 let searchClearKeys = []
 // Keep only edited pages, scoped to this window and never persisted to disk.
 const settingsDraft = {}
@@ -52,8 +53,8 @@ const settingsCategories = [
 function settingsRow(label, control, hint = '') {
   return '<div class="setting-row"><div class="setting-label"><span>' + esc(label) + '</span>' + (hint ? '<small>' + esc(hint) + '</small>' : '') + '</div><div class="setting-control">' + control + '</div></div>'
 }
-function settingsSelect(name, value, options) {
-  return '<select name="' + name + '">' + options.map(([v, t]) => '<option value="' + esc(v) + '"' + (String(v) === String(value) ? ' selected' : '') + '>' + esc(t) + '</option>').join('') + '</select>'
+function settingsSelect(name, value, options, autosave = '') {
+  return '<select name="' + name + '"' + (autosave ? ' data-autosave="1"' : '') + '>' + options.map(([v, t]) => '<option value="' + esc(v) + '"' + (String(v) === String(value) ? ' selected' : '') + '>' + esc(t) + '</option>').join('') + '</select>'
 }
 function applyAppearance() {
   const a = JSON.parse(localStorage.wyrmAppearance || '{}')
@@ -161,12 +162,16 @@ function settingsCategoryContent() {
   }
   if (settingsCategory === 'models') {
     if (settingsEditingProvider) return providerEditForm(settingsEditingProvider)
-    return '<div class="row"><h3 class="grow">模型与供应商</h3>' + btn('addprovider', icon('plus') + '添加供应商', 'primary') + '</div>' +
-      settingsRow('默认模型', settingsSelect('defaultModel', st.defaultModel || '', [['', '未设置'], ...(data.models || []).map((m) => [m.key, m.label])])) +
-      settingsRow('默认推理力度', settingsSelect('defaultThinking', st.defaultThinking || 'medium', defaultThinkingOptions())) +
-      btn('savedefaultmodel', '保存默认模型', 'outline') +
-      (data.providers || []).map((p) => '<div class="provider-row"><div class="grow"><b>' + esc(p.name) + '</b><small>' + esc(p.id) + ' · ' + esc(p.api) + ' · ' + p.models.length + ' 个模型</small></div>' +
-        btn('refreshcaps', '刷新能力', 'outline tiny', p.id) + btn('editprovider', '编辑', 'outline tiny', p.id) + btn('deleteprovider', '删除', 'outline tiny danger', p.id) + '</div>').join('') +
+    return settingsRow('默认模型', settingsSelect('defaultModel', st.defaultModel || '', [['', '未设置'], ...(data.models || []).map((m) => [m.key, m.label])], 'autosave')) +
+      settingsRow('默认推理力度', settingsSelect('defaultThinking', st.defaultThinking || 'medium', defaultThinkingOptions(), 'autosave')) +
+      '<div class="row prov-head"><span class="grow">供应商</span>' + btn('addprovider', icon('plus') + '添加', 'outline tiny') + '</div>' +
+      (data.providers || []).map((p) => {
+        const identified = p.models.every((m) => m.contextWindow != null)
+        return '<details class="provider-block"' + (providerExpanded === p.id ? ' open' : '') + ' data-provider="' + esc(p.id) + '"><summary><span class="grow"><b>' + esc(p.name) + '</b><small>' + esc(p.api) + ' · ' + p.models.length + ' 个模型</small></span>' +
+          ib('providermore', 'ellipsis', '更多操作', p.id) + '</summary>' +
+          '<div class="prov-models">' + p.models.map((m) => '<div class="prov-model-row" data-a="editmodel" data-v="' + esc(m.id) + '" data-provider="' + esc(p.id) + '"><b>' + esc(m.id) + '</b><span class="grow ellipsis">' + esc(m.name && m.name !== m.id ? m.name : '') + '</span><small>' + (m.contextWindow ? Math.round(m.contextWindow / 1000) + 'K' : '○') + '</small>' + (Array.isArray(m.input) && m.input.includes('image') ? icon('image', 'mini-ico') : '') + (m.reasoning ? icon('brain', 'mini-ico') : '') + '</div>').join('') +
+          '<p class="hint">' + (identified ? '✓ 模型能力已自动识别' : '◐ 部分模型待识别') + '</p></div></details>'
+      }).join('') +
       (!data.providers?.length ? '<p class="hint">尚未配置供应商。添加后可选择多个模型。</p>' : '')
   }
   if (settingsCategory === 'agent') return '<h3>Agent 默认行为</h3>' +
@@ -380,6 +385,8 @@ function providerModelEditor() {
   if (!m) return ''
   const input = Array.isArray(m.input) ? m.input : ['text']
   return '<div class="model-editor"><h4>模型详情 · ' + esc(m.id) + '</h4>' +
+    '<p class="hint">上游 ' + esc(m.upstreamModel || m.id) + ' · 供应商 ' + esc(m.provider || '未知') + ' · ' + esc(Object.entries(m.capabilitySources || {}).map(([k, v]) => k + ':' + v).join(' ') || '自动') + '</p>' +
+    '<div class="row"><button class="outline tiny" data-a="restoreauto" data-provider="' + esc(settingsEditingProvider || '') + '">恢复自动识别</button></div>' +
     '<label>显示名称</label><input name="modelName" value="' + esc(m.name || '') + '">' +
     '<div class="grid2"><label>上下文窗口（tokens）<input type="number" name="modelContext" min="1" value="' + (m.contextWindow || '') + '"></label>' +
     '<label>最大输出（tokens）<input type="number" name="modelMaxOutput" min="1" value="' + (m.maxTokens || '') + '"></label></div>' +

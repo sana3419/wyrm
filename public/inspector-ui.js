@@ -175,12 +175,13 @@ function insAgentGroup() {
   if (!children.length && !branches.length)
     return insGroup('Agent', 'bot', '<p class="ins-empty">暂无子代理或分支' + (s.parent ? '' : btn('review', icon('plus') + '启动', 'ins-link')) + '</p>')
   const branchRows = branches.map((x) => {
-    const status = data.busy.includes(x.id) ? 'running' : x.failed ? 'failed' : x.stopped ? 'cancelled' : (x.messages?.length ? 'completed' : 'created')
+    const status = data.busy.includes(x.id) ? 'running' : (x.task?.status && x.task.status !== 'running' ? x.task.status : x.failed ? 'failed' : x.stopped ? 'cancelled' : (x.messages?.length ? (x.parent ? 'created' : 'completed') : 'created'))
     const dur = insDuration(x)
     const meta = [branchStatusNames[status], envName(envIdOf(x)), x.worktree ? 'Worktree · ' + x.worktree.branch : '共享目录', dur].filter(Boolean).join(' · ')
     return '<div class="ins-row ins-agent">' +
       btn('switch', icon('git-branch') + '<span class="grow ellipsis">' + esc(x.title) + '</span>' +
         '<small class="ellipsis">' + esc(meta) + '</small>', 'ins-agent-main ' + status, x.id, '打开分支会话') +
+      (x.worktree ? ib('branchoutcome', 'package', '查看/整合成果', x.id, 'tiny ins-hover') : '') +
       (data.busy.includes(x.id) ? ib('stopbranch', 'square', '停止分支任务', x.id, 'tiny ins-hover') : '') +
       '</div>'
   }).join('')

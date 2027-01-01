@@ -480,6 +480,10 @@ function runStateDelta(s, from) {
   }
 }
 function emitRunState(type, s, from) {
+  if (s.parent) {
+    if (type === 'run_started') s.task = { status: 'running', startedAt: Date.now() }
+    if (type === 'run_finished') s.task = { ...(s.task || {}), status: s.stopped ? 'cancelled' : s.failed ? 'failed' : 'completed', finishedAt: Date.now() }
+  }
   scheduleSave()
   emit(type, s.id, runStateDelta(s, from ?? s.messages.length))
   if (type === 'run_finished') notifyBranchWaiters(s.id)
@@ -890,36 +894,56 @@ async function createSessionBranchUnified(source, opts = {}) {
   const provider = await environments.getProvider(envId)
   const parentMode = resolveSessionOptions(source, config).mode
   const perm = clampPermission(parentMode, opts.permission && opts.permission !== 'inherit' ? opts.permission : parentMode)
-  const branch = createConversationBranch(source, mode, opts.title)
-  branch.environmentId = envId
-  branch.preferences = { ...branch.preferences, permissionMode: perm }
-  if (opts.model && opts.model !== 'inherit') branch.model = opts.model
-  if (opts.thinkingLevel && opts.thinkingLevel !== 'inherit') branch.preferences.thinkingLevel = opts.thinkingLevel
-  // 工作区模式
+  // 先预留并发与准备工作区（失败不残留会话），再提交会话记录。
+  if (opts.start && opts.task) {
+    const rootId = conversationRoot(source, sessions)
+    const activeBranches = sessions.filter((x) => x.parent && conversationRoot(x, sessions) === rootId && jobs.has(x.id)).length
+    const maxPerRoot = Number(state.settings.maxBranches) > 0 ? Number(state.settings.maxBranches) : 8
+    check(activeBranches < maxPerRoot, '该主会话的并行分支已达上限（' + maxPerRoot + '），请先等待或停止部分分支')
+    const cap = Number(state.settings.concurrency) > 0 ? Number(state.settings.concurrency) : 8
+    const runningBranches = sessions.filter((x) => x.parent && jobs.has(x.id)).length
+    check(runningBranches < cap, '全局并行分支任务已达并发上限（' + cap + '）')
+  }
+  const provisionalId = createHash('sha1').update(String(Date.now()) + Math.random()).digest('hex').slice(0, 12)
+  let wsPrep = null
   if (ws.mode === 'worktree') {
     const root = await provider.fs.realpath(await gitOutput(provider, source.cwd, ['rev-parse', '--show-toplevel']))
     const meta = await withRepoLock(envId + '::' + root, () => deriveWorktree(provider, root, {
-      id: branch.id, branch: ws.branchName, base: ws.base || 'HEAD',
+      id: provisionalId, branch: ws.branchName, base: ws.base || 'HEAD',
       includeUncommitted: ws.includeUncommitted === true, includeUntracked: ws.includeUntracked,
       worktreeRoot: state.settings.worktreeRoot, prefix: state.settings.branchPrefix,
     }, gitRaw))
-    meta.creatorSessionId = branch.id
-    branch.cwd = meta.path
-    branch.worktree = meta
-    if (!projects.some((x) => x.cwd === meta.path && envIdOf(x) === envId)) projects.push({ name: provider.paths.basename(meta.path), cwd: meta.path, environmentId: envId, parentRoot: root, worktree: true })
-    ensureWorkspace(home, envId, meta.path)
+    if (ws.includeUncommitted === true && meta.inherited?.error) {
+      // 用户明确要求继承但失败：不默认成功，清理本次 worktree 并报告。
+      await provider.fs.remove(meta.path, { recursive: true }).catch(() => {})
+      await gitOutput(provider, root, ['worktree', 'remove', '--force', meta.path]).catch(() => {})
+      throw Error('继承源工作区未提交修改失败：' + meta.inherited.error + '。未创建分支；可重试或改用纯 HEAD。')
+    }
+    wsPrep = { cwd: meta.path, worktree: meta, root }
   } else if (ws.mode === 'existing-worktree') {
     const path = await provider.fs.realpath(ws.path || '')
     const root = await provider.fs.realpath(await gitOutput(provider, path, ['rev-parse', '--show-toplevel']))
     check(await provider.fs.stat(path).then(st => st.type === 'dir', () => false), '已有 Worktree 目录无效')
-    branch.cwd = path
-    branch.worktree = { root, path, branch: await gitOutput(provider, path, ['branch', '--show-current']), baseCommit: await gitOutput(provider, path, ['rev-parse', 'HEAD']), creatorSessionId: source.worktree?.creatorSessionId || source.id, environmentId: envId, inherited: null }
+    wsPrep = { cwd: path, worktree: { root, path, branch: await gitOutput(provider, path, ['branch', '--show-current']), baseCommit: await gitOutput(provider, path, ['rev-parse', 'HEAD']), creatorSessionId: source.worktree?.creatorSessionId || source.id, environmentId: envId, inherited: null } }
   } else if (ws.mode === 'directory') {
     const path = await realEnvPath(provider, ws.path || provider.info.home)
     check((await provider.fs.stat(path)).type === 'dir', '目标目录不存在')
-    branch.cwd = path
-    branch.worktree = undefined
-    ensureWorkspace(home, envId, path)
+    wsPrep = { cwd: path, worktree: undefined }
+  }
+  const branch = createConversationBranch(source, mode, opts.title)
+  branch.task = { status: opts.start && opts.task ? 'running' : 'created', createdAt: Date.now() }
+  branch.environmentId = envId
+  branch.preferences = { ...branch.preferences, permissionMode: perm }
+  if (opts.model && opts.model !== 'inherit') branch.model = opts.model
+  if (opts.thinkingLevel && opts.thinkingLevel !== 'inherit') branch.preferences.thinkingLevel = opts.thinkingLevel
+  if (wsPrep) {
+    branch.cwd = wsPrep.cwd
+    branch.worktree = wsPrep.worktree
+    if (wsPrep.worktree) wsPrep.worktree.creatorSessionId = branch.id
+    if (ws.mode === 'worktree') {
+      if (!projects.some((x) => x.cwd === wsPrep.cwd && envIdOf(x) === envId)) projects.push({ name: provider.paths.basename(wsPrep.cwd), cwd: wsPrep.cwd, environmentId: envId, parentRoot: wsPrep.root, worktree: true })
+      ensureWorkspace(home, envId, wsPrep.cwd)
+    } else if (ws.mode === 'directory') ensureWorkspace(home, envId, wsPrep.cwd)
   } else {
     branch.cwd = source.cwd
     branch.worktree = undefined
@@ -932,14 +956,6 @@ async function createSessionBranchUnified(source, opts = {}) {
     inherited: branch.worktree?.inherited || null, started: false, status: 'created',
   }
   if (opts.start && opts.task) {
-    // 持久分支委派受统一并发约束，避免绕过子 Agent Scheduler 无限派生。
-    const rootId = conversationRoot(source, sessions)
-    const activeBranches = sessions.filter((x) => x.parent && conversationRoot(x, sessions) === rootId && jobs.has(x.id)).length
-    const maxPerRoot = Number(state.settings.maxBranches) > 0 ? Number(state.settings.maxBranches) : 8
-    check(activeBranches < maxPerRoot, '该主会话的并行分支已达上限（' + maxPerRoot + '），请先等待或停止部分分支')
-    const cap = Number(state.settings.concurrency) > 0 ? Number(state.settings.concurrency) : 8
-    const runningBranches = sessions.filter((x) => x.parent && jobs.has(x.id)).length
-    check(runningBranches < cap, '全局并行分支任务已达并发上限（' + cap + '）')
     void run(branch, String(opts.task).trim(), true).catch((e) => console.error('分支任务执行失败:', e.message))
     result.started = true; result.status = 'running'
   }
@@ -962,7 +978,7 @@ function bindings(s, job) {
       check(typeof args.mode === 'string', '请选择空白或完整记录')
       const task = args.task?.trim()
       if (args.task != null) check(task && task.length <= 32000 && s.model, '请提供有效的分支任务和模型')
-      const r = await createSessionBranchUnified(s, { ...args, task, start: !!task })
+      const r = await createSessionBranchUnified(s, { ...args, task, start: args.start !== undefined ? args.start : !!task })
       return { id: r.sessionId, title: sessions.find(x => x.id === r.sessionId)?.title, mode: args.mode, started: r.started, ...r }
     },
     ask: (e, signal) => (job.controller.signal.aborted ? false : ask(s, e, signal)),
@@ -1183,7 +1199,8 @@ async function run(s, input, delegated = false, reviewOptions = {}, woken = fals
           }
         }
       })
-      const modelDef = runtime.getModel(s.model.split('/')[0], s.model.split('/').slice(1).join('/'))
+      // 复用 AgentSession 已解析的真实模型判断视觉能力（runtime 不在本作用域）。
+      const modelDef = agent.model || null
       const att = buildAttachmentContent(home, attachments, { modelSupportsImage: !!modelDef?.input?.includes('image') })
       const promptText = delegated
         ? '主对话委派给本分支的任务（完成后通过 send_message 向所属主对话汇报）：\n' + input
@@ -1235,7 +1252,8 @@ function sessionStatus(x) {
   if (x.failed) return 'failed'
   if (x.stopped) return 'cancelled'
   if (x.lastRun?.status === 'interrupted') return 'interrupted'
-  if ((x.messages || []).length) return 'completed'
+  if (x.task?.status && x.task.status !== 'running') return x.task.status
+  if ((x.messages || []).length) return x.parent ? (x.task?.status || 'created') : 'completed'
   return 'created'
 }
 function branchView(x) {
@@ -1355,6 +1373,7 @@ const SERVER_ACTIONS = new Set([
   'create_branch_advanced', 'branch_diff', 'check_conflicts', 'apply_branch',
   'attachment_add', 'attachment_list', 'attachment_read', 'attachment_remove', 'attachment_materialize',
   'settings_get',
+  'model_restore_auto',
 ])
 // 管理目录必须与动作契约一一对应：既不能收录未注册动作，也不能漏掉可对 Agent
 // 开放的动作（deny 名单是有意保留给用户的运行控制/审批动作）。启动即校验。
@@ -1759,6 +1778,11 @@ async function action(p) {
     }
     case 'provider_models':
       return backend.providerModels(p)
+    case 'model_restore_auto': {
+      const result = await backend.restoreModelAuto(p.providerId, p.modelId, p.fields)
+      changed('providers_updated')
+      return result
+    }
     case 'provider_refresh_capabilities': {
       const result = await backend.refreshCapabilities(p.id)
       changed('providers_updated')

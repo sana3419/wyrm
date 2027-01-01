@@ -109,6 +109,7 @@ export const MANAGEMENT_CATALOG = [
   A('wait_branch', 'branches', 'workspace', false, '事件驱动等待分支完成', '{sessionIds, mode?, timeoutMs?}', true),
   A('stop_branch', 'branches', 'workspace', false, '停止自己委派的分支', '{sessionId}'),
   A('settings_get', 'config', 'internal', false, '读取全局设置/权限默认/界面偏好', '{}', true),
+  A('model_restore_auto', 'providers', 'internal', true, '恢复模型自动识别（清除手动/legacy覆盖）', '{providerId, modelId, fields?}'),
   A('workspace_settings_get', 'config', 'internal', false, '读取工作区偏好', '{cwd?, environmentId?}', true),
   A('session_settings_get', 'config', 'internal', false, '读取会话偏好与生效权限', '{sessionId?}', true),
   A('list_artifacts', 'files', 'internal', false, '列出会话产物', '{}', true),
@@ -217,6 +218,20 @@ const SCHEMAS = {
   session_environment: Type.Object({ environmentId: Type.String(), mode: Type.Optional(Type.Union([Type.Literal('current'), Type.Literal('branch'), Type.Literal('new')])), cwd: Type.Optional(Type.String()) }),
   attachment_add: Type.Object({ name: Type.String(), mimeType: Type.String(), data: Type.String(), source: Type.Optional(Type.String()), originalPath: Type.Optional(Type.String()), environmentId: Type.Optional(Type.String()) }),
   wait_branch: Type.Object({ sessionIds: Type.Array(Type.String()), mode: Type.Optional(Type.Union([Type.Literal('all'), Type.Literal('any')])), timeoutMs: Type.Optional(Type.Number()) }),
+  settings_update: Type.Object({ mode: Type.Optional(Type.String()), write: Type.Optional(Type.Boolean()), shell: Type.Optional(Type.Boolean()), web: Type.Optional(Type.Boolean()), concurrency: Type.Optional(Type.Number()), maxDepth: Type.Optional(Type.Number()), defaultModel: Type.Optional(Type.String()), defaultThinking: Type.Optional(Type.String()), outputStyle: Type.Optional(Type.String()), retry: Type.Optional(Type.Number()) }),
+  session_settings: Type.Object({ patch: Type.Object({ thinkingLevel: Type.Optional(Type.String()), outputStyle: Type.Optional(Type.String()), permissionMode: Type.Optional(Type.String()), write: Type.Optional(Type.Boolean()), shell: Type.Optional(Type.Boolean()), web: Type.Optional(Type.Boolean()) }) }),
+  provider_save: Type.Object({ id: Type.String(), create: Type.Optional(Type.Boolean()), name: Type.Optional(Type.String()), baseUrl: Type.String(), api: Type.Optional(Type.String()), key: Type.Optional(Type.String()), clearKey: Type.Optional(Type.Boolean()), models: Type.Optional(Type.Array(Type.Object({ id: Type.String() }))) }),
+  environment_save: Type.Object({ id: Type.Optional(Type.String()), type: Type.String(), name: Type.String(), config: Type.Optional(Type.Object({})), defaultCwd: Type.Optional(Type.String()) }),
+  upload_file: Type.Object({ relativePath: Type.String(), data: Type.String(), overwrite: Type.Optional(Type.Boolean()) }),
+  apply_branch: Type.Object({ sessionId: Type.String(), targetSessionId: Type.Optional(Type.String()), overwrite: Type.Optional(Type.Boolean()) }),
+  create_and_prompt: Type.Object({ cwd: Type.String(), text: Type.String(), attachments: Type.Optional(Type.Array(Type.String())), environmentId: Type.Optional(Type.String()), model: Type.Optional(Type.String()), preferences: Type.Optional(Type.Object({})) }),
+  prompt: Type.Object({ text: Type.String(), attachments: Type.Optional(Type.Array(Type.String())) }),
+  model_restore_auto: Type.Object({ providerId: Type.String(), modelId: Type.String(), fields: Type.Optional(Type.Union([Type.Literal('all'), Type.Array(Type.String())])) }),
+  mcp: Type.Object({ name: Type.String(), transport: Type.Union([Type.Literal('stdio'), Type.Literal('http')]), command: Type.Optional(Type.String()), args: Type.Optional(Type.Array(Type.String())), url: Type.Optional(Type.String()) }),
+  run: Type.Object({ workflow: Type.String(), params: Type.Optional(Type.Object({})), filter: Type.Optional(Type.String()), background: Type.Optional(Type.Boolean()) }),
+  stop_branch: Type.Object({ sessionId: Type.String() }),
+  inspect_branch: Type.Object({ sessionId: Type.String() }),
+  list_branches: Type.Object({}),
 }
 export function actionSchema(name) { return SCHEMAS[name] || null }
 

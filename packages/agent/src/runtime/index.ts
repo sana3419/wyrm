@@ -111,6 +111,15 @@ export class AgentRuntime {
     get createBranch() {
         return this.readOnly || this.closed || this.options.parentAgent ? undefined : this.options.createBranch;
     }
+    get listBranches() {
+        return this.options.listBranches;
+    }
+    get waitBranch() {
+        return this.options.waitBranch;
+    }
+    get stopBranch() {
+        return this.options.stopBranch;
+    }
     get mailbox() {
         return this.options.mailbox;
     }

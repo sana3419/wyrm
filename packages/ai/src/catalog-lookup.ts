@@ -27,23 +27,35 @@ function pick(m: any): CatalogCapabilities | null {
 
 const norm = (s: string) => String(s || "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "")
 
-// 精确 provider+id → 跨 provider 同 id → 规范化 id 匹配。返回首个命中。
+// 供应商别名 → 目录标准 provider。渠道名/开发商/目录标识可能不同，不假设三者相同。
+const PROVIDER_ALIAS: Record<string, string> = {
+	step: "stepfun", stepfun: "stepfun", "step-ai": "stepfun",
+	qwen: "qwen", alibaba: "qwen", "alibaba-cloud": "qwen", dashscope: "qwen",
+	deepseek: "deepseek", "deep-seek": "deepseek",
+	anthropic: "anthropic", claude: "anthropic",
+	openai: "openai", "open-ai": "openai",
+	google: "google", gemini: "google", "google-ai": "google",
+	zhipu: "zhipuai", glm: "zhipuai", zhipuai: "zhipuai",
+	moonshot: "moonshotai", kimi: "moonshotai", moonshotai: "moonshotai",
+}
+export function normalizeProvider(p?: string): string | undefined {
+	if (!p) return undefined
+	const n = norm(p)
+	return PROVIDER_ALIAS[n] || n
+}
+
+// 精确匹配优先：给定 provider 时仅在该 provider（含别名）内匹配，绝不跨供应商取首个命中。
+// 未给 provider 时才跨目录按标准 ID 精确匹配（低置信，调用方标注）。
 export function catalogModel(provider: string | undefined, id: string): CatalogCapabilities | null {
 	const want = norm(id)
 	if (!want) return null
+	const std = normalizeProvider(provider)
 	const providers = Object.keys(MODELS)
-	const order = provider && providers.includes(provider) ? [provider, ...providers.filter((p) => p !== provider)] : providers
-	for (const p of order) {
+	const search = std && providers.includes(std) ? [std] : std ? [] : providers
+	for (const p of search) {
 		const group = (MODELS as any)[p] || {}
 		for (const [mid, m] of Object.entries(group)) {
 			if (norm(mid) === want) { const c = pick(m); if (c) return { ...c, provider: p } }
-		}
-	}
-	// 后缀/别名宽松匹配（如 step-5 vs step-5-xxx）仅在同 provider 内。
-	if (provider && (MODELS as any)[provider]) {
-		for (const [mid, m] of Object.entries((MODELS as any)[provider])) {
-			const n = norm(mid)
-			if (n.startsWith(want + "-") || want.startsWith(n + "-")) { const c = pick(m); if (c) return { ...c, provider } }
 		}
 	}
 	return null

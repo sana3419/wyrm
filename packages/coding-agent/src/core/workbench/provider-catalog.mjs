@@ -168,31 +168,39 @@ export function modelsDevCapabilities(data, provider, id) {
   return {}
 }
 
-// 字段级解析：返回 {model, sources, changed, mappingChanged}。用户覆盖保留，自动来源可更新。
-export function resolveModelCapabilities(saved, gatewayMeta = {}, { modelsDev = null } = {}) {
+// 字段级解析：返回 {model, sources, changed, mappingChanged}。
+// 优先级：user > gateway > catalog(provider+upstream) > library > models.dev > 保守默认。
+// legacy（旧配置来源不明）保留原值但可恢复自动；映射真实变化时清除旧自动能力。
+export function resolveModelCapabilities(saved, gatewayMeta = {}, { modelsDev = null, resetFields = null } = {}) {
   const id = saved.id
   const gwUp = gatewayMeta.upstreamModel || gatewayMeta.upstream_model
   const gwProv = gatewayMeta.provider
   const provider = gwProv || saved.provider
   const upstream = gwUp || saved.upstreamModel || id
   const sources = { ...(saved.capabilitySources || {}) }
-  const legacyUser = !saved.capabilitySources
+  const mappingChanged = !!gwUp && !!saved.upstreamModel && gwUp !== saved.upstreamModel
+  // 恢复自动：清除指定字段（或全部）的 user/legacy 标记。
+  if (resetFields) for (const f of resetFields === 'all' ? CAP_FIELDS : resetFields) delete sources[f]
+  const out = { ...saved }
+  // 映射真实变化：清除旧模型自动识别字段（保留 user），避免残留旧能力。
+  if (mappingChanged) for (const f of CAP_FIELDS) if (sources[f] !== 'user') delete out[f]
   const catalog = catalogModel(provider, upstream) || {}
   const lib = libraryCapabilities(upstream)
   const dev = modelsDevCapabilities(modelsDev, provider, upstream)
   const gw = { ...gatewayMeta }
   if (gw.supports1m && gw.contextWindow == null) gw.contextWindow = 1000000
-  const out = { ...saved }
   const changed = []
   const nextSources = {}
   for (const f of CAP_FIELDS) {
-    const isUser = sources[f] === 'user' || (legacyUser && saved[f] != null)
-    if (isUser) { nextSources[f] = 'user'; continue }
+    if (sources[f] === 'user') { nextSources[f] = 'user'; continue }
+    const isLegacy = sources[f] === 'legacy' || (!saved.capabilitySources && saved[f] != null)
     const tiers = [['gateway', gw[f]], ['catalog', catalog[f]], ['library', lib[f]], ['models.dev', dev[f]]]
     let val, src
     for (const [sname, v] of tiers) if (v != null) { val = v; src = sname; break }
+    if (isLegacy && val == null) { nextSources[f] = 'legacy'; continue } // 保留旧值，标 legacy
     if (val != null) {
-      nextSources[f] = src
+      nextSources[f] = isLegacy && sources[f] === 'legacy' && gw[f] == null ? 'legacy' : src
+      if (isLegacy && sources[f] === 'legacy' && gw[f] == null) { continue } // legacy 不被自动覆盖
       if (JSON.stringify(out[f]) !== JSON.stringify(val)) { out[f] = val; changed.push(f) }
     } else if (sources[f] && sources[f] !== 'user') {
       nextSources[f] = sources[f]
@@ -201,7 +209,6 @@ export function resolveModelCapabilities(saved, gatewayMeta = {}, { modelsDev = 
   out.capabilitySources = nextSources
   if (provider) out.provider = provider
   if (gwUp) out.upstreamModel = gwUp
-  const mappingChanged = !!gwUp && !!saved.upstreamModel && gwUp !== saved.upstreamModel
   return { model: out, sources: nextSources, changed, mappingChanged }
 }
 

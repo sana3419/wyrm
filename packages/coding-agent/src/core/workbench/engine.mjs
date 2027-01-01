@@ -265,9 +265,15 @@ export async function engine(home, workflows, registry) {
       if (old?.api && old.api !== api && entry.api === old.api) delete entry.api
       // 用户手动覆盖标记（UI 高级编辑传 manualFields）；其余字段自动解析。
       const manual = Array.isArray(m.manualFields) ? m.manualFields : []
-      entry.capabilitySources = { ...(oldModels.get(modelId)?.capabilitySources || {}) }
+      entry.capabilitySources = { ...(oldModels.get(modelId)?.capabilitySources || {}), ...(m.capabilitySources || {}) }
       for (const f of manual) entry.capabilitySources[f] = 'user'
-      models.set(modelId, resolveModelCapabilities(entry, {}).model)
+      // 网关原始声明单独作为 gateway 层输入，首次保存不被目录/默认覆盖。
+      const declared = {}
+      for (const f of ['name', 'contextWindow', 'maxTokens', 'reasoning', 'input', 'thinkingLevelMap'])
+        if (entry.capabilitySources[f] === 'gateway' && entry[f] != null) declared[f] = entry[f]
+      if (entry.provider) declared.provider = entry.provider
+      if (entry.upstreamModel) declared.upstreamModel = entry.upstreamModel
+      models.set(modelId, resolveModelCapabilities(entry, declared).model)
     }
     cfg.providers[id] = {
       ...old, name: String(input.name || '').trim() || id, baseUrl, api,
@@ -323,6 +329,18 @@ export async function engine(home, workflows, registry) {
     }
     await commitProviders(previous, cfg, null).catch(() => {})
     return notices
+  }
+  async function restoreModelAuto(providerId, modelId, fields) {
+    const previous = readProviderConfig()
+    check(Object.hasOwn(previous.providers, providerId), '供应商不存在')
+    const cfg = structuredClone(previous)
+    const mm = (cfg.providers[providerId].models || []).find((x) => x.id === modelId)
+    check(mm, '模型不存在')
+    const dev = await loadModelsDev(home).catch(() => null)
+    const r = resolveModelCapabilities(mm, mm.declared || {}, { modelsDev: dev, resetFields: fields || 'all' })
+    Object.assign(mm, r.model)
+    await commitProviders(previous, cfg, providerId)
+    return providerList().find((x) => x.id === providerId)
   }
   async function deleteProvider(id) {
     const previous = readProviderConfig()
@@ -430,7 +448,7 @@ export async function engine(home, workflows, registry) {
       measured: estimate.lastUsageIndex !== null,
       afterCompaction: estimate.lastUsageIndex === null && !!sdk.getLatestCompactionEntry(branch) }
   }
-  async function open(s, { changed, ask, config, scheduler, onEvent, hooks, turnMessage, mailbox, createBranch, environments, management }, readonly = false) {
+  async function open(s, { changed, ask, config, scheduler, onEvent, hooks, turnMessage, mailbox, createBranch, environments, management, listBranches, waitBranch, stopBranch }, readonly = false) {
     const cwd = s.cwd
     // 'web' keeps the session read-only but adds the open web research contract.
     const web = readonly === 'web'
@@ -518,6 +536,7 @@ export async function engine(home, workflows, registry) {
         scheduler,
         mailbox,
         createBranch: ro || s.parent || s.parentAgent ? undefined : createBranch,
+        listBranches, waitBranch, stopBranch,
         hooks,
         sessionId: s.id,
         parentAgent: s.parentAgent,
@@ -571,6 +590,7 @@ export async function engine(home, workflows, registry) {
     deleteProvider: (id) => serialize(() => deleteProvider(id)),
     refreshCapabilities: (id) => serialize(() => refreshCapabilities(id)),
     refreshAllCapabilities: () => serialize(() => refreshAllCapabilities()),
+    restoreModelAuto: (pid, mid, fields) => serialize(() => restoreModelAuto(pid, mid, fields)),
     providerModels,
     testProvider,
     get models() {

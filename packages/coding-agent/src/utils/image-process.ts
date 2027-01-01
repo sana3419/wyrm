@@ -86,6 +86,12 @@ export async function processImage(
 	if (autoResizeImages) {
 		const resized = await resizeImage(normalized.bytes, normalized.mimeType, options?.resizeOptions);
 		if (!resized) {
+			// 缩放不可用（解码器/worker 失败）但原图已在内联限制内：回退原图，不丢弃小图。
+			const originalBase64 = Buffer.from(normalized.bytes).toString("base64");
+			const maxBytes = options?.resizeOptions?.maxBytes ?? 4.5 * 1024 * 1024;
+			if (originalBase64.length <= maxBytes) {
+				return { ok: true, data: originalBase64, mimeType: normalized.mimeType, hints: [] };
+			}
 			return {
 				ok: false,
 				message: "[Image omitted: could not be resized below the inline image size limit.]",

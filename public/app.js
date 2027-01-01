@@ -2777,6 +2777,23 @@ document.oninput = (e) => {
   if (e.target.id === 'query') filterDirectory(e.target.value)
 }
 $('#shade').onclick = closePanels
+// 设置页普通偏好自动保存（默认模型/推理力度），失败回滚并提示。
+document.addEventListener('change', async (e) => {
+  const sel = e.target.closest('select[data-autosave]')
+  if (sel && modal.open && settingsCategory === 'models') {
+    const prev = sel.value
+    const field = sel.name
+    try {
+      await api('settings_update', { [field]: sel.value })
+    } catch (err) {
+      sel.value = prev
+      toast('自动保存失败：' + err.message)
+    }
+    return
+  }
+  const det = e.target.closest('details.provider-block')
+  if (det) providerExpanded = det.open ? det.dataset.provider : null
+})
 document.onclick = async (e) => {
   const b = e.target.closest('[data-a]') ||
     e.target.closest('#sidebar .session-row')?.querySelector('[data-a="switch"]')
@@ -3096,6 +3113,51 @@ document.onclick = async (e) => {
       toast('已停止分支任务')
       render()
       break
+    case 'branchoutcome': {
+      const mainId = s.parent ? rootOf(s) : s.id
+      const d = await api('branch_diff', { id: s.id, sessionId: v }).catch(() => null)
+      const files = d?.files || []
+      show('分支成果 · ' + esc((data.sessions.find((x) => x.id === v) || {}).title || v),
+        '<p class="hint">目标主工作区：' + esc((data.sessions.find((x) => x.id === mainId) || {}).cwd || '') + '</p>' +
+        (files.length
+          ? '<p>修改 ' + files.length + ' 个文件 · +' + (d.added || 0) + ' −' + (d.removed || 0) + '</p><pre class="output">' + esc(files.join('\n')) + '</pre>'
+          : '<p class="hint">没有需要应用的变更。</p>') +
+        '<div class="row submit">' + btn('checkconflicts', '检查冲突', 'outline', v) +
+        (files.length ? btn('applybranch', '应用到主工作区', 'primary', v) : '') +
+        btn('cleanupbranch', '清理工作目录', 'outline danger', v) + '</div>', null, null)
+      break
+    }
+    case 'checkconflicts': {
+      const mainId = s.parent ? rootOf(s) : s.id
+      const r = await api('check_conflicts', { id: s.id, sessionId: v, targetSessionId: mainId })
+      toast(r.clean ? '无冲突，可安全应用' : '存在冲突：' + (r.error || '请查看差异'))
+      break
+    }
+    case 'applybranch': {
+      const mainId = s.parent ? rootOf(s) : s.id
+      try {
+        const r = await api('apply_branch', { id: s.id, sessionId: v, targetSessionId: mainId })
+        toast(r.empty ? '没有需要应用的变更' : '已应用 ' + (r.files || []).length + ' 个文件')
+      } catch (e) {
+        if (e.code === 'CONFLICT') {
+          show('存在冲突', '<p>目标工作区有冲突，未应用。双方成果已保留。</p><p class="hint">' + esc(e.message) + '</p>', '确认覆盖应用', async () => {
+            await api('apply_branch', { id: s.id, sessionId: v, targetSessionId: mainId, overwrite: true })
+            toast('已覆盖应用')
+          })
+        } else toast('应用失败：' + e.message)
+      }
+      modal.close()
+      render()
+      break
+    }
+    case 'cleanupbranch': {
+      show('清理工作目录', '<p>将移除该分支的独立 Worktree 与分支记录。不会删除主工作区文件。</p>', '清理', async () => {
+        await api('cleanup_worktree', { id: v, expectedPath: (data.sessions.find((x) => x.id === v) || {}).worktree?.path })
+        toast('已清理工作目录')
+        render()
+      })
+      break
+    }
     case 'mcpquicktest': {
       toast('正在测试「' + v + '」…')
       try {
@@ -3982,11 +4044,40 @@ document.onclick = async (e) => {
         renderSettingsPanel()
       })
       break
-    case 'editmodel':
+    case 'editmodel': {
+      const provId = b.dataset.provider
+      if (provId && !settingsEditingProvider) {
+        const p = (data.providers || []).find((x) => x.id === provId)
+        if (p) { settingsEditingProvider = provId; providerDraftModels = p.models.map((m) => ({ ...m })); providerEditingModel = v; renderSettingsPanel() }
+        break
+      }
       providerEditingModel = v
       modal.querySelector('#providerModelEditor').innerHTML = providerModelEditor()
       modal.querySelector('#providerModelEditor').scrollIntoView({ block: 'nearest' })
       break
+    }
+    case 'providermore': {
+      const pid = v
+      openMenu([
+        { label: '编辑供应商', icon: 'pencil', action: 'editprovider', value: pid },
+        { label: '测试连接', icon: 'plug', action: 'testprovider', value: pid },
+        { label: '重新检测模型能力', icon: 'refresh-cw', action: 'refreshcaps', value: pid },
+        { divider: true },
+        { label: '删除供应商', icon: 'trash-2', action: 'deleteprovider', value: pid, danger: true },
+      ], b)
+      break
+    }
+    case 'restoreauto': {
+      const pid = b.dataset.provider || settingsEditingProvider
+      const mid = providerEditingModel
+      if (!pid || !mid) break
+      await api('model_restore_auto', { providerId: pid, modelId: mid })
+      const p = (data.providers || []).find((x) => x.id === pid)
+      if (p) providerDraftModels = p.models.map((m) => ({ ...m }))
+      modal.querySelector('#providerModelEditor').innerHTML = providerModelEditor()
+      toast('已恢复自动识别')
+      break
+    }
     case 'cancelmodel':
       providerEditingModel = null
       modal.querySelector('#providerModelEditor').innerHTML = ''
