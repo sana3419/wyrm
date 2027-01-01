@@ -29,7 +29,7 @@ function writeJson(file, value) {
   fs.renameSync(tmp, file)
 }
 
-export function createFlowService({ home, registry, environments, backend, store, onHumanWaiting, getModelDefaults, resolveCredential }) {
+export function createFlowService({ home, registry, environments, backend, store, onHumanWaiting, onTaskChange, getModelDefaults, resolveCredential }) {
   const capability = createCapabilityRegistry({ home, registry, environments })
   const presets = media.presetStore(home)
   const modelDefaults = () => getModelDefaults?.() || {}
@@ -186,7 +186,16 @@ export function createFlowService({ home, registry, environments, backend, store
       ...opts, resumeValues: new Map(Object.entries(readState(opts.runId))),
     })
   }
-  return {
+  const taskContext = (ctx = {}, task = {}) => mediaContext({
+    ...ctx, owner: task.owner ?? ctx.owner, runId: task.runId ?? ctx.runId,
+    nodeId: task.nodeId ?? ctx.nodeId, environmentId: task.environmentId ?? ctx.environmentId,
+  })
+  const taskAdapter = {
+    query: (task, ctx = {}) => media.queryVideoRemote(home, task, taskContext(ctx, task)),
+    cancel: (task, ctx = {}) => media.cancelVideoTask(home, task, taskContext(ctx, task)),
+  }
+  const taskScheduler = tasks.createTaskScheduler({ home, adapter: taskAdapter, onChange: onTaskChange })
+  const service = {
     capability, resources, tasks, media: {
       generateImage: (p, c = {}) => mediaAction('image', p, c),
       submitVideo: (p, c = {}) => mediaAction('video', p, c),
@@ -194,17 +203,33 @@ export function createFlowService({ home, registry, environments, backend, store
       transcribeAudio: (p, c = {}) => mediaAction('asr', p, c),
       queryVideo: (p, c = {}) => {
         const task = tasks.getTask(home, p.id)
+        if (!task) throw Object.assign(Error('任务不存在'), { code: 'ENOENT' })
         const preset = p.preset ? presets.get(p.preset) : null
-        return media.queryVideo(home, p.config || preset || {}, task, mediaContext(c))
+        return media.queryVideo(home, p.config || task.config || preset || {}, task, taskContext(c, task))
       },
       testPreset: (p, c = {}) => media.testMediaPreset(home, p.id, p, mediaContext(c)),
     }, presets,
     getTask: (id) => tasks.getTask(home, id),
     pollTask: (p, c = {}) => {
       const task = tasks.getTask(home, p.id)
+      if (!task) throw Object.assign(Error('任务不存在'), { code: 'ENOENT' })
+      if (task.kind !== 'video') return task
       const preset = p.preset ? presets.get(p.preset) : null
-      return media.queryVideo(home, p.config || preset || {}, task, mediaContext(c))
+      return media.queryVideo(home, p.config || task.config || preset || {}, task, taskContext(c, task))
     },
+    cancelTask: (p, c = {}) => {
+      const task = tasks.getTask(home, p.id)
+      if (!task) throw Object.assign(Error('任务不存在'), { code: 'ENOENT' })
+      return tasks.cancelTask(home, p.id, { adapter: task.kind === 'video' ? taskAdapter : null, force: true })
+    },
+    reconcileTask: (p, c = {}) => {
+      const task = tasks.getTask(home, p.id)
+      if (!task) throw Object.assign(Error('任务不存在'), { code: 'ENOENT' })
+      return task.kind === 'video' ? service.pollTask(p, c) : tasks.reconcileTask(home, p.id, null, { force: true })
+    },
+    taskScheduler,
+    startTasks: () => taskScheduler.start(),
+    stopTasks: () => taskScheduler.stop(),
     validate, saveFlow, loadFlow,
     listFlows: () => store.search(''),
     listVersions: (id) => store.versions(safeId(id, '工作流')),
@@ -221,4 +246,6 @@ export function createFlowService({ home, registry, environments, backend, store
     },
     readState,
   }
+  taskScheduler.start()
+  return service
 }

@@ -2,12 +2,12 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { putResource } from './resources.mjs'
-import { submitTask, updateTask } from './tasks.mjs'
+import { submitTask, updateTask, getTask, pollTask } from './tasks.mjs'
 
 export const MEDIA_KINDS = Object.freeze(['image', 'video', 'tts', 'asr'])
 const CONTROL_KEYS = new Set([
   'kind', 'provider', 'protocol', 'baseUrl', 'model', 'credentialRef', 'paramSchema', 'defaults', 'paths',
-  'timeoutMs', 'costLimit', 'mode', 'path', 'submitPath', 'queryPath', 'idempotent', 'preset', 'config',
+  'timeoutMs', 'costLimit', 'mode', 'path', 'submitPath', 'queryPath', 'cancelPath', 'idempotent', 'preset', 'config',
   'action', 'environmentId', 'runId', 'owner', 'nodeId',
 ])
 const SECRET_KEYS = new Set(['key', 'apikey', 'token', 'secret', 'password', 'authorization', 'headers'])
@@ -257,9 +257,10 @@ function endpoint(baseUrl, pathname) {
   if (!pathname.startsWith('/') || pathname.startsWith('//')) fail('EINVAL', '媒体请求路径必须是站内绝对路径')
   return baseUrl.replace(/\/+$/, '') + pathname
 }
-async function requestMedia(config, pathname, { method = 'POST', body, key, signal }) {
+async function requestMedia(config, pathname, { method = 'POST', body, key, signal, idempotencyKey: requestKey }) {
   const headers = { 'content-type': 'application/json', ...(config.headers || {}) }
   if (key) headers.authorization = 'Bearer ' + key
+  if (requestKey) headers['Idempotency-Key'] = requestKey
   const response = await fetch(endpoint(config.baseUrl, pathname), { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal, redirect: 'error' })
   if (!response.ok) fail('MEDIA_HTTP_' + response.status, '媒体服务 HTTP ' + response.status)
   const contentType = response.headers.get('content-type') || ''
@@ -336,41 +337,125 @@ export async function transcribeAudio(home, cfg, params, ctx = {}) {
   return { text: cleanString(json?.text), segments: Array.isArray(json?.segments) ? json.segments : [], mock: false }
 }
 
+function persistedConfig(config) {
+  return {
+    provider: config.provider || '', protocol: config.protocol, baseUrl: config.baseUrl,
+    model: config.model, credentialRef: config.credentialRef, paths: config.paths,
+    timeoutMs: config.timeoutMs, costLimit: config.costLimit,
+    idempotent: config.idempotent !== false, ...(config.mode ? { mode: config.mode } : {}),
+  }
+}
+function providerIdentity(config) {
+  return {
+    id: config.provider || 'video', protocol: config.protocol, baseUrl: config.baseUrl,
+    model: config.model, credentialRef: config.credentialRef,
+    submitPath: config.paths?.submit || config.submitPath || '/v1/video/generations',
+    queryPath: config.paths?.query || config.queryPath || '/v1/video/generations/',
+    cancelPath: config.paths?.cancel || config.cancelPath || '',
+  }
+}
+function definiteSubmissionFailure(error) {
+  const match = /^MEDIA_HTTP_(\d+)$/.exec(error.code || '')
+  return !!match && Number(match[1]) >= 400 && Number(match[1]) < 500 && ![408, 409, 425, 429].includes(Number(match[1]))
+}
+
 export async function submitVideo(home, cfg, params, ctx = {}) {
   const { config, values, mock, key, signal } = await prepareMedia(home, 'video', cfg, params, ctx)
-  const task = submitTask(home, { kind: 'video', provider: config.provider || 'video', model: config.model, params: values, idempotent: !!config.idempotent, cost: values.cost ?? null, environmentId: ctx.environmentId, owner: ctx.owner })
+  const task = submitTask(home, {
+    kind: 'video', provider: providerIdentity(config), model: config.model, params: values,
+    idempotent: config.idempotent !== false, cost: values.cost ?? values.estimatedCost ?? null,
+    environmentId: ctx.environmentId, owner: ctx.owner, runId: ctx.runId, nodeId: ctx.nodeId,
+    presetId: params.preset || null, config: persistedConfig(config),
+  })
+  // 同键并发/串行复用必须早于任何远端 POST；unknown 也不自动重提。
+  if (task.reused || task.status !== 'submitting') return task
   if (mock) {
     const video = resource(home, Buffer.from('MOCKVIDEO'), 'video.mp4', 'video/mp4', ctx)
-    return updateTask(home, task.id, { status: 'completed', result: { video }, remoteId: 'mock-' + task.id })
+    return updateTask(home, task.id, { status: 'completed', result: { video }, remoteId: 'mock-' + task.id, cost: 0, costFinal: true })
   }
   try {
     const { prompt, firstFrame, lastFrame, duration, ratio, resolution, cost, estimatedCost, ...extra } = values
-    const { json } = await requestMedia(config, config.paths?.submit || config.submitPath || '/v1/video/generations', { body: { model: config.model, ...extra, prompt, first_frame: firstFrame, last_frame: lastFrame, duration, ratio, resolution }, key, signal })
+    const { json } = await requestMedia(config, config.paths?.submit || config.submitPath || '/v1/video/generations', {
+      body: { model: config.model, ...extra, prompt, first_frame: firstFrame, last_frame: lastFrame, duration, ratio, resolution },
+      key, signal, idempotencyKey: config.idempotent !== false ? task.key : undefined,
+    })
     const remoteId = cleanString(json?.id) || cleanString(json?.task_id)
     if (!remoteId) fail('MEDIA_BAD_RESPONSE', '视频服务未返回任务 ID')
-    return updateTask(home, task.id, { remoteId, status: 'running' })
+    const latest = getTask(home, task.id)
+    if (['completed', 'failed', 'cancelled', 'cancelled_local'].includes(latest.status)) return updateTask(home, task.id, { remoteId, submittedAt: Date.now() })
+    return updateTask(home, task.id, { remoteId, status: latest.status === 'cancel_requested' ? 'cancel_requested' : 'running', submittedAt: Date.now(), error: null }, { expectedStatus: latest.status })
   } catch (error) {
-    updateTask(home, task.id, { status: 'failed', error: error.code || 'MEDIA_SUBMIT_FAILED' })
+    const status = definiteSubmissionFailure(error) ? 'failed' : 'unknown'
+    const saved = updateTask(home, task.id, { status, error: error.code || 'MEDIA_SUBMIT_FAILED', submissionErrorAt: Date.now() }, { expectedStatus: 'submitting' })
+    error.task = saved
     throw error
   }
 }
 
-export async function queryVideo(home, cfg, task, ctx = {}) {
-  if (!task) fail('ENOENT', '任务不存在')
-  const { config, mock } = resolveConfig(home, 'video', cfg, {}, ctx)
-  if (mock) return { status: task.status, result: task.result }
-  const key = await resolveCredential(home, config.credentialRef, ctx)
-  if (!key) notConfigured('媒体凭据引用无法解析，请检查 provider/env/auth 引用')
+async function queryVideoOnce(home, config, task, key, ctx) {
+  if (!task.remoteId) return { status: 'unknown', error: '视频任务缺少远端任务 ID，禁止自动重提' }
   const signal = requestSignal(ctx, config.timeoutMs)
-  if (!task.remoteId) fail('MEDIA_NOT_CONFIGURED', '视频任务缺少远端任务 ID')
   const queryPath = config.paths?.query || config.queryPath || '/v1/video/generations/'
   const { json } = await requestMedia(config, queryPath.replace(/\/+$/, '') + '/' + encodeURIComponent(task.remoteId), { method: 'GET', key, signal })
   const remote = cleanString(json?.status).toLowerCase()
-  const status = ['succeeded', 'completed', 'success'].includes(remote) ? 'completed' : ['failed', 'cancelled', 'canceled'].includes(remote) ? 'failed' : 'running'
+  const status = ['succeeded', 'completed', 'success'].includes(remote) ? 'completed'
+    : ['failed', 'error'].includes(remote) ? 'failed'
+      : ['cancelled', 'canceled'].includes(remote) ? 'cancelled'
+        : ['queued', 'pending', 'submitted', 'accepted'].includes(remote) ? 'submitted'
+          : ['running', 'processing', 'in_progress'].includes(remote) ? 'running' : 'unknown'
   let result = task.result
   const videoUrl = json?.video_url || json?.url || json?.video?.url
-  if (status === 'completed' && videoUrl) result = { video: resource(home, await download(videoUrl, signal), 'video.mp4', 'video/mp4', { ...ctx, runId: task.runId }) }
-  return updateTask(home, task.id, { status, result, cost: json?.cost ?? task.cost })
+  // 已完成产物只下载一次；重启/重复轮询直接复用资源引用。
+  if (status === 'completed' && videoUrl && !result?.video) {
+    result = { video: resource(home, await download(videoUrl, signal), 'video.mp4', 'video/mp4', { ...ctx, runId: task.runId, nodeId: task.nodeId, environmentId: task.environmentId }) }
+  }
+  const patch = { status, result, error: status === 'unknown' ? '远端返回未知任务状态' : null }
+  if (Object.hasOwn(json || {}, 'cost')) {
+    const cost = json.cost
+    patch.cost = typeof cost === 'number' && Number.isFinite(cost) && cost >= 0 ? cost : null
+    patch.costFinal = patch.cost !== null && ['completed', 'failed', 'cancelled'].includes(status)
+  } else if (['completed', 'failed', 'cancelled'].includes(status)) {
+    patch.cost = null
+    patch.costFinal = false
+  }
+  return patch
+}
+
+export async function queryVideoRemote(home, task, ctx = {}) {
+  if (!task) fail('ENOENT', '任务不存在')
+  const { config, mock } = resolveConfig(home, 'video', task.config || {}, task.presetId && !task.config?.baseUrl ? { preset: task.presetId } : {}, ctx)
+  if (mock || ['completed', 'failed', 'cancelled', 'cancelled_local'].includes(task.status)) return { status: task.status, result: task.result }
+  const key = await resolveCredential(home, config.credentialRef, ctx)
+  if (!key) notConfigured('媒体凭据引用无法解析，请检查 provider/env/auth 引用')
+  return queryVideoOnce(home, config, task, key, { ...ctx, runId: task.runId, nodeId: task.nodeId, environmentId: task.environmentId })
+}
+
+export async function queryVideo(home, cfg, task, ctx = {}) {
+  if (!task) fail('ENOENT', '任务不存在')
+  const { config, mock } = resolveConfig(home, 'video', cfg, task.presetId && !cfg?.baseUrl ? { preset: task.presetId } : {}, ctx)
+  if (mock || ['completed', 'failed', 'cancelled', 'cancelled_local'].includes(task.status)) return getTask(home, task.id) || task
+  const key = await resolveCredential(home, config.credentialRef, ctx)
+  if (!key) notConfigured('媒体凭据引用无法解析，请检查 provider/env/auth 引用')
+  return pollTask(home, task.id, {
+    query: (current) => queryVideoOnce(home, config, current, key, { ...ctx, runId: current.runId, nodeId: current.nodeId, environmentId: current.environmentId }),
+  }, { force: true })
+}
+
+export async function pollVideoTask(home, task, ctx = {}) {
+  return queryVideo(home, task.config || {}, task, ctx)
+}
+
+export async function cancelVideoTask(home, task, ctx = {}) {
+  if (!task) fail('ENOENT', '任务不存在')
+  const { config, mock } = resolveConfig(home, 'video', task.config || {}, task.presetId && !task.config?.baseUrl ? { preset: task.presetId } : {}, ctx)
+  if (mock || !task.remoteId) return false
+  const key = await resolveCredential(home, config.credentialRef, ctx)
+  if (!key) notConfigured('媒体凭据引用无法解析，请检查 provider/env/auth 引用')
+  const queryPath = config.paths?.query || config.queryPath || '/v1/video/generations/'
+  const cancelPath = config.paths?.cancel || config.cancelPath || (queryPath.replace(/\/+$/, '') + '/' + encodeURIComponent(task.remoteId) + '/cancel')
+  const result = await requestMedia(config, cancelPath, { method: 'POST', body: {}, key, signal: requestSignal(ctx, config.timeoutMs) })
+  const status = cleanString(result.json?.status).toLowerCase()
+  return result.json?.cancelled === true || result.json?.canceled === true || ['cancelled', 'canceled'].includes(status)
 }
 
 export async function testMediaPreset(home, id, params = {}, ctx = {}) {
