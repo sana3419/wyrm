@@ -21,13 +21,18 @@ function restorePanelScroll() {
   if (box && top) box.scrollTop = top
 }
 // 文件页浏览位置随会话保存（panelMemory 同款语义）；scope 变化即失效。
+// 文件视图归属按「环境+目录+权限模式」判定（不含会话 id）：同一工作区的不同会话
+// 各自恢复自己的浏览位置；换环境/换目录则不复用。
+function fileViewScope() {
+  return JSON.stringify([envIdOf(s), s?.cwd, s && sessionConfig().mode === 'full'])
+}
 function stashFileView(owner) {
   if (!owner || owner === 'draft') return
-  panelViewMemory.set(owner, { filePath, filePreview, fileItems, scope: fileScope() })
+  panelViewMemory.set(owner, { filePath, filePreview, fileItems, scope: fileViewScope() })
 }
 function restoreFileView(owner) {
   const view = panelViewMemory.get(owner)
-  const usable = view && view.scope === fileScope()
+  const usable = view && view.scope === fileViewScope()
   filePath = usable ? view.filePath : ''
   filePreview = usable ? view.filePreview : null
   fileItems = usable ? view.fileItems : null

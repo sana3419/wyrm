@@ -502,12 +502,22 @@ document.addEventListener('change', async (event) => {
   try {
     const saved = await api('settings_update', { modelDefaults: { [purpose]: value } })
     if (seq !== modelDefaultSeq.get(purpose)) return
-    if (saved?.modelDefaults) data.settings.modelDefaults = saved.modelDefaults
-    if (purpose === 'chat') data.settings.defaultModel = saved?.modelDefaults?.chat ?? value
+    // 只合并本次 purpose 的值：跨 purpose 响应乱序时旧快照不得覆盖其他用途的较新值。
+    if (!data.settings.modelDefaults) data.settings.modelDefaults = {}
+    data.settings.modelDefaults[purpose] = saved?.modelDefaults?.[purpose] ?? value
+    if (purpose === 'chat') data.settings.defaultModel = data.settings.modelDefaults.chat
+    select.value = data.settings.modelDefaults[purpose]
     settingsInitial = JSON.stringify(settingsFields())
   } catch (error) {
     if (seq !== modelDefaultSeq.get(purpose)) return
-    select.value = data.settings?.modelDefaults?.[purpose] || ''
+    // 同 purpose 可能已有更早一次提交成功：回滚不能信本地旧值，回读服务端为准。
+    try {
+      const fresh = (await (await fetch('/state')).json()).payload
+      if (seq !== modelDefaultSeq.get(purpose)) return
+      if (fresh?.settings?.modelDefaults) data.settings.modelDefaults = fresh.settings.modelDefaults
+      if (fresh?.settings?.defaultModel != null) data.settings.defaultModel = fresh.settings.defaultModel
+      select.value = data.settings?.modelDefaults?.[purpose] || ''
+    } catch {}
     toast('用途默认模型保存失败：' + error.message)
   }
 }, true)

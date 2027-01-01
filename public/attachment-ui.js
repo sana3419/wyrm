@@ -56,15 +56,28 @@ function attDecodeText(b64) {
 function attPendingLists() {
   const lists = [...attPending.values()]
   if (Array.isArray(draft?.attachments)) lists.push(draft.attachments)
+  // 草稿切到会话后（draft===null）待发送附件仍以 localStorage.wyrmDraft 保存着。
+  try {
+    const stored = JSON.parse(localStorage.wyrmDraft || 'null')
+    if (Array.isArray(stored?.attachments)) lists.push(stored.attachments)
+  } catch {}
   if (typeof draftStash === 'function') for (const d of draftStash()) if (Array.isArray(d?.attachments)) lists.push(d.attachments)
   return lists
 }
-function attReferencedElsewhere(aid, exceptUid) {
-  return attPendingLists().some((list) => list.some((x) => x && x.id === aid && x.uid !== exceptUid))
+// probe：正在移除/回收的条目。除同 id 外，还要认「尚未拿到 id 的同内容上传中条目」——
+// 服务端按内容去重，它们很可能绑定到同一个 id，保守视为仍在引用。
+function attSamePendingContent(x, probe) {
+  if (!probe || x.id || !['reading', 'uploading'].includes(x.status)) return false
+  if (probe.source === 'workspace') return x.source === 'workspace' && !!probe.originalPath && x.originalPath === probe.originalPath
+  if (probe.source !== 'local' && probe.source !== 'clipboard') return false
+  return x.source === probe.source && x.name === probe.name && x.size === probe.size && x.mimeType === probe.mimeType
+}
+function attReferencedElsewhere(aid, exceptUid, probe = null) {
+  return attPendingLists().some((list) => list.some((x) => x && x.uid !== exceptUid && (x.id === aid || attSamePendingContent(x, probe))))
 }
 // 上传途中用户已移除条目：服务端刚落盘的对象没有引用，主动解除，避免孤儿存储。
-function attDropOrphan(aid, uid) {
-  if (aid && !attReferencedElsewhere(aid, uid)) api('attachment_remove', { id: aid }).catch(() => {})
+function attDropOrphan(aid, entry) {
+  if (aid && !attReferencedElsewhere(aid, entry.uid, entry)) api('attachment_remove', { id: aid }).catch(() => {})
 }
 async function attAddFiles(files, source = 'local') {
   const list = [...(files || [])].filter((f) => f && (f.size || f.name))
@@ -110,7 +123,7 @@ async function attAddFiles(files, source = 'local') {
         environmentId: envId,
       })
       // 用户可能在上传期间已点 × 移除：不再复活，并回收刚写入的存储。
-      if (!target.includes(entry)) { attDropOrphan(meta.id, entry.uid); continue }
+      if (!target.includes(entry)) { attDropOrphan(meta.id, entry); continue }
       Object.assign(entry, {
         id: meta.id,
         name: meta.name,
@@ -155,7 +168,7 @@ async function attAddWorkspaceFile(path, filePreviewHint = null) {
       originalPath: path,
       environmentId: envIdOf(s),
     })
-    if (!target.includes(entry)) { attDropOrphan(meta.id, entry.uid); return }
+    if (!target.includes(entry)) { attDropOrphan(meta.id, entry); return }
     Object.assign(entry, { id: meta.id, name: meta.name, mimeType: meta.mimeType, size: meta.size, status: 'ready' })
     if (attIsImage(entry)) {
       const uri = filePreviewHint?.image || 'data:' + meta.mimeType + ';base64,' + file.data
@@ -192,7 +205,7 @@ async function attAddArtifact(art) {
       data = btoa(bin)
     }
     const meta = await api('attachment_add', { name, mimeType: mime, data, source: 'artifact', environmentId: envIdOf(s) })
-    if (!target.includes(entry)) { attDropOrphan(meta.id, entry.uid); return }
+    if (!target.includes(entry)) { attDropOrphan(meta.id, entry); return }
     Object.assign(entry, { id: meta.id, name: meta.name, mimeType: meta.mimeType, size: meta.size, status: 'ready' })
     if (attIsImage(entry)) attThumbCache.set(meta.id, 'data:' + meta.mimeType + ';base64,' + data)
   } catch (error) {
@@ -222,7 +235,7 @@ function attRemove(uid) {
   // 未发送的附件解除存储引用；后端仍被历史消息引用时只删元数据关系。
   // 编辑重发预填的原消息附件例外：取消编辑不应删掉历史附件。
   // 同一 id 仍被其他待发送条目（去重副本/其他会话/草稿）引用时不请求删除。
-  if (entry.id && entry.status === 'ready' && !editingTurn() && !attReferencedElsewhere(entry.id, entry.uid))
+  if (entry.id && entry.status === 'ready' && !editingTurn() && !attReferencedElsewhere(entry.id, entry.uid, entry))
     api('attachment_remove', { id: entry.id }).catch(() => {})
 }
 // 发送前收集就绪附件 id；有未就绪项时阻止发送并提示。
@@ -236,7 +249,8 @@ function attReadyIds() {
     toast('有附件添加失败，请重试或移除后再发送')
     return null
   }
-  return list.filter((x) => x.id).map((x) => x.id)
+  // 去重后多个 chip 可能共享同一附件 id：发送前按 id 去重，避免同一附件重复注入模型。
+  return [...new Set(list.filter((x) => x.id).map((x) => x.id))]
 }
 function attClearSent(key) {
   attPending.delete(key)

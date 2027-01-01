@@ -1533,4 +1533,6 @@
   }
 
   window.openFlowCanvas = openFlowCanvas
+  // 只读暴露节点类型表，供 views.js 的拓扑缩略图取类型图标/名称。
+  window.wyrmFlowKinds = KINDS
 })()

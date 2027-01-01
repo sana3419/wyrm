@@ -143,7 +143,7 @@ const REQUIRED_ACTIONS = [
   'mark_read', 'cancel_queued', 'export_session', 'search_sessions', 'terminal_open', 'git_changes',
   'attachment_add', 'attachment_list', 'attachment_read', 'attachment_remove',
 ]
-let compatWarned = false, recoveryShown = false
+let compatWarned = false, recoveryShown = false, modelsRefreshSeq = 0
 function checkServerCompat(payload) {
   if (!payload) return
   if (!recoveryShown && payload.recoveryNotice) {
@@ -334,7 +334,8 @@ function closePanels() {
 }
 // 会话状态切换的唯一同步实现：输入草稿、面板/文件/终端/搜索缓存与 id 全部在此
 // 一起换。switchTo 以及「归档后自动落到下一会话」都必须经它，禁止各处直接改 id/s。
-function adoptSession(next) {
+// keepBrowse：归档回落发生在用户正浏览目录（搜索/技能/流程）时，不清浏览态与 mode。
+function adoptSession(next, { keepBrowse = false } = {}) {
   closeMenu()
   closeContextPopover()
   if (draft) saveDraft()
@@ -356,21 +357,24 @@ function adoptSession(next) {
     const main = data.sessions.find((item) => item.id === root)
     if (main) folded.delete(workspaceKey(envIdOf(main), main.worktree?.root || main.cwd))
   }
-  searchHits = []
-  searchCursor = null
-  query = ''
-  hits = null
-  history = null
-  nodeId = ''
-  workflow = ''
+  if (!keepBrowse || !browsing()) {
+    searchHits = []
+    searchCursor = null
+    query = ''
+    hits = null
+    history = null
+    nodeId = ''
+    workflow = ''
+    mode = 'chat'
+    flowSession = false
+  }
   gitCwd = ''
   gitInfo = { current: '', local: [] }
   // 环境维度缓存：跨环境切换时文件/终端缓存必须失效。
   terminalBuffers.clear()
   id = localStorage.wyrmId = next
+  s = data.sessions.find((item) => item.id === id) || s
   refreshContext(next)
-  mode = 'chat'
-  flowSession = false
   terminalId = ''
   restoreFileView(next)
   if (panelMode !== 'terminal' && terminalMax) { terminalMax = false; applyTerminalMax() }
@@ -379,12 +383,11 @@ function adoptSession(next) {
   input.value = drafts.get(id) || ''
   input.style.height = ''
   suggest()
-  s = data.sessions.find((item) => item.id === id) || s
 }
-async function switchTo(next) {
+async function switchTo(next, options) {
   if (next === 'draft' || !next) return startDraft()
   if (!data.sessions.some((x) => x.id === next)) data = (await (await fetch('/state')).json()).payload
-  adoptSession(next)
+  adoptSession(next, options)
   modal.close()
   closePanels()
   render()
@@ -1213,8 +1216,13 @@ async function uploadFiles(list) {
     }
   }
   if (done) toast('已上传 ' + done + ' 个文件')
-  // 仍停留在同一文件作用域时刷新列表；否则只失效缓存。
-  fileItems = null
+  // 只失效发起上传的会话的文件列表：中途切到别的会话时不能清掉对方正在看的列表，
+  // 否则对方「加载更多」会把第一页丢掉。已暂存的旧会话视图也一并失效。
+  if (owner === id) fileItems = null
+  else {
+    const stashed = panelViewMemory.get(owner)
+    if (stashed) panelViewMemory.set(owner, { ...stashed, fileItems: null })
+  }
   if (scope === fileScope() && panelMode === 'files' && !filePreview) await loadInspectorPanel()
 }
 function childName(child) {
@@ -1993,7 +2001,7 @@ function render() {
   }
   if (!draft && s.archivedAt && !showArchived) {
     const next = sidebarSorted(data.sessions.filter((x) => !x.archivedAt && !x.deletedAt))[0]
-    if (next) adoptSession(next.id)
+    if (next) adoptSession(next.id, { keepBrowse: true })
     else {
       startDraft()
       return
@@ -2408,7 +2416,7 @@ function patch({ type, sessionId, payload: p }) {
       if (Object.keys(p).every((key) => ['readRevision','pinnedAt','pinOrder','sectionId'].includes(key))) { sidebar(); return }
       if (target.archivedAt && !showArchived) {
         const next = sidebarSorted(data.sessions.filter((x) => !x.archivedAt && !x.deletedAt))[0]
-        if (next) adoptSession(next.id)
+        if (next) adoptSession(next.id, { keepBrowse: true })
       }
       render()
     } else sidebar()
@@ -2505,7 +2513,8 @@ events.onmessage = (e) => {
   if (activeMailbox) void updateContacts(activeMailbox)
   if (!draft && previousId && !data.sessions.some((x) => x.id === previousId && !x.deletedAt && (showArchived || !x.archivedAt))) {
     const next = sidebarSorted(data.sessions.filter((x) => !x.archivedAt && !x.deletedAt))[0]
-    void switchTo(next?.id)
+    // 正在浏览目录/搜索结果时，归档当前会话只换背后会话，不打断浏览态。
+    void switchTo(next?.id, { keepBrowse: browsing() })
   } else if (event.sessionId && !currentChanged && !browsing() &&
     ['session_created', 'session_archived', 'session_deleted', 'session_purged', 'session_restored',
       'run_started', 'run_finished', 'subagent_started', 'subagent_finished'].includes(event.type)) {
@@ -2704,10 +2713,11 @@ async function send(text, action = 'prompt') {
       if (draft !== submitted) return
       if (!data.sessions.some((x) => x.id === result.id)) data = (await (await fetch('/state')).json()).payload
       if (draft !== submitted) return
-      id = result.id
-      gitCwd = ''
-      localStorage.wyrmId = id
+      // 草稿已提交为会话：清空 draft 后经统一 adoptSession 切到新会话，
+      // 面板/文件/终端缓存与 id 一起换，不再手改 id。
       draft = null
+      adoptSession(result.id)
+      drafts.delete('draft')
       if (input.value === text) {
         input.value = ''
         input.style.height = ''
@@ -4049,9 +4059,16 @@ document.onclick = async (e) => {
       toast('本页设置已保存')
       break
     }
-    case 'settingsdefaultcwd':
-      openLocalFolder(data.settings?.defaultCwd || data.projects[0]?.cwd || '~', 'default')
+    case 'settingsdefaultcwd': {
+      // 对话框跟随当前草稿/会话的运行环境；远程环境不能拿本机 defaultCwd 当初始路径。
+      const envId = draft ? draft.environment || 'local' : envIdOf(s)
+      const env = envId !== 'local' ? envOf(envId) : null
+      const initial = envId === 'local'
+        ? (data.settings?.defaultCwd || data.projects.find((p) => envIdOf(p) === 'local')?.cwd || '~')
+        : (env?.defaultCwd || env?.info?.home || '~')
+      openLocalFolder(initial, 'default')
       break
+    }
     case 'addprovider':
       providerDraftId = ''
       settingsEditingProvider = '__new__'
@@ -4103,8 +4120,12 @@ document.onclick = async (e) => {
       const provider = updated || (idx >= 0 ? data.providers[idx] : null)
       if (provider) providerDraftModels = (provider.models || []).map((m) => ({ ...m }))
       // 扁平模型列表（模型选择器用的能力字段）同步刷新，但不重绘设置面板以免关掉编辑区。
+      // 带序号：连续恢复/保存时旧响应不得覆盖较新的 data.models。
+      const seq = ++modelsRefreshSeq
       fetch('/state').then((r) => r.json()).then((j) => {
-        if (j.payload?.models) { data.models = j.payload.models; refreshModelControl() }
+        if (seq !== modelsRefreshSeq || !j.payload?.models) return
+        data.models = j.payload.models
+        refreshModelControl()
       }).catch(() => {})
       modal.querySelector('#providerModelEditor').innerHTML = providerModelEditor()
       toast('已恢复自动识别')
@@ -4192,6 +4213,7 @@ document.onclick = async (e) => {
         headers: form.providerHeaders || undefined,
         models: providerDraftModels.map((m) => ({ ...m, selected: undefined })),
       })
+      modelsRefreshSeq++
       data = (await (await fetch('/state')).json()).payload
       settingsEditingProvider = null
       renderSettingsPanel()

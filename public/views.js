@@ -296,7 +296,7 @@ function topology(nodes, edges, selected) {
       const { x, y, status } = points.get(n.id)
       const title = n.title || n.id
       // 类型图标常驻左侧，状态用右侧色点表达（Baton 式信息骨架的目录缩略版）。
-      const kindMeta = typeof KINDS !== 'undefined' ? KINDS[n.kind] : null
+      const kindMeta = window.wyrmFlowKinds?.[n.kind] || null
       return (
         '<button type="button" data-a="node" data-v="' +
         esc(n.id) +

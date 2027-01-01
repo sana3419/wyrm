@@ -516,6 +516,7 @@ function openLocalFolder(initial, intent = 'switch', query = '') {
     const b = normPath(base), c = normPath(p)
     return c === b || c.startsWith(b === '/' ? '/' : b + '/')
   }
+  const samePath = (a, b) => normPath(a) === normPath(b)
   if (home) homeLabel.textContent = 'home：' + home
   const base = intent === 'worktree' ? initial : null
   hidden.checked = !!base
@@ -539,8 +540,9 @@ function openLocalFolder(initial, intent = 'switch', query = '') {
       path.title = cwd
       path.scrollLeft = path.scrollWidth
       parent = result.parent
-      up.disabled = !parent || cwd === base
-      select.disabled = !!filter || cwd === base
+      const atBase = !!base && samePath(cwd, base)
+      up.disabled = !parent || atBase
+      select.disabled = !!filter || atBase
       list.innerHTML = result.dirs.map((name) => '<button type="button" class="menu-item" data-dir="' +
         esc(name) + '">' + icon('folder') + '<span class="grow">' + esc(name) + '</span>' + icon('chevron-right') +
         '</button>').join('') || '<p class="hint">' + (filter ? '没有找到匹配的文件夹' : '没有子文件夹') + '</p>'

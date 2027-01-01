@@ -283,8 +283,13 @@ function pruneRuns() {
 }
 // Never prune history when starting empty from corrupted state: session
 // references are gone, so retention would mistake every old run for unreferenced.
-if (!recoveryNotice) pruneRuns()
-sweepAttachments(home, sessions)
+if (!recoveryNotice) {
+  pruneRuns()
+  // 与 pruneRuns 同理：工作区状态损坏/从空启动时 sessions 不完整，不能按「无引用」回收附件。
+  sweepAttachments(home, sessions, { pendingEdits: state.pendingEdits })
+}
+// 长期运行时墓碑也要能到期回收（启动后不再上传附件时不能只靠 attachment_add 触发）。
+setInterval(() => sweepAttachments(home, sessions, { pendingEdits: state.pendingEdits }), 60 * 60 * 1000).unref?.()
 // A persisted in_progress run with no live job is an interrupted run, never an
 // automatic replay. Keep its snapshot intact so the user can inspect/resume.
 function recoverInterrupted() {
@@ -2318,7 +2323,7 @@ async function action(p) {
     }
     case 'attachment_add': {
       const meta = addAttachment(home, { name: p.name, mimeType: p.mimeType, data: p.data, source: p.source, originalPath: p.originalPath, environmentId: p.environmentId })
-      sweepAttachments(home, sessions)
+      sweepAttachments(home, sessions, { pendingEdits: state.pendingEdits })
       changed('attachments_updated')
       return meta
     }
@@ -2327,7 +2332,7 @@ async function action(p) {
     case 'attachment_read':
       return readAttachment(home, p.id, { maxBytes: Number(p.maxBytes) || 512 * 1024 })
     case 'attachment_remove':
-      return removeAttachment(home, p.id, sessions)
+      return removeAttachment(home, p.id, sessions, state.pendingEdits)
     case 'attachment_materialize': {
       const provider = await environments.getProvider(p.environmentId || envIdOf(s))
       const target = String(p.path || '')

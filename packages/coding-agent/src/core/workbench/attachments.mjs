@@ -34,11 +34,15 @@ export function addAttachment(home, input) {
   const obj = path.join(d.objects, hash)
   if (!fs.existsSync(obj)) fs.writeFileSync(obj, data, { mode: 0o600 })
   const list = readIndex(home)
-  // 同内容+同名+同源去重，复用对象与元数据；已被删除（墓碑）的同内容附件再次添加时复活。
+  // 同内容+同名+同源去重，复用对象与元数据；已被删除（墓碑）的同内容附件再次添加时复活，
+  // 并刷新来源环境/原始路径（同一文件从另一环境重新上传后预览应显示新来源）。
   let meta = list.find((m) => m.objectId === hash && m.name === input.name && m.source === (input.source || 'local'))
-  if (meta?.removedAt) {
-    delete meta.removedAt
-    writeIndex(home, list)
+  if (meta) {
+    let dirty = false
+    if (meta.removedAt) { delete meta.removedAt; dirty = true }
+    if (input.environmentId != null && input.environmentId !== meta.environmentId) { meta.environmentId = input.environmentId; dirty = true }
+    if (input.originalPath && input.originalPath !== meta.originalPath) { meta.originalPath = input.originalPath; dirty = true }
+    if (dirty) writeIndex(home, list)
   }
   if (!meta) {
     meta = {
@@ -82,20 +86,25 @@ export async function materializeAttachment(home, id, provider, targetPath) {
 }
 
 // 引用检查：仍被其他会话/草稿引用时只删引用关系，不删对象。
-export function attachmentRefs(sessions, id) {
+// pendingEdits 是编辑重发期间被临时截断的原消息（不在 sessions[].messages 里），必须一并计入。
+export function attachmentRefs(sessions, id, pendingEdits = null) {
   const refs = []
   for (const s of sessions || []) {
     if ((s.attachments || []).includes(id)) refs.push(s.id)
     for (const m of s.messages || []) if ((m.attachments || []).includes(id)) refs.push(s.id)
   }
+  for (const [sid, edit] of Object.entries(pendingEdits || {})) {
+    if ((edit?.attachments || []).includes(id)) refs.push(sid)
+    for (const m of edit?.messages || []) if ((m.attachments || []).includes(id)) refs.push(sid)
+  }
   return [...new Set(refs)]
 }
-export function removeAttachment(home, id, sessions) {
+export function removeAttachment(home, id, sessions, pendingEdits = null) {
   const list = readIndex(home)
   const meta = list.find((m) => m.id === id)
   if (!meta) return { removed: false }
-  const refs = attachmentRefs(sessions, id).filter((r) => r !== undefined)
-  // 仍有引用（历史消息/分支/其他会话）时只解除本次引用，不删除元数据与对象。
+  const refs = attachmentRefs(sessions, id, pendingEdits).filter((r) => r !== undefined)
+  // 仍有引用（历史消息/分支/其他会话/编辑中）时只解除本次引用，不删除元数据与对象。
   if (refs.length > 0) return { removed: false, stillReferenced: true, refs }
   // 无引用也不立即物理删除：打墓碑，宽限期后由 sweepAttachments 回收。
   if (!meta.removedAt) {
@@ -104,15 +113,15 @@ export function removeAttachment(home, id, sessions) {
   }
   return { removed: true, stillReferenced: false, deferred: true }
 }
-// 物理回收：墓碑超期且没有任何会话引用的元数据与对象；供启动与 attachment_add 调用。
-export function sweepAttachments(home, sessions, now = Date.now(), graceMs = ATTACHMENT_REMOVAL_GRACE_MS) {
+// 物理回收：墓碑超期且没有任何会话/编辑中引用的元数据与对象；供启动、定时与 attachment_add 调用。
+export function sweepAttachments(home, sessions, { now = Date.now(), graceMs = ATTACHMENT_REMOVAL_GRACE_MS, pendingEdits = null } = {}) {
   const list = readIndex(home)
   const kept = []
   const droppedObjects = new Set()
   let removed = 0
   for (const meta of list) {
     const expired = meta.removedAt && now - meta.removedAt >= graceMs
-    if (expired && attachmentRefs(sessions, meta.id).length === 0) {
+    if (expired && attachmentRefs(sessions, meta.id, pendingEdits).length === 0) {
       droppedObjects.add(meta.objectId)
       removed++
     } else kept.push(meta)
