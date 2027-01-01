@@ -62,6 +62,8 @@ function attPendingLists() {
     if (Array.isArray(stored?.attachments)) lists.push(stored.attachments)
   } catch {}
   if (typeof draftStash === 'function') for (const d of draftStash()) if (Array.isArray(d?.attachments)) lists.push(d.attachments)
+  // 编辑中进入编辑前的待发送列表暂存在 revisions 里，同样仍被引用。
+  if (typeof revisions !== 'undefined') for (const edit of revisions.values()) if (Array.isArray(edit?.previousAttachments)) lists.push(edit.previousAttachments)
   return lists
 }
 // probe：正在移除/回收的条目。除同 id 外，还要认「尚未拿到 id 的同内容上传中条目」——
@@ -90,6 +92,8 @@ function attPatchStoredDraft(uid, patch) {
   }
   // 上传途中切回草稿：loadDraft 已生成新的内存草稿对象，直接改当前草稿里的同 uid 条目。
   if (draft && apply(draft.attachments)) return true
+  // 上传途中进入编辑：旧待发送列表暂存在 revisions.previousAttachments 里，写回那里。
+  if (typeof revisions !== 'undefined') for (const edit of revisions.values()) if (apply(edit?.previousAttachments)) return true
   let patched = false
   try {
     const stored = JSON.parse(localStorage.wyrmDraft || 'null')

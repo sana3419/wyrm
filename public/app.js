@@ -199,7 +199,7 @@ async function reloadState() {
       return fresh
     }
   }
-  if (seq === stateReloadSeq) data = fresh
+  // 3 次重取期间仍持续有快照到达：保留已到达的快照数据，不用可能较旧的 /state 覆盖。
   return fresh
 }
 function draw() {
@@ -375,7 +375,19 @@ function adoptSession(next, { keepBrowse = false } = {}) {
   if (drafts.size > 100) {
     const oldest = drafts.keys().next().value
     drafts.delete(oldest)
-    revisions.delete(oldest)
+    const evictedEdit = revisions.get(oldest)
+    if (evictedEdit) {
+      // 被淘汰的会话若在编辑中：恢复进入编辑前的待发送列表并释放编辑预填列表。
+      const cur = attPending.get(oldest)
+      if (evictedEdit.previousAttachments?.length) attPending.set(oldest, evictedEdit.previousAttachments)
+      else attPending.delete(oldest)
+      if (cur) {
+        const keep = new Set((evictedEdit.previousAttachments || []).map((x) => x.uid))
+        const original = new Set(data.sessions.find((x) => x.id === oldest)?.messages?.find((m) => m.id === evictedEdit.messageId)?.attachments || [])
+        if (typeof attReleaseEntries === 'function') attReleaseEntries(cur.filter((x) => !keep.has(x.uid)), original)
+      }
+      revisions.delete(oldest)
+    }
   }
   panelMemory.set(id, panelMode)
   capturePanelScroll()
@@ -3316,12 +3328,14 @@ document.onclick = async (e) => {
     case 'clearsession':
       show('清空对话', '<p>将清空「' + esc(targetSession(v).title) + '」的消息、计划和审批记录。此操作不可撤销。</p>', '清空', async () => {
         await api('clear_session', { id: v })
-        if (id === v && revisions.has(v)) input.value = revisions.get(v).previous
+        const clearedEdit = revisions.get(v)
+        if (id === v && clearedEdit) input.value = clearedEdit.previous
         revisions.delete(v)
         drafts.delete(v)
-        // 清空后原待发送/编辑预填列表失效：释放其中未发送的已上传附件。
+        // 清空后原编辑预填列表失效：恢复进入编辑前的待发送附件，并释放预填列表。
         const clearedPending = attPending.get(v)
-        attPending.delete(v)
+        if (clearedEdit?.previousAttachments?.length) attPending.set(v, clearedEdit.previousAttachments)
+        else attPending.delete(v)
         if (clearedPending) attReleaseEntries(clearedPending)
         closeMenu()
         render()
@@ -3349,7 +3363,16 @@ document.onclick = async (e) => {
       break
     case 'emptytrash':
       show('永久清空回收站？', '<p>将永久删除回收站中的会话及独占记录。保留在外的分支将成为独立主会话。此操作无法撤销。</p>', '永久清空', async () => {
+        const trashed = data.sessions.filter((x) => x.deletedAt).map((x) => x.id)
         await api('empty_trash', { permanent: true })
+        for (const tid of trashed) {
+          const pending = attPending.get(tid)
+          attPending.delete(tid)
+          if (pending) attReleaseEntries(pending)
+          const edit = revisions.get(tid)
+          if (edit?.previousAttachments?.length) attReleaseEntries(edit.previousAttachments)
+          revisions.delete(tid)
+        }
         toast('回收站已清空')
       })
       break
@@ -3364,14 +3387,18 @@ document.onclick = async (e) => {
             '<option value="promote">将分支提升为独立主会话（保留）</option>' +
             '<option value="delete">一并永久删除这些分支</option></select>'
           : ''), '永久删除', async (values) => {
+        // 一并删除分支时，被连带删除的分支会话也要清理待发送/编辑暂存的附件。
+        const purged = [v, ...(values.branchHandling === 'delete' ? data.sessions.filter((x) => x.id !== v && rootOf(x) === v).map((x) => x.id) : [])]
         await api('purge_session', { id: v, permanent: true, branchHandling: values.branchHandling || 'promote' })
-        drafts.delete(v)
-        const purgedPending = attPending.get(v)
-        attPending.delete(v)
-        if (purgedPending) attReleaseEntries(purgedPending)
-        const purgedEdit = revisions.get(v)
-        if (purgedEdit?.previousAttachments?.length) attReleaseEntries(purgedEdit.previousAttachments)
-        revisions.delete(v)
+        for (const pid of purged) {
+          drafts.delete(pid)
+          const purgedPending = attPending.get(pid)
+          attPending.delete(pid)
+          if (purgedPending) attReleaseEntries(purgedPending)
+          const purgedEdit = revisions.get(pid)
+          if (purgedEdit?.previousAttachments?.length) attReleaseEntries(purgedEdit.previousAttachments)
+          revisions.delete(pid)
+        }
         panelMemory.delete(v)
         changeSelections.delete(v)
         panelViewMemory.delete(v)
