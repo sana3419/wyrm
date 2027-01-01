@@ -4315,7 +4315,7 @@ document.onclick = async (e) => {
       if (restoreAutoSeq.get(restoreKey) !== rseq) {
         await reloadState().catch(() => {})
         refreshModelControl()
-        if (modal.open && settingsCategory === 'models' && settingsEditingProvider === null && !envEditing) renderSettingsPanel()
+        if (modal.open && modal.classList.contains('settings-modal') && settingsCategory === 'models' && settingsEditingProvider === null && !envEditing) renderSettingsPanel()
         break
       }
       const idx = (data.providers || []).findIndex((x) => x.id === pid)
@@ -4332,7 +4332,7 @@ document.onclick = async (e) => {
         refreshModelControl()
       }).catch(() => {})
       // 等待期间关闭设置/返回列表/切换供应商：只更新 data.providers 与模型列表，不回写草稿或重绘。
-      if (modal.open && settingsCategory === 'models' && settingsEditingProvider === pid) {
+      if (modal.open && modal.classList.contains('settings-modal') && settingsCategory === 'models' && settingsEditingProvider === pid) {
         const di = providerDraftModels.findIndex((m) => m.id === mid)
         // 只合并被恢复的模型且仅当它仍在草稿列表（等待期间被移除的不复活）；
         // 其他模型的草稿编辑与编辑表单输入不受影响。
@@ -4384,8 +4384,9 @@ document.onclick = async (e) => {
       }
       Object.assign(model, {
         name: modal.querySelector('[name=modelName]').value.trim(),
-        contextWindow: Number(modal.querySelector('[name=modelContext]').value) || undefined,
-        maxTokens: Number(modal.querySelector('[name=modelMaxOutput]').value) || undefined,
+        // 清空数值字段用 null 而非 undefined：undefined 会被 JSON 丢弃导致后端保留旧值。
+        contextWindow: Number(modal.querySelector('[name=modelContext]').value) || null,
+        maxTokens: Number(modal.querySelector('[name=modelMaxOutput]').value) || null,
         reasoning: modal.querySelector('[name=modelReasoning]').checked,
         input: input.length ? input : ['text'],
         thinkingLevelMap: effortCustomized ? effortMap : undefined,
@@ -4470,9 +4471,10 @@ document.onclick = async (e) => {
                   if (k === 'manualFields' || k === 'samplingParams') continue
                   if (!manual.has(k)) merged[k] = v
                 }
-                if (sm.capabilitySources) {
-                  const src = { ...sm.capabilitySources }
-                  for (const k of manual) if (k in src) src[k] = 'user'
+                if (sm.capabilitySources || manual.size) {
+                  const src = { ...(sm.capabilitySources || {}) }
+                  // 手动字段即使服务端来源表里没有该键（未知模型 src={}）也标记为 user。
+                  for (const k of manual) src[k] = 'user'
                   merged.capabilitySources = src
                 }
                 if (m.manualFields !== undefined) merged.manualFields = m.manualFields
@@ -4481,7 +4483,7 @@ document.onclick = async (e) => {
               })
               renderProviderModelArea()
             }
-          } else if (settingsEditingProvider === null && modal.open && settingsCategory === 'models' && !envEditing) {
+          } else if (settingsEditingProvider === null && modal.open && modal.classList.contains('settings-modal') && settingsCategory === 'models' && !envEditing) {
             // 保存等待期间用户已返回供应商列表：重绘列表以展示服务端最新状态。
             // （新建供应商 '__new__' 或切到其他供应商时不重绘，避免清掉未保存的表单/草稿。）
             renderSettingsPanel()
@@ -4491,7 +4493,8 @@ document.onclick = async (e) => {
       }
       await reloadState()
       settingsEditingProvider = null
-      renderSettingsPanel()
+      // 保存期间若用户已打开其他对话框（确认框等，modal 不再是设置面板），不覆盖它。
+      if (modal.open && modal.classList.contains('settings-modal')) renderSettingsPanel()
       toast('供应商已保存')
       break
     }
