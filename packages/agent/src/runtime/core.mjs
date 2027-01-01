@@ -365,11 +365,12 @@ export function workflowStore(home, registry = { nodes: new Map() }) {
         }
       }
     }
-    const makeCtx = (node, attempt, stop) => {
+    const makeCtx = (node, attempt, stop, children) => {
       const ctx = {
         runId: run.id,
         nodeId: node.id,
         attempt,
+        signal: stop,
         cwd: run.cwd,
         params: run.params,
         stale: false,
@@ -385,7 +386,15 @@ export function workflowStore(home, registry = { nodes: new Map() }) {
         async spawnSubagent(task, opts = {}) {
           check(host.spawn, '当前运行环境不支持派生子代理')
           check(!ctx.stale, '节点已结束，不能继续派生子代理')
-          const child = await host.spawn(String(task), { ...opts, runId: run.id, nodeId: node.id, signal: stop })
+          stop.throwIfAborted()
+          const pending = Promise.resolve(host.spawn(String(task), { ...opts, runId: run.id, nodeId: node.id, signal: stop }))
+          children.add(pending)
+          let child
+          try {
+            child = await pending
+          } finally {
+            children.delete(pending)
+          }
           if (child?.usage && !ctx.stale)
             for (const k of ['input', 'output', 'total']) run.usage[k] += child.usage[k] || 0
           return child?.text ?? ''
@@ -426,7 +435,7 @@ export function workflowStore(home, registry = { nodes: new Map() }) {
       return ctx
     }
     const dispatch = async (node) => {
-      const attempts = Math.max(1, Math.min(5, (node.retry ?? defaultRetry) + 1))
+      const attempts = 1 + Math.max(0, Math.min(5, Math.floor(Number(node.retry ?? defaultRetry) || 0)))
       node.startedAt = Date.now()
       for (let attempt = 1; attempt <= attempts; attempt++) {
         node.attempt = attempt
@@ -435,12 +444,18 @@ export function workflowStore(home, registry = { nodes: new Map() }) {
         notify(run)
         log({ type: 'node_started', node: node.id, attempt })
         await new Promise((resolve) => setImmediate(resolve))
-        const timeout = node.timeoutMs > 0 ? AbortSignal.timeout(node.timeoutMs) : null
-        const stop = timeout ? AbortSignal.any([signal, timeout]) : signal
-        const ctx = makeCtx(node, attempt, stop)
+        const handler = Object.hasOwn(handlers, node.kind) ? handlers[node.kind] : nodes.get(node.kind)
+        // Manifest and template timeouts share the same cancellation scope. In
+        // particular a manifest-only timeout must reach queued and active children.
+        const limit = Math.min(...[node.timeoutMs, handler?.timeoutMs].filter((ms) => ms > 0))
+        check(limit === Infinity || (Number.isSafeInteger(limit) && limit <= 2147483647), '节点超时时间无效')
+        const timeout = Number.isFinite(limit) ? AbortSignal.timeout(limit) : null
+        const attemptScope = new AbortController()
+        const stop = AbortSignal.any([signal, attemptScope.signal, ...(timeout ? [timeout] : [])])
+        const children = new Set()
+        const ctx = makeCtx(node, attempt, stop, children)
         try {
           const inputs = incoming.get(node.id).map((e) => values.get(e.from))
-          const handler = Object.hasOwn(handlers, node.kind) ? handlers[node.kind] : nodes.get(node.kind)
           check(handler, '未注册的节点类型 ' + node.kind)
           if (node.kind === 'stats')
             check(inputs.length && inputs.every(Array.isArray), '统计节点须连接文件扫描节点')
@@ -472,10 +487,15 @@ export function workflowStore(home, registry = { nodes: new Map() }) {
           node.finishedAt = Date.now()
           return
         } catch (e) {
+          ctx.stale = true
+          // A rejected handler can leave sibling tasks outstanding. Wait for
+          // cancellation before consuming another retry slot.
+          attemptScope.abort(e)
+          if (children.size) await Promise.allSettled([...children])
           // Node-level stop includes the per-node timeout: a timed-out node is
           // cancelled (its spawned subagents aborted via stop), never retried
           // alongside a still-running old attempt.
-          if (stop.aborted) {
+          if (signal.aborted || timeout?.aborted) {
             node.status = 'cancelled'
             node.output = timeout?.aborted && !signal.aborted ? '节点超时，已取消子任务' : '已停止'
             node.finishedAt = Date.now()
@@ -491,14 +511,14 @@ export function workflowStore(home, registry = { nodes: new Map() }) {
             try {
               await new Promise((resolve, reject) => {
                 const timer = setTimeout(() => {
-                  stop.removeEventListener('abort', onAbort)
+                  signal.removeEventListener('abort', onAbort)
                   resolve()
                 }, Math.min(500 * 2 ** (attempt - 1), 8000))
                 const onAbort = () => {
                   clearTimeout(timer)
-                  reject(stop.reason)
+                  reject(signal.reason)
                 }
-                stop.addEventListener('abort', onAbort, { once: true })
+                signal.addEventListener('abort', onAbort, { once: true })
               })
               continue
             } catch {
@@ -560,7 +580,7 @@ export function workflowStore(home, registry = { nodes: new Map() }) {
         clearTimeout(recordTimer)
         recordTimer = null
       }
-      run.status = signal.aborted
+      run.status = signal.aborted || run.nodes.some((n) => n.status === 'cancelled')
         ? 'cancelled'
         : run.nodes.some((n) => n.status === 'failed')
           ? 'failed'

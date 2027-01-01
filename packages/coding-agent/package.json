@@ -1,6 +1,6 @@
 {
   "name": "@wyrm/coding-agent",
-  "version": "0.6.0",
+  "version": "0.6.2",
   "description": "Coding agent CLI with read, bash, edit, write tools and session management",
   "type": "module",
   "piConfig": {
@@ -16,11 +16,11 @@
     }
   },
   "dependencies": {
-    "@wyrm/agent-core": "0.6.0",
-    "@wyrm/ai": "0.6.0",
-    "@wyrm/mcp": "0.6.0",
-    "@wyrm/schema": "0.6.0",
-    "@wyrm/tui": "0.6.0",
+    "@wyrm/agent-core": "0.6.2",
+    "@wyrm/ai": "0.6.2",
+    "@wyrm/mcp": "0.6.2",
+    "@wyrm/schema": "0.6.2",
+    "@wyrm/tui": "0.6.2",
     "@silvia-odwyer/photon-node": "0.3.4",
     "brace-expansion": "5.0.12",
     "chalk": "6.0.0",

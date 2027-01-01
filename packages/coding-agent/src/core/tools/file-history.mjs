@@ -99,7 +99,7 @@ function readOriginal(home, item) {
 // A gap between writes is a user/external change even if the last write matches.
 export function prepareRewind(home, session, index) {
   const changes = new Map()
-  const turns = session.messages.slice(index).filter((m) => m.role === 'user' && !m.steering)
+  const turns = session.messages.slice(index).filter((m) => m.fileHistory || (m.role === 'user' && !m.steering))
   for (const m of turns) {
     const history = m.fileHistory
     if (!history) throw Error('这段对话没有完整的文件快照，只能回退对话。')

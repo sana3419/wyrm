@@ -1,6 +1,6 @@
 {
   "name": "@wyrm/mcp",
-  "version": "0.6.0",
+  "version": "0.6.2",
   "description": "Standalone Model Context Protocol client for pi and other applications",
   "type": "module",
   "main": "./dist/index.js",
@@ -28,7 +28,7 @@
     }
   },
   "dependencies": {
-    "@wyrm/schema": "0.6.0",
+    "@wyrm/schema": "0.6.2",
     "cross-spawn": "7.1.2"
   },
   "license": "MIT",

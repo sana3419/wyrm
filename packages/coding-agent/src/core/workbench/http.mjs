@@ -56,7 +56,13 @@ const file = path.join(home, 'workspace.json')
 // overwritten, and the user gets a recovery notice instead of silent loss.
 let recoveryNotice = null
 function readWorkspace() {
-  if (!fs.existsSync(file)) return null
+  const exists = fs.existsSync(file)
+  const previous = file + '.prev'
+  if (!exists && !fs.existsSync(previous)) {
+    const priorData = ['sessions', 'runs'].some((dir) => fs.readdirSync(path.join(home, dir)).length)
+    if (priorData) recoveryNotice = { kind: 'lost', kept: home, text: '缺少工作区索引，已保留历史目录并暂停自动清理。' }
+    return null
+  }
   const parse = (f) => {
     try {
       const value = JSON.parse(fs.readFileSync(f, 'utf8'))
@@ -65,13 +71,18 @@ function readWorkspace() {
       return null
     }
   }
-  const main = parse(file)
+  const main = exists && parse(file)
   if (main) return main
-  const backup = parse(file + '.prev')
-  const kept = file + '.corrupt-' + new Date().toISOString().replace(/[:.]/g, '-')
-  fs.renameSync(file, kept)
+  const backup = parse(previous)
+  const suffix = '.corrupt-' + new Date().toISOString().replace(/[:.]/g, '-')
+  const kept = exists ? file + suffix : backup ? previous : previous + suffix
+  if (exists) fs.renameSync(file, kept)
+  // Preserve the damaged previous generation before the normal save cycle
+  // overwrites it. A valid backup becomes the new main file immediately.
+  if (!backup && fs.existsSync(previous)) fs.renameSync(previous, previous + suffix)
+  if (backup) save(file, backup)
   recoveryNotice = backup
-    ? { kind: 'backup', kept, text: 'workspace.json 已损坏，本次从上一代备份恢复。损坏原件保留在 ' + kept }
+    ? { kind: 'backup', kept, text: '工作区索引缺失或损坏，已从上一代备份恢复。' + (exists ? '原件保留在 ' + kept : '') }
     : { kind: 'lost', kept, text: 'workspace.json 与备份均无法读取，本次以空状态启动。历史原件保留在 ' + kept + '，请手动检查恢复。' }
   console.error(recoveryNotice.text)
   return backup
@@ -95,9 +106,16 @@ if (!state) {
   save(file, state)
 }
 const { sessions, config, projects } = state
+// Reopen the original SDK cursor if a replacement was interrupted by exit.
+for (const [id, edit] of Object.entries(state.pendingEdits || {})) {
+  const session = sessions.find((x) => x.id === id)
+  if (session) restoreEdit(session, edit, '上次重新发送被中断，已恢复原对话。')
+  delete state.pendingEdits[id]
+}
 if (state.recoveryPending) {
-  if (sessions.length) { delete state.recoveryPending; save(file, state) }
-  else recoveryNotice = { kind: state.recoveryPending.kind, kept: state.recoveryPending.kept, text: '历史数据曾损坏，当前仍以空状态运行。损坏原件保留在 ' + state.recoveryPending.kept + '；恢复会话数据后此保护自动解除。' }
+  // Creating a new chat does not restore the missing references. Only a
+  // restored workspace index (without this marker) may resume pruning.
+  recoveryNotice = { ...state.recoveryPending, text: '历史索引缺失或损坏，已暂停清理旧运行记录。请恢复原工作区索引。保留位置：' + state.recoveryPending.kept }
 }
 state.sections ||= []
 state.ui ||= { groupBy: 'workspace', sortBy: 'activity', showTime: false, showModel: false, showBranch: false, showStatus: true, showArchived: false, showEmpty: false }
@@ -176,12 +194,17 @@ const finishTopLevel = (s) => {
 // references, so months of heavy use do not fill the disk silently.
 function pruneRuns() {
   const runsDir = path.join(home, 'runs')
-  const referenced = new Set(sessions.flatMap((s) => (s.runs || []).map((r) => r.id ?? r)))
+  const referenced = new Set(sessions.flatMap((s) => [
+    ...(s.runs || []).map((r) => r.id ?? r), s.lastRun?.id,
+    ...(s.messages || []).map((m) => m.runId || m.artifact?.meta?.runId),
+    ...(s.children || []).map((c) => c.runId),
+  ]))
   let dirs
   try {
     dirs = fs
-      .readdirSync(runsDir)
-      .map((id) => {
+      .readdirSync(runsDir, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() && /^[a-f0-9-]{36}$/i.test(entry.name))
+      .map(({ name: id }) => {
         try {
           return { id, mtime: fs.statSync(path.join(runsDir, id)).mtimeMs }
         } catch {
@@ -206,7 +229,7 @@ function pruneRuns() {
 }
 // Never prune history when starting empty from corrupted state: session
 // references are gone, so retention would mistake every old run for unreferenced.
-if (recoveryNotice?.kind !== 'lost') pruneRuns()
+if (!recoveryNotice) pruneRuns()
 // A persisted in_progress run with no live job is an interrupted run, never an
 // automatic replay. Keep its snapshot intact so the user can inspect/resume.
 function recoverInterrupted() {
@@ -303,6 +326,7 @@ function snapshot() {
     providers: backend.providers,
     providerProtocols,
     search: searchSettingsView(home),
+    researchTools: plugins.researchTools(),
     workflows: templates(),
     busy: [...jobs.keys()],
     executing: [...jobs].filter(([, job]) => job.tools?.size || job.workflow).map(([id]) => id),
@@ -328,7 +352,7 @@ function emit(type = 'state_updated', sessionId, payload) {
 // workspace.json synchronously. A previous generation is kept so a torn write
 // can never brick startup, and the file is flushed on process exit.
 let saveTimer = null
-function flushState() {
+function flushState(strict = false) {
   if (saveTimer) {
     clearTimeout(saveTimer)
     saveTimer = null
@@ -337,6 +361,7 @@ function flushState() {
     if (fs.existsSync(file)) fs.copyFileSync(file, file + '.prev')
     save(file, state)
   } catch (e) {
+    if (strict === true) throw e
     console.error('workspace.json 写入失败:', e.message)
   }
 }
@@ -509,12 +534,14 @@ function assertGitIdle(cwd) {
   if (!root) return
   for (const other of sessions) {
     if (!jobs.has(other.id) && !runQueue.get(other.id)?.length) continue
-    if (gitRootOf(other.cwd) === root)
+    if (gitRootOf(jobs.get(other.id)?.cwd || other.cwd) === root)
       throw Error('同一 Git 工作目录中还有会话正在执行或排队任务，暂时不能切换分支或变更工作目录')
   }
 }
 const protectedBranches = () => state.settings.protectedBranches || ['main', 'master']
 function setupWorktree(s, requestedBranch) {
+  check(!s.worktree, '当前会话已关联独立工作目录，请先返回原目录处理。')
+  check(!jobs.has(s.id) && !runQueue.get(s.id)?.length, '请等待当前任务和队列完成。')
   assertGitIdle(s.cwd)
   const root = fs.realpathSync(gitOutput(s.cwd, ['rev-parse', '--show-toplevel']))
   const baseCommit = gitOutput(root, ['rev-parse', 'HEAD'])
@@ -536,14 +563,20 @@ function setupWorktree(s, requestedBranch) {
   if (!projects.some((p) => p.cwd === dir)) projects.push({ name: path.basename(dir), cwd: dir, parentRoot: root, worktree: true })
   return s.worktree
 }
-function cleanupWorktree(s) {
+function cleanupWorktree(s, expectedPath) {
   const w = s.worktree
   check(w?.creatorSessionId === s.id, '只能清理当前会话创建的工作目录')
+  check(expectedPath == null || expectedPath === w.path, '独立工作目录已经变化，请重新确认。')
+  check(!jobs.has(s.id) && !runQueue.get(s.id)?.length, '请等待当前任务和队列完成。')
+  check(s.cwd === w.path && gitRootOf(w.path) === w.path && gitRootOf(w.root) === w.root && w.path !== w.root,
+    '工作目录已变化，请先返回原独立工作目录再清理。')
+  check(gitOutput(w.path, ['branch', '--show-current']) === w.branch, '当前分支已变化，请切回创建工作目录时的分支再清理。')
   const under = (cwd) => cwd === w.path || cwd.startsWith(w.path + path.sep)
   check(!sessions.some((x) => x.id !== s.id && under(x.cwd)), '其他会话仍在使用该目录或其子目录')
-  check(![...terminals.terminals.values()].some((t) => under(t.cwd)), '该目录中仍有终端在运行，请先关闭相关终端')
+  check(!terminals.usesDirectory(under), '该目录中仍有终端在运行，请先关闭相关终端')
   assertGitIdle(w.path)
-  check(!gitOutput(w.path, ['status', '--porcelain']), '工作目录有未提交变更，拒绝清理')
+  check(!gitOutput(w.path, ['status', '--porcelain', '--untracked-files=normal', '--ignored']),
+    '工作目录有未提交或被忽略的本地文件，拒绝清理。')
   gitOutput(w.root, ['worktree', 'remove', w.path])
   // Protected branches are never deleted by Wyrm; switching/viewing stays free.
   if (!protectedBranches().includes(w.branch)) {
@@ -553,6 +586,11 @@ function cleanupWorktree(s) {
   }
   s.cwd = w.root
   delete s.worktree
+  for (const other of sessions) {
+    if (other.worktree?.path !== w.path) continue
+    delete other.worktree
+    changed('session_updated', other.id, { worktree: null })
+  }
   // Drop the stale worktree project entry when no session references it anymore.
   if (!sessions.some((x) => under(x.cwd))) {
     const i = projects.findIndex((p) => p.cwd === w.path)
@@ -619,7 +657,6 @@ function sessionArtifacts(s) {
     seen.add(key)
     items.push({ ...artifact, key, runId, nodeId })
   }
-  for (const m of s.messages || []) if (m.artifact) add(m.artifact, m.runId || m.artifact?.meta?.runId)
   // Aggregate historical runs' node artifacts, not just the latest run.
   const runs = new Map()
   if (s.lastRun?.nodes) runs.set(s.lastRun.id, s.lastRun.nodes)
@@ -629,7 +666,21 @@ function sessionArtifacts(s) {
     const run = load(path.join(home, 'runs', id, 'run.json'), null)
     if (run?.nodes) runs.set(id, run.nodes)
   }
-  for (const [runId, nodes] of runs) for (const n of nodes) if (n.artifact) add(n.artifact, runId, n.id)
+  const terminalArtifacts = new Set()
+  for (const [runId, nodes] of runs) {
+    const last = nodes.at(-1)?.artifact
+    if (last) terminalArtifacts.add(last.id)
+    for (const n of nodes) if (n.artifact) add(n.artifact, runId, n.id)
+  }
+  for (const m of s.messages || []) {
+    if (!m.artifact) continue
+    const runId = m.runId || m.artifact.meta?.runId
+    // Older workflow result cards lacked provenance. Their terminal artifact
+    // is already listed under the run and must not appear as a loose file.
+    if (!runId && terminalArtifacts.has(m.artifact.id) && /^工作流(已完成|执行失败|已停止)。$/.test(m.text)) continue
+    const node = runs.get(runId)?.at(-1)
+    add(m.artifact, runId, m.nodeId || (node?.artifact?.id === m.artifact.id ? node.id : undefined))
+  }
   return items
 }
 function ask(s, e, signal) {
@@ -700,6 +751,7 @@ function projectEvent(s, job, { type, payload }) {
       return
     }
     if (type === 'workflow_started') {
+      if (job.workflowTurn) job.workflowTurn.runId = payload.id
       const title = payload.params?.question || store.get(payload.workflowId)?.name || '工作流'
       const existing = s.runs.find((r) => (r.id ?? r) === payload.id)
       if (existing && typeof existing === 'object') {
@@ -711,16 +763,20 @@ function projectEvent(s, job, { type, payload }) {
       if (s.runs.length > 100) s.runs.length = 100
     }
     if (type === 'workflow_finished') {
+      if (payload.status === 'failed') s.failed = true
+      if (['cancelled', 'skipped'].includes(payload.status)) s.stopped = true
       touchActivity(s)
       const m = message(
         s,
         '工作流' +
           { completed: '已完成', failed: '执行失败', skipped: '已停止', cancelled: '已停止' }[payload.status] +
           '。',
+        'assistant', job.turnId,
       )
+      m.runId = payload.id
       const end = payload.nodes.at(-1)
-      if (end.artifact) m.artifact = end.artifact
-      else if (end.output)
+      if (end?.artifact) { m.artifact = end.artifact; m.nodeId = end.id }
+      else if (end?.output)
         m.artifact = {
           id: payload.id,
           type: 'text/markdown',
@@ -826,7 +882,7 @@ function localRuntime(s, job, cwdOverride) {
   })
   return runtime
 }
-async function run(s, input, delegated = false, reviewOptions = {}, woken = false) {
+async function run(s, input, delegated = false, reviewOptions = {}, woken = false, edit = null) {
   const job = { controller: new AbortController(), parent: s.parentAgent, woken }
   const turnId = uid()
   job.turnId = turnId
@@ -882,7 +938,9 @@ async function run(s, input, delegated = false, reviewOptions = {}, woken = fals
     } else if (cmd === '/run') {
       const w = store.search('').find((w) => w.id === arg || w.name === arg)
       check(w, '未找到该工作流，请使用 /search 查询。')
-      await execute(s, w.id, '', signal)
+      await execute(s, { workflow: w.id }, turnMessage)
+    } else if (cmd === '/resume') {
+      await execute(s, { action: 'resume', run: arg }, turnMessage)
     } else if (cmd === '/review') {
       if (s.model) job.agent = await backend.open(s, bindings(s, job))
       const runtime = job.agent?.runtime ?? (job.offline = localRuntime(s, job))
@@ -983,6 +1041,7 @@ async function run(s, input, delegated = false, reviewOptions = {}, woken = fals
       console.error('会话清理失败:', e.message)
     }
     if (jobs.get(s.id) === job) {
+      if (edit) finishEdit(s, edit, signal.aborted)
       finishTopLevel(s)
       changed('session_updated', s.id, { resultRevision: s.resultRevision, activityAt: s.activityAt, failed: !!s.failed, stopped: !!s.stopped, title: s.title })
       jobs.delete(s.id)
@@ -995,12 +1054,23 @@ async function run(s, input, delegated = false, reviewOptions = {}, woken = fals
 const runQueue = new Map()
 async function startRun(s, p) {
   const controller = new AbortController()
-  const job = { controller }
+  const job = { controller, turnId: uid() }
   const turnStart = s.messages.length
   jobs.set(s.id, job)
-  emitRunState('run_started', s, turnStart)
+  s.failed = s.stopped = false
   try {
-    return await execute(s, p.workflow, p.filter || '', controller.signal, p.params || {})
+    const checkpoint = turnCheckpoint(s)
+    const command = p.action === 'resume' ? '/resume ' + p.run : '/run ' + p.workflow
+    const turn = message(s, command, 'user', job.turnId)
+    turn.checkpoint = checkpoint
+    turn.fileHistory = { cwd: s.cwd, files: [] }
+    emitRunState('run_started', s, turnStart)
+    return await execute(s, p, turn)
+  } catch (error) {
+    s.stopped = controller.signal.aborted
+    s.failed = !s.stopped
+    message(s, s.stopped ? '工作流已停止。' : error.message, s.stopped ? 'assistant' : 'error', job.turnId)
+    if (!s.stopped) throw error
   } finally {
     if (jobs.get(s.id) === job) {
       finishTopLevel(s)
@@ -1016,18 +1086,31 @@ function drainQueue(s) {
   if (!q?.length || jobs.has(s.id)) return
   const next = q.shift()
   if (!q.length) runQueue.delete(s.id)
-  void startRun(s, next).catch((e) => {
-    s.failed = true
-    message(s, e.message, 'error')
-    emitRunState('run_finished', s, Math.max(0, s.messages.length - 1))
-  })
+  void startRun(s, next).catch((error) => console.error('队列工作流执行失败:', error.message))
 }
-async function execute(s, id, filter, signal, params = {}) {
+function resumeDirectory(s, runId) {
+  check(s.runs.some((r) => (r.id ?? r) === runId), '运行不存在')
+  const prior = store.history(runId)
+  check(prior?.id === runId && prior.cwd && fs.statSync(prior.cwd).isDirectory(), '原工作目录不存在，无法续跑。')
+  check(prior.status !== 'completed', '运行已完成，无需续跑。')
+  return prior.cwd
+}
+async function execute(s, p, turn) {
   const job = jobs.get(s.id)
-  const runtime = localRuntime(s, job)
+  const resume = p.action === 'resume'
+  job.cwd = resume ? resumeDirectory(s, p.run) : s.cwd
+  job.workflowTurn = turn
+  turn.fileHistory.cwd = job.cwd
+  const runtime = localRuntime(s, job, job.cwd)
   job.offline = runtime
   try {
-    return (await runtime.run(id, { ...params, filter }, signal)).id
+    // Only writes using the SDK edit/write tools participate. A subprocess,
+    // arbitrary shell command or external plugin can still change other files.
+    const signal = job.controller.signal
+    const result = await withFileHistory(home, turn, () => resume
+      ? runtime.resume(p.run, signal)
+      : runtime.run(p.workflow, { ...p.params, filter: p.filter || '' }, signal))
+    return result.id
   } finally {
     runtime.dispose()
     if (job.offline === runtime) delete job.offline
@@ -1038,16 +1121,16 @@ const GLOBAL_ACTIONS = new Set([
   'refresh', 'skill', 'mcp', 'test_mcp', 'workflow', 'read_skill', 'save_skill', 'search', 'mcp_delete',
   'list_files', 'preview_file', 'attach_file', 'git_changes', 'list_artifacts',
   'ui_settings', 'section_create', 'section_update', 'section_delete', 'project_rename', 'project_remove', 'reorder_sessions',
-  'git_branches', 'git_create_branch', 'provider_list', 'provider_save', 'provider_delete', 'provider_models', 'provider_test',
+  'git_branches', 'git_create_branch', 'provider_list', 'provider_save', 'provider_delete', 'provider_models', 'provider_test', 'provider_refresh_capabilities',
   'settings_update', 'workspace_settings', 'extension_toggle', 'backup_config', 'empty_trash',
-  'search_settings', 'search_test',
+  'search_settings', 'search_test', 'research_tools', 'create_and_run',
 ])
 // The capability contract the frontend checks against. Every name here must
 // have a case in action(); unknown names are rejected before any state change.
 const SERVER_ACTIONS = new Set([
   ...GLOBAL_ACTIONS,
   'git_checkout', 'session_cwd', 'create_worktree', 'cleanup_worktree', 'stop', 'cancel_queued', 'allow', 'steer',
-  'mark_read', 'compact', 'context_usage', 'terminal_open', 'terminal_input', 'terminal_resize', 'terminal_close', 'terminal_read', 'terminal_list',
+  'mark_read', 'compact', 'context_usage', 'context_policy', 'terminal_open', 'terminal_input', 'terminal_resize', 'terminal_close', 'terminal_read', 'terminal_list',
   'list_peers', 'send_message', 'mail_seen', 'rewind_preview', 'rewind', 'export_session', 'approve_plan', 'reject_plan', 'child_log',
   'session_settings', 'pin', 'archive', 'delete_session', 'trash_session', 'restore_session', 'purge_session', 'clear_session',
   'move_session', 'history', 'start_child', 'prompt', 'plan', 'rename', 'fork', 'edit_message', 'fork_at', 'model', 'run', 'resume',
@@ -1058,8 +1141,38 @@ function releaseSessionResources(s) {
   terminals.closeSession(s.id)
   for (const a of approvals.values()) if (a.view.session === s.id) a.finish(false)
 }
+function purgeConversations(selected, handling = 'promote') {
+  check(['promote', 'delete'].includes(handling), '请选择分支处理方式')
+  const targets = new Set(selected)
+  const roots = new Set(selected.filter((item) => !item.parent).map((item) => item.id))
+  const branches = sessions.filter((item) => item.parent && roots.has(conversationRoot(item, sessions)) && !targets.has(item))
+  if (handling === 'delete') for (const branch of branches) targets.add(branch)
+  for (const item of new Set([...targets, ...branches])) {
+    check(!jobs.has(item.id) && !runQueue.get(item.id)?.length, '关联会话仍在运行或排队，请先停止')
+  }
+  if (handling === 'promote') for (const item of branches) {
+    delete item.parent
+    delete item.rootId
+  }
+  for (const item of targets) {
+    releaseSessionResources(item)
+    purgeSessionData(item)
+    void runHooks(hooksConfig, 'session_end', { sessionId: item.id }).catch((e) => console.error('结束钩子失败', e.message))
+  }
+  changed('session_purged', selected.length === 1 ? selected[0].id : undefined)
+  return { purged: targets.size, branches: branches.length, branchHandling: handling }
+}
 function purgeSessionData(s) {
   const others = sessions.filter((x) => x.id !== s.id)
+  if (s.worktree?.creatorSessionId === s.id) {
+    const linked = others.filter((x) => x.worktree?.path === s.worktree.path)
+    const next = linked.find((x) => !x.deletedAt && x.cwd === s.worktree.path) ||
+      others.find((x) => !x.worktree && !x.deletedAt && x.cwd === s.worktree.path) || linked[0]
+    if (next) {
+      next.worktree ??= { ...s.worktree }
+      for (const item of new Set([...linked, next])) item.worktree.creatorSessionId = next.id
+    }
+  }
   releaseHistory(home, s.messages, others)
   const shared = new Set(others.flatMap((x) => [
     ...(x.runs || []).map((r) => r.id ?? r), x.lastRun?.id,
@@ -1151,7 +1264,74 @@ function resetBranchApproval(branch) {
   }
   branch.planApproval = undefined
 }
-function rewind(s, p) {
+// Keep the old projection and SDK leaf until the replacement succeeds.
+// pendingEdits is persisted privately and excluded from SSE snapshots.
+function beginEdit(s, index) {
+  const edit = {
+    index, leaf: turnCheckpoint(s).leaf, file: s.file, messages: s.messages.slice(index),
+    cards: structuredClone(s.messages.slice(0, index).filter((m) => m.role === 'plan')),
+    plan: structuredClone(s.plan), revision: s.planRevision, approval: structuredClone(s.planApproval),
+    freshBranch: s.freshBranch, manualTitle: s.manualTitle, title: s.title,
+  }
+  state.pendingEdits ??= {}
+  state.pendingEdits[s.id] = edit
+  try {
+    flushState(true)
+    rewind(s, { messageId: s.messages[index].id, mode: 'conversation' }, true)
+    return edit
+  } catch (error) {
+    delete state.pendingEdits[s.id]
+    scheduleSave()
+    throw error
+  }
+}
+function restoreEdit(s, edit, reason) {
+  const attempted = s.messages[edit.index]
+  const changes = attempted?.id !== edit.messages[0]?.id ? attempted?.fileHistory : null
+  const prefix = s.messages.slice(0, edit.index)
+  for (const card of edit.cards) {
+    const i = prefix.findIndex((m) => m.id === card.id)
+    if (i >= 0) prefix[i] = card
+  }
+  s.messages = prefix.concat(edit.messages)
+  Object.assign(s, { file: edit.file, plan: edit.plan, planRevision: edit.revision, planApproval: edit.approval,
+    freshBranch: edit.freshBranch, manualTitle: edit.manualTitle, title: edit.title })
+  const note = message(s, reason, 'error')
+  if (changes?.files?.length || changes?.issue) {
+    note.id = attempted.id
+    note.fileHistory = changes
+    note.text += ' 已执行的文件修改仍保留，可在回退预览中检查。'
+  }
+  if (s.file && fs.existsSync(s.file)) {
+    try {
+      const manager = SessionManager.open(s.file, path.dirname(s.file))
+      if (edit.leaf) manager.branch(edit.leaf)
+      else manager.resetLeaf()
+      persistPlanApproval(manager, edit.approval ?? null)
+    } catch (error) {
+      note.text += ' 模型上下文恢复失败，请检查会话文件。' + error.message
+    }
+  }
+}
+function finishEdit(s, edit, aborted) {
+  const failure = s.messages.slice(edit.index).findLast((m) => m.role === 'error')?.text
+  if (!aborted && !s.stopped && !s.failed && !failure) {
+    delete state.pendingEdits[s.id]
+    try {
+      // Persist the replacement before reclaiming any original snapshots.
+      flushState(true)
+      releaseHistory(home, edit.messages, sessions.filter((x) => x !== s))
+      return
+    } catch (error) {
+      s.failed = true
+      console.error('编辑保存失败:', error.message)
+    }
+  }
+  restoreEdit(s, edit, (failure || (aborted || s.stopped ? '重新发送已停止' : '重新发送失败')) + '。已恢复原对话。')
+  delete state.pendingEdits[s.id]
+  changed('session_rewound', s.id)
+}
+function rewind(s, p, editing = false) {
   check(!jobs.has(s.id) && !runQueue.get(s.id)?.length, '请先等待本轮和排队任务结束')
   const index = s.messages.findIndex((m) => m.role === 'user' && !m.steering && m.id === p.messageId)
   check(index >= 0, '原消息已不存在')
@@ -1192,7 +1372,7 @@ function rewind(s, p) {
     if (!s.messages.length) s.manualTitle = true
     for (const m of s.messages) if (m.role === 'plan' && m.state === 'awaiting') m.state = 'closed'
     touchActivity(s)
-    releaseHistory(home, removed, sessions.filter(other => other !== s))
+    if (!editing) releaseHistory(home, removed, sessions.filter(other => other !== s))
     changed('session_rewound', s.id)
   } else changed('files_restored', s.id)
   return { id: s.id, files: prepared?.items.length || 0 }
@@ -1218,6 +1398,14 @@ function forkAtMessage(s, p) {
     branch.file = branchSession(s.file)
   }
   return branch
+}
+function registeredSkill(name) {
+  const skill = catalog.skills.find((item) => item.name === name)
+  check(skill?.filePath && fs.existsSync(skill.filePath), '技能已移动，请刷新目录')
+  const file = fs.realpathSync(skill.filePath)
+  const dir = fs.realpathSync(path.join(home, 'skills'))
+  check(file.startsWith(dir + path.sep) && fs.statSync(file).isFile(), '技能位于技能目录以外，不能直接编辑')
+  return file
 }
 async function action(p) {
   check(SERVER_ACTIONS.has(p.action), '未知操作')
@@ -1264,7 +1452,7 @@ async function action(p) {
       return { current: name }
     }
     case 'session_cwd': {
-      check(real && !jobs.has(real.id), '运行中的会话不能切换工作目录')
+      check(real && !jobs.has(real.id) && !runQueue.get(real.id)?.length, '运行中或有排队任务的会话不能切换工作目录')
       const cwd = fs.realpathSync(p.cwd)
       check(fs.statSync(cwd).isDirectory(), '工作目录不存在')
       real.cwd = cwd
@@ -1273,11 +1461,12 @@ async function action(p) {
       return { cwd }
     }
     case 'extension_toggle': {
-      check(/^[a-zA-Z0-9_-]+$/.test(p.id), '扩展 ID 无效')
+      check(typeof p.id === 'string' && p.id, '扩展 ID 无效')
       check(!['web-search', 'web-fetch'].includes(p.id), '搜索与抓取已内置，不可停用')
-      const file = path.join(home, 'extensions', p.id, 'manifest.json')
+      const file = plugins.manifestPath(p.id)
+      check(file, '扩展不存在或 ID 重复，请刷新目录')
       const manifest = load(file, null)
-      check(manifest, '扩展不存在')
+      check(manifest?.id === p.id, '扩展已变更，请刷新目录')
       manifest.enabled = p.enabled !== false
       save(file, manifest)
       plugins.discover()
@@ -1285,6 +1474,11 @@ async function action(p) {
       resolveHookConfig()
       changed('extensions_updated')
       return { ok: true }
+    }
+    case 'research_tools': {
+      const result = plugins.setResearchTools(p.tools)
+      changed('settings_updated')
+      return result
     }
     case 'search_settings': {
       const cfg = applySearchPatch(readSearchConfig(home), p)
@@ -1303,8 +1497,10 @@ async function action(p) {
       const r = await runWebSearch(home, { query: p.query || 'OpenAI', maxResults: 3 }, cfg)
       return { ok: true, mode: 'search', provider: r.provider, count: r.results.length, latencyMs: Date.now() - started }
     }
-    case 'backup_config':
-      return { content: fs.readFileSync(file, 'utf8'), filename: 'wyrm-workspace-backup.json', mimeType: 'application/json' }
+    case 'backup_config': {
+      const { pendingEdits, ...backup } = state
+      return { content: JSON.stringify(backup, null, 2), filename: 'wyrm-workspace-backup.json', mimeType: 'application/json' }
+    }
     case 'provider_list':
       return backend.providers
     case 'provider_save': {
@@ -1321,11 +1517,19 @@ async function action(p) {
     }
     case 'provider_models':
       return backend.providerModels(p)
+    case 'provider_refresh_capabilities': {
+      const result = await backend.refreshCapabilities(p.id)
+      changed('providers_updated')
+      return result
+    }
     case 'provider_test':
       return backend.testProvider(p)
 
+    case 'create_and_run':
     case 'create_and_prompt': {
-      check(typeof p.text === 'string' && p.text.trim(), '请输入消息')
+      const workflow = p.action === 'create_and_run'
+      if (workflow) check(typeof p.workflow === 'string' && store.get(p.workflow), '工作流已不存在，请刷新目录')
+      else check(typeof p.text === 'string' && p.text.trim(), '请输入消息')
       if (p.draftId) {
         const existing = sessions.find((x) => x.draftId === p.draftId && !x.deletedAt)
         if (existing) return { id: existing.id, duplicated: true }
@@ -1348,7 +1552,10 @@ async function action(p) {
       if (!projects.some((x) => x.cwd === item.cwd)) projects.push({ name: item.cwd === scratchCwd ? '临时工作区' : path.basename(item.cwd), cwd: item.cwd, ...(item.worktree ? { parentRoot: item.worktree.root, worktree: true } : {}) })
       sessions.unshift(item)
       changed('session_created', item.id)
-      void run(item, p.text.trim()).catch((e) => console.error('首次会话执行失败:', e.message))
+      if (workflow) {
+        item.title = store.get(p.workflow).name
+        void startRun(item, p).catch((error) => console.error('首次工作流执行失败:', error.message))
+      } else void run(item, p.text.trim()).catch((e) => console.error('首次会话执行失败:', e.message))
       return { id: item.id }
     }
     case 'new': {
@@ -1364,7 +1571,7 @@ async function action(p) {
       changed('session_updated', s.id, { cwd: s.cwd, worktree: s.worktree })
       return s.worktree
     case 'cleanup_worktree':
-      return cleanupWorktree(s)
+      return cleanupWorktree(s, p.expectedPath)
     case 'folder_list': {
       const raw = String(p.path || '~').replace(/^~(?=\/|$)/, os.homedir())
       check(path.isAbsolute(raw), '请填写绝对路径')
@@ -1412,6 +1619,7 @@ async function action(p) {
     }
     case 'steer': {
       const job = jobs.get(s.id)
+      check(!job?.compaction, '正在压缩上下文，暂时不能插入指令')
       if (job?.agent) {
         await job.agent.steer(p.text)
         message(s, p.text, 'user', job.turnId).steering = true
@@ -1436,44 +1644,50 @@ async function action(p) {
     case 'compact': {
       check(!jobs.has(s.id), '请等待当前任务完成')
       check(s.model, '尚未连接模型')
-      // Hold the session run lock so compact cannot race another compact/prompt.
-      const job = { controller: new AbortController() }
+      const job = { controller: new AbortController(), compaction: true }
+      const { signal } = job.controller
       jobs.set(s.id, job)
       emitRunState('run_started', s, s.messages.length)
+      const cancel = () => job.agent?.abortCompaction()
       try {
-        const agent = await backend.open(s, bindings(s, job))
-        job.agent = agent
-        return await agent.compact()
+        job.agent = await backend.open(s, bindings(s, job))
+        check(!signal.aborted, '已停止压缩')
+        signal.addEventListener('abort', cancel, { once: true })
+        await job.agent.compact()
+        check(!signal.aborted, '已停止压缩')
+        return { ok: true }
       } finally {
-        job.agent?.dispose()
-        if (jobs.get(s.id) === job) {
-          jobs.delete(s.id)
-          emitRunState('run_finished', s, s.messages.length)
+        signal.removeEventListener('abort', cancel)
+        try { job.agent?.dispose() } finally {
+          if (jobs.get(s.id) === job) {
+            jobs.delete(s.id)
+            emitRunState('run_finished', s, s.messages.length)
+            drainQueue(s)
+          }
         }
       }
     }
-    case 'context_usage': {
-      check(real, '会话不存在')
-      const window = backend.models.find((m) => m.key === s.model)?.contextWindow || 0
-      if (!s.model || !s.file || !fs.existsSync(s.file))
-        return { tokens: null, contextWindow: window, percent: null, messages: s.messages.length }
-      const agent = await backend.open(s, bindings(s, { controller: new AbortController() }))
-      try {
-        // Canonical projection-based estimate with post-compaction invalidation
-        // handling; null tokens means unknown until the next model reply.
-        const u = agent.getContextUsage() || { tokens: null, contextWindow: window, percent: null }
-        return { tokens: u.tokens, contextWindow: u.contextWindow || window, percent: u.percent, messages: s.messages.length }
-      } finally {
-        agent.dispose()
-      }
+    case 'context_policy': {
+      check(!jobs.has(s.id), '运行期间不能更改自动压缩阈值')
+      check(p.model === s.model && backend.models.some((m) => m.key === s.model && m.contextWindow > 0),
+        '当前模型已变更或没有可用的上下文窗口')
+      check(p.percent === null || (Number.isInteger(p.percent) && p.percent >= 50 && p.percent <= 95),
+        '请选择 50% 至 95% 的自动压缩阈值')
+      s.compactPercent = p.percent
+      changed('session_updated', s.id, { compactPercent: s.compactPercent })
+      return { ok: true }
     }
+    case 'context_usage':
+      return backend.contextUsage(s, jobs.get(s.id)?.agent?.sessionManager)
     case 'terminal_open': {
-      const terminal = terminals.open(s.id, s.cwd, (terminalId, data) => emit('terminal_output', s.id, { terminalId, data }))
+      check(!p.expectedCwd || p.expectedCwd === s.cwd, '工作目录已变化，请重新确认')
+      const terminal = terminals.open(s.id, s.cwd, (terminalId, data, sequence) => emit('terminal_output', s.id, { terminalId, data, sequence }))
       emitTerminals(s.id)
       return terminal
     }
     case 'terminal_input': {
       check(typeof p.data === 'string' && p.data.length < 100000, '终端输入无效')
+      if (p.expectedCwd) check(terminals.currentDirectory(p.terminalId, s.id) === p.expectedCwd, '终端目录已变化，请重新确认')
       terminals.input(p.terminalId, s.id, p.data)
       return { ok: true }
     }
@@ -1485,7 +1699,7 @@ async function action(p) {
       emitTerminals(s.id)
       return { ok: true }
     case 'terminal_read':
-      return { output: terminals.read(p.terminalId, s.id, p.lines) }
+      return { output: terminals.read(p.terminalId, s.id, p.lines), currentCwd: terminals.currentDirectory(p.terminalId, s.id), sequence: terminals.get(p.terminalId, s.id).sequence || 0 }
     case 'terminal_list':
       return { items: [...terminals.terminals.values()].filter((t) => t.sessionId === s.id).map((t) => ({ terminalId: t.id, cwd: t.cwd })) }
     case 'list_files': {
@@ -1722,12 +1936,8 @@ async function action(p) {
       changed('session_deleted', real.id)
       return { deleted: true, permanent: false }
     case 'delete_session':
-      check(real, '会话不存在')
-      check(p.permanent === true, '请明确确认永久删除')
-      check(!jobs.has(real.id) && !runQueue.get(real.id)?.length, '请先停止运行并清空该会话的队列')
-      releaseSessionResources(real)
-      purgeSessionData(real)
-      changed('session_purged', real.id)
+      check(real && p.permanent === true, '请明确确认永久删除')
+      purgeConversations([real], p.branchHandling)
       return { deleted: true, permanent: true }
     case 'restore_session':
       check(real?.deletedAt, '会话不在回收站')
@@ -1737,31 +1947,13 @@ async function action(p) {
       return { restored: true }
     case 'purge_session': {
       check(real && (real.deletedAt || p.permanent === true), '请明确确认永久删除')
-      check(!jobs.has(real.id), '会话仍在运行')
-      // Deleting a main session must explicitly decide its branches' fate:
-      // promote them to independent main sessions (default) or delete them too.
-      const branches = sessions.filter((x) => x.id !== real.id && conversationRoot(x, sessions) === real.id)
-      if (p.branchHandling === 'delete') {
-        for (const b of branches) check(!jobs.has(b.id) && !runQueue.get(b.id)?.length, '分支仍在运行或排队，请先停止')
-        for (const b of branches) { releaseSessionResources(b); purgeSessionData(b) }
-      } else {
-        for (const b of branches) { delete b.parent; delete b.rootId }
-      }
-      releaseSessionResources(real)
-      purgeSessionData(real)
-      void runHooks(hooksConfig, 'session_end', { sessionId: real.id })
-      changed('session_purged', real.id)
-      return { purged: true, branches: branches.length, branchHandling: p.branchHandling === 'delete' ? 'delete' : 'promote' }
+      const result = purgeConversations([real], p.branchHandling)
+      return { ...result, purged: true }
     }
     case 'empty_trash': {
       check(p.permanent === true, '请明确确认清空回收站')
-      const trashed = sessions.filter((x) => x.deletedAt)
-      for (const item of trashed) {
-        releaseSessionResources(item)
-        purgeSessionData(item)
-      }
-      changed('session_purged')
-      return { purged: trashed.length }
+      // Never extend empty-trash to a conversation outside the trash.
+      return purgeConversations(sessions.filter((item) => item.deletedAt), 'promote')
     }
     case 'clear_session':
       check(real && !real.deletedAt, '会话不存在')
@@ -1946,9 +2138,7 @@ async function action(p) {
       break
     }
     case 'read_skill': {
-      check(/^[a-z0-9-]{1,48}$/.test(p.name), '技能名称无效')
-      const file = path.join(home, 'skills', p.name, 'SKILL.md')
-      check(fs.existsSync(file), '技能不存在')
+      const file = registeredSkill(p.name)
       const raw = fs.readFileSync(file, 'utf8')
       const match = /^---\n([\s\S]*?)\n---\n?/.exec(raw)
       return {
@@ -1959,10 +2149,8 @@ async function action(p) {
       }
     }
     case 'save_skill': {
-      check(/^[a-z0-9-]{1,48}$/.test(p.name), '技能名称无效')
       check(typeof p.body === 'string' && p.body.trim(), '技能内容不能为空')
-      const file = path.join(home, 'skills', p.name, 'SKILL.md')
-      check(fs.existsSync(file), '技能不存在')
+      const file = registeredSkill(p.name)
       const raw = fs.readFileSync(file, 'utf8')
       const version = createHash('sha256').update(raw).digest('hex').slice(0, 16)
       if (p.expectedVersion && p.expectedVersion !== version)
@@ -1977,10 +2165,10 @@ async function action(p) {
       return { version: createHash('sha256').update(next).digest('hex').slice(0, 16) }
     }
     case 'test_mcp': {
-      check(/^[a-zA-Z0-9_-]+$/.test(p.name), '服务名称无效')
-      const file = path.join(home, 'extensions', p.name, 'manifest.json')
+      const file = plugins.manifestPath(p.name, 'mcp')
+      check(file, '服务不存在或名称重复，请刷新目录')
       const manifest = load(file, null)
-      check(manifest?.server, '服务配置不存在')
+      check(manifest?.server && manifest.id === p.name && manifest.kind === 'mcp', '服务配置已变更')
       const result = await probeMcp({ name: p.name, config: manifest.server }, s.cwd)
       mcpStatus.set(p.name, result.state)
       changed('catalog_updated', s.id)
@@ -2008,11 +2196,13 @@ async function action(p) {
       break
     }
     case 'mcp_delete': {
-      check(/^[a-zA-Z0-9_-]+$/.test(p.name), '服务名称无效')
-      const dir = path.join(home, 'extensions', p.name)
-      const manifest = load(path.join(dir, 'manifest.json'), null)
-      check(manifest?.kind === 'mcp', 'MCP 服务不存在')
-      fs.rmSync(dir, { recursive: true, force: true })
+      const manifestPath = plugins.manifestPath(p.name, 'mcp')
+      check(manifestPath, '服务不存在或名称重复，请刷新目录')
+      const manifest = load(manifestPath, null)
+      check(manifest?.kind === 'mcp' && manifest.id === p.name, '服务配置已变更')
+      // Unregister only the manifest. Preserve scripts, data and a recoverable copy in place.
+      const backup = path.join(path.dirname(manifestPath), 'manifest.removed-' + uid() + '.json')
+      fs.renameSync(manifestPath, backup)
       plugins.discover()
       catalog = resourceCatalog(home, plugins)
       mcpStatus.delete(p.name)
@@ -2051,16 +2241,26 @@ async function action(p) {
           const text = typeof p.text === 'string' ? p.text.trim() : ''
           check(text, '请输入修改后的消息')
           check(!jobs.has(s.id) && !runQueue.get(s.id)?.length, '请等待当前任务完成')
-          check(s.messages.some((m) => m.role === 'user' && !m.steering && m.id === p.messageId), '原消息已不存在')
+          const index = s.messages.findIndex((m) => m.role === 'user' && !m.steering && m.id === p.messageId)
+          check(index >= 0, '原消息已不存在')
           // Pre-flight BEFORE truncating history: the re-send must be able to
           // start, otherwise a deleted/invalid model would leave the original
           // conversation already cut. Local slash commands run offline.
-          if (!text.startsWith('/')) {
+          const cmd = text.split(/\s+/, 1)[0]
+          const arg = text.slice(cmd.length).trim()
+          if (cmd === '/run') check(store.search('').some((w) => w.id === arg || w.name === arg), '未找到工作流，原对话未改动。')
+          if (cmd === '/resume') resumeDirectory(s, arg)
+          if (cmd === '/read') {
+            const file = hasFullAccess(s) ? safeWorkspacePath(s, arg) : projectFile(s.cwd, arg)
+            check(fs.statSync(file).isFile(), '请选择普通文件，原对话未改动。')
+          }
+          if (!['/scan', '/ls', '/read', '/plan', '/search', '/run', '/resume', '/review'].includes(cmd) ||
+              (cmd === '/review' && s.model)) {
             check(s.model, '尚未连接模型，无法重新发送；原对话未改动。请先选择模型。')
             check(backend.models.some((m) => m.key === s.model), '当前模型已失效，无法重新发送；原对话未改动。请先重选模型。')
           }
-          rewind(s, { messageId: p.messageId, mode: 'conversation' })
-          void run(s, text)
+          const edit = beginEdit(s, index)
+          void run(s, text, false, {}, false, edit)
           return s.id
         }
         case 'fork_at': {
@@ -2070,6 +2270,7 @@ async function action(p) {
           return branch.id
         }
         case 'model':
+          check(!jobs.has(s.id) || p.key === s.model, '本轮结束后可切换模型')
           check(!p.key || backend.models.some((x) => x.key === p.key))
           s.model = p.key
           normalizeEffort(s)
@@ -2078,37 +2279,16 @@ async function action(p) {
           s.model = await backend.configure(p)
           break
         case 'run': {
+          check(store.get(p.workflow), '工作流已不存在，请刷新目录')
           if (jobs.has(s.id)) return enqueueRun(s, p)
-          return await startRun(s, p)
+          if (!p.background) return await startRun(s, p)
+          void startRun(s, p).catch((error) => console.error('工作流执行失败:', error.message))
+          return { started: true }
         }
         case 'resume': {
           check(!jobs.has(s.id), '请等待当前任务完成')
-          check(s.runs.some((r) => (r.id ?? r) === p.run), '运行不存在')
-          const controller = new AbortController()
-          const job = { controller }
-          const turnStart = s.messages.length
-          jobs.set(s.id, job)
-          emitRunState('run_started', s, turnStart)
-          try {
-            // Bind resume to the run's ORIGINAL working directory, not the
-            // session's current cwd, so switching projects cannot execute the
-            // continued run (and its subagents) in the wrong directory.
-            const prior = store.history(p.run)
-            const runtime = localRuntime(s, job, prior?.cwd)
-            try {
-              return (await runtime.resume(p.run, controller.signal)).id
-            } finally {
-              runtime.dispose()
-            }
-          } finally {
-            if (jobs.get(s.id) === job) {
-              finishTopLevel(s)
-              changed('session_updated', s.id, { resultRevision: s.resultRevision, activityAt: s.activityAt, failed: !!s.failed, stopped: !!s.stopped, title: s.title })
-              jobs.delete(s.id)
-              emitRunState('run_finished', s, turnStart)
-              drainQueue(s)
-            }
-          }
+          resumeDirectory(s, p.run)
+          return await startRun(s, p)
         }
         default:
           throw Error('未知操作')

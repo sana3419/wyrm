@@ -9,15 +9,28 @@ let providerDraftId = ''
 let providerClearKey = false
 let providerFetchSeq = 0
 let searchClearKeys = []
-// Unsaved edits per settings category survive tab switches (reproduced data-loss
-// bug); cleared on save and on a fresh open.
+// Keep only edited pages, scoped to this window and never persisted to disk.
 const settingsDraft = {}
-function captureSettingsForm() {
-  const form = modal.querySelector('form')
-  if (!form || !settingsCategory) return
+let settingsInitial = ''
+function settingsFields() {
   const draft = {}
-  for (const el of form.querySelectorAll('[name]')) draft[el.name] = el.type === 'checkbox' ? el.checked : el.value
-  settingsDraft[settingsCategory] = draft
+  for (const el of modal.querySelectorAll('.settings-shell [name]')) {
+    draft[el.name] = el.type === 'checkbox' ? el.checked : el.value
+  }
+  return draft
+}
+function captureSettingsForm() {
+  if (!modal.querySelector('.settings-shell') || !settingsCategory || settingsEditingProvider) return
+  const draft = settingsFields()
+  if (JSON.stringify(draft) === settingsInitial) delete settingsDraft[settingsCategory]
+  else settingsDraft[settingsCategory] = draft
+}
+function rememberSettingsOnClose() {
+  captureSettingsForm()
+  if (settingsDraft.search) {
+    for (const field of Object.keys(settingsDraft.search)) if (field.endsWith('Key')) delete settingsDraft.search[field]
+  }
+  searchClearKeys = []
 }
 function restoreSettingsForm() {
   const draft = settingsDraft[settingsCategory]
@@ -56,13 +69,13 @@ function applyAppearance() {
 function openSettingsPanel(category = 'general') {
   settingsCategory = category
   settingsEditingProvider = null
-  for (const k of Object.keys(settingsDraft)) delete settingsDraft[k]
   renderSettingsPanel()
   if (!modal.open) modal.showModal()
   modal.querySelector('.settings-nav .active')?.focus({ preventScroll: true })
 }
 function renderSettingsPanel() {
-  const nav = settingsCategories.map(([key, label, ic]) => btn('settingsnav', icon(ic) + '<span>' + esc(label) + '</span>', key === settingsCategory ? 'active' : '', key)).join('')
+  providerFetchSeq++
+  const nav = settingsCategories.map(([key, label, ic]) => btn('settingsnav', icon(ic) + '<span>' + esc(label) + (settingsDraft[key] ? ' ·' : '') + '</span>', key === settingsCategory ? 'active' : '', key)).join('')
   modal.style.width = ''
   modal.classList.add('settings-modal')
   modal.dataset.section = settingsCategory
@@ -75,7 +88,7 @@ function renderSettingsPanel() {
     '</header><div class="settings-body">' + settingsCategoryContent() + '</div>' +
       '<div class="settings-feedback" id="problem" role="status"></div>' +
       (['general', 'appearance', 'agent', 'permissions', 'notifications', 'workspace', 'hooks'].includes(settingsCategory)
-        ? '<footer class="settings-footer"><button class="primary" data-a="savesettings">保存设置</button></footer>'
+        ? '<footer class="settings-footer"><button class="primary" data-a="savesettings">保存本页</button></footer>'
         : '') +
     '</section></form>'
   const title = modal.querySelector('.settings-content h2').textContent
@@ -85,10 +98,18 @@ function renderSettingsPanel() {
   if (defaultPath) defaultPath.title = defaultPath.textContent
   const actions = modal.querySelector('.provider-actions')
   if (actions) modal.querySelector('.settings-content').append(actions)
+  settingsInitial = JSON.stringify(settingsFields())
+  if (!settingsEditingProvider) restoreSettingsForm()
   const modeControl = modal.querySelector('select[name="mode"]')
   if (modeControl && settingsCategory === 'permissions') {
     modeControl.onchange = () => { modal.querySelector('.approval-options').hidden = modeControl.value === 'full' }
     modeControl.onchange()
+  }
+  for (const key of ['search', 'fetch']) {
+    const source = modal.querySelector('[name="' + key + 'McpServer"]')
+    if (!source) continue
+    source.onchange = () => { modal.querySelector('[data-binding="' + key + '"]').hidden = !source.value }
+    source.onchange()
   }
   const backendControl = modal.querySelector('select[name="searchBackend"]')
   if (backendControl && settingsCategory === 'search') {
@@ -98,7 +119,6 @@ function renderSettingsPanel() {
     }
     backendControl.onchange()
   }
-  if (!settingsEditingProvider) restoreSettingsForm()
   draw()
   modal.querySelector('.settings-nav .active')?.scrollIntoView({block:'nearest',inline:'nearest'})
 }
@@ -137,7 +157,7 @@ function settingsCategoryContent() {
       settingsRow('默认推理力度', settingsSelect('defaultThinking', st.defaultThinking || 'medium', defaultThinkingOptions())) +
       btn('savedefaultmodel', '保存默认模型', 'outline') +
       (data.providers || []).map((p) => '<div class="provider-row"><div class="grow"><b>' + esc(p.name) + '</b><small>' + esc(p.id) + ' · ' + esc(p.api) + ' · ' + p.models.length + ' 个模型</small></div>' +
-        btn('editprovider', '编辑', 'outline tiny', p.id) + btn('deleteprovider', '删除', 'outline tiny danger', p.id) + '</div>').join('') +
+        btn('refreshcaps', '刷新能力', 'outline tiny', p.id) + btn('editprovider', '编辑', 'outline tiny', p.id) + btn('deleteprovider', '删除', 'outline tiny danger', p.id) + '</div>').join('') +
       (!data.providers?.length ? '<p class="hint">尚未配置供应商。添加后可选择多个模型。</p>' : '')
   }
   if (settingsCategory === 'agent') return '<h3>Agent 默认行为</h3>' +
@@ -161,7 +181,19 @@ function settingsCategoryContent() {
       '<div class="row"><input type="password" name="' + b.id + 'Key" placeholder="' + (sc.keys?.[b.id] ? '已配置，留空保留' : '未配置') + '" style="flex:1">' +
       (sc.keys?.[b.id] ? btn('clearsearchkey', '清除密钥', 'outline tiny danger', b.id) : '') + '</div>' +
       (searchClearKeys.includes(b.id) ? '<p class="hint">保存时将清除已存储的密钥。</p>' : '')) + '</div>'
-    return '<h3>联网搜索</h3><p class="hint">搜索与抓取由本机 web-research 底座提供。后端互斥备选，在此切换；失败直接报错，不会静默换后端。</p>' +
+    const bindingRow = (role, label, fallback) => {
+      const current = data.researchTools?.[role]
+      const sources = [['', '内置'], ...data.catalog.mcp.filter((item) => item.enabled).map((item) => [item.name, item.name])]
+      if (current && !sources.some(([key]) => key === current.server)) sources.push([current.server, current.server + '（不可用）'])
+      return settingsRow(label, settingsSelect(role + 'McpServer', current?.server || '', sources)) +
+        '<div data-binding="' + role + '">' +
+        settingsRow('工具名', '<input name="' + role + 'McpTool" value="' + esc(current?.tool || '') + '" placeholder="MCP 原始工具名">') +
+        settingsRow('参数名', '<input name="' + role + 'McpArgument" value="' + esc(current?.argument || fallback) + '">') + '</div>'
+    }
+    return '<h3>联网搜索</h3><p class="hint">对话与深度研究共用以下工具。仅绑定可信的只读 MCP 工具，服务不可用时会提示错误。</p>' +
+      bindingRow('search', '搜索工具', 'query') + bindingRow('fetch', '网页抓取', 'url') +
+      btn('saveresearchtools', '保存工具选择', 'outline') +
+      '<h3>内置搜索与抓取</h3><p class="hint">以下配置和测试仅用于内置工具。</p>' +
       settingsRow('搜索后端', settingsSelect('searchBackend', sc.searchBackend, backends.map((b) => [b.id, b.name]))) +
       backends.filter((b) => b.key).map(keyRow).join('') +
       '<div data-search-backend="searxng">' + settingsRow('实例地址', '<input name="searxngInstance" value="' + esc(sc.searxngInstance || '') + '" placeholder="http://127.0.0.1:8080">') + '</div>' +
@@ -191,13 +223,17 @@ function settingsCategoryContent() {
     data.extensions.map((e) => '<div class="provider-row"><div class="grow"><b>' + esc(e.id) + '</b><small>' + esc(e.error || (e.builtin ? '内置 · 不可停用' : e.kind)) + '</small></div>' + (e.builtin || e.error ? '' : btn('extensiontoggle', e.enabled === false ? '启用' : '停用', 'outline tiny', e.id)) + '</div>').join('') +
     '<p class="hint">Skills、MCP 和 Workflows 从左栏独立目录管理。联网搜索与网页抓取已内置，在「联网搜索」中配置。</p>'
   if (settingsCategory === 'data') {
+    const trashed = data.sessions.filter((s) => s.deletedAt)
     const archived = data.sessions.filter((s) => s.archivedAt && !s.deletedAt)
     return '<h3>数据管理</h3>' +
       settingsRow('数据目录', '<code>' + esc(data.home) + '</code>') +
       settingsRow('会话数量', '<span>' + data.sessions.filter((s) => !s.deletedAt).length + '</span>') +
       settingsRow('运行记录', '<span>' + data.sessions.reduce((n, s) => n + (s.runs?.length || 0), 0) + '</span>') +
       '<h3>已归档</h3>' + (archived.map((s) => '<div class="provider-row"><div class="grow">' + esc(s.title) + '</div>' + btn('restoresession', '恢复', 'outline tiny', s.id) + '</div>').join('') || '<p class="hint">无</p>') +
-      btn('backupconfig', '导出会话与设置（workspace.json）', 'outline') +
+      '<h3>回收站</h3>' + (trashed.map((s) => '<div class="provider-row"><div class="grow">' + esc(s.title) + '</div>' +
+        btn('restoretrash', '恢复', 'outline tiny', s.id) + '</div>').join('') || '<p class="hint">无</p>') +
+      (trashed.length ? btn('emptytrash', '清空回收站', 'outline tiny danger') : '') +
+      '<h3>导出</h3>' + btn('backupconfig', '导出会话与设置（workspace.json）', 'outline') +
       '<p class="hint">仅导出 workspace.json（会话文本、工具输出与设置）；不含模型密钥、技能、工作流模板与底层会话文件，不是完整数据目录备份。</p>'
   }
   return '<div class="about"><img src="/brand/wyrm.svg" width="64" height="64"><h2>Wyrm</h2><p>v' + esc(data.version || '') + '</p><p>独立 Agent 工作台 · Node.js · SQLite · HTTP/SSE</p><p>Fork 自 Pi v1.12.0，保留 MIT 许可与上游署名。</p><p class="hint">诊断信息：' + esc(data.home) + '</p></div>'

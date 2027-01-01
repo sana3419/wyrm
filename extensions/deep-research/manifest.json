@@ -2,7 +2,7 @@
   "id": "deep-research",
   "kind": "workflow-pack",
   "name": "深度研究节点包",
-  "description": "拆解 → 并行检索 → 核验去重 → 综合报告。依赖内置 web_search / web_fetch 契约。",
+  "description": "拆解问题、并行检索、核验去重并生成综合报告。支持内置服务或已配置的只读 MCP 工具。",
   "enabled": true,
   "timeoutMs": 900000,
   "nodes": [

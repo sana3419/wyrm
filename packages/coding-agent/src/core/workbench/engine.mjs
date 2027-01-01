@@ -1,3 +1,5 @@
+import { getCurrentSystemMessage } from '@wyrm/ai'
+import { estimateProjectedContextTokens } from '../compaction/compaction.js'
 import { getSupportedThinkingLevels } from '@wyrm/ai/compat'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -5,7 +7,7 @@ import { branchPlan, readPlan, persistPlan, applyPlanUpdate, normalizePlanInput,
 export { risk } from '@wyrm/agent-core/runtime'
 import { businessFactories } from '../business/registry.mjs'
 
-import { discoverProviderModels, providerAddress, providerKey, providerExtras, testProviderConnection } from './provider-catalog.mjs'
+import { discoverProviderModels, providerAddress, providerKey, providerExtras, testProviderConnection, mergeModelCapabilities } from './provider-catalog.mjs'
 import * as sdk from '@wyrm/coding-agent'
 export const {
   SessionManager,
@@ -253,7 +255,9 @@ export async function engine(home, workflows, registry) {
       for (const key of ['description', 'contextLength', 'maxOutputTokens', 'defaultThinking', 'showInPicker', 'toolCall', 'selected'])
         delete entry[key]
       if (old?.api && old.api !== api && entry.api === old.api) delete entry.api
-      models.set(modelId, entry)
+      // Auto-fill missing capabilities from the local library (upstream values
+      // arrive via fetch/refresh and are already on the entry); user-set fields win.
+      models.set(modelId, mergeModelCapabilities(entry, {}))
     }
     cfg.providers[id] = {
       ...old, name: String(input.name || '').trim() || id, baseUrl, api,
@@ -270,6 +274,19 @@ export async function engine(home, workflows, registry) {
     await commitProviders(previous, cfg, id)
     return providerList().find((p) => p.id === id)
   }
+  // Re-discover upstream capabilities for an existing provider and update its
+  // saved models (upstream over library, user overrides preserved). User-initiated.
+  async function refreshCapabilities(id) {
+    const previous = readProviderConfig()
+    check(Object.hasOwn(previous.providers, id), '供应商不存在')
+    const cfg = structuredClone(previous)
+    const p = cfg.providers[id]
+    const discovered = await discoverProviderModels({ id, baseUrl: p.baseUrl, api: p.api, key: '' }, p)
+    const byId = new Map(discovered.map((d) => [d.id, d]))
+    p.models = (p.models || []).map((m) => mergeModelCapabilities(m, byId.get(m.id) || {}))
+    await commitProviders(previous, cfg, id)
+    return providerList().find((x) => x.id === id)
+  }
   async function deleteProvider(id) {
     const previous = readProviderConfig()
     check(Object.hasOwn(previous.providers, id), '供应商不存在')
@@ -282,15 +299,99 @@ export async function engine(home, workflows, registry) {
     const { providers } = readProviderConfig()
     const saved = input.id && Object.hasOwn(providers, input.id) ? providers[input.id] : null
     if (input.id) check(saved, '供应商不存在，请重新打开设置')
-    const extras = providerExtras(input, saved)
-    return discoverProviderModels({ ...input, ...extras }, saved)
+    return discoverProviderModels(input, saved)
   }
   async function testProvider(input) {
     const { providers } = readProviderConfig()
     const saved = input.id && Object.hasOwn(providers, input.id) ? providers[input.id] : null
     if (input.id) check(saved, '供应商不存在，请重新打开设置')
-    const extras = providerExtras(input, saved)
-    return testProviderConnection({ ...input, ...extras }, saved)
+    return testProviderConnection(input, saved)
+  }
+  // The selection belongs to one workbench session. Do not mutate global SDK
+  // settings, and derive a fresh token threshold if the selected model changes.
+  function applyContextPolicy(s, model, manager) {
+    if (model?.contextWindow > 0 && s.compactPercent != null) {
+      const threshold = Math.floor(model.contextWindow * s.compactPercent / 100)
+      const defaults = manager.getCompactionSettings(model)
+      const overrides = {
+        reserveTokens: model.contextWindow - threshold,
+        keepRecentTokens: Math.min(defaults.keepRecentTokens, Math.floor(threshold / 2)),
+      }
+      manager.applyOverrides({ compaction: {
+        enabled: true, modelOverrides: { [s.model]: overrides },
+      } })
+    }
+    return manager.getCompactionSettings(model)
+  }
+  async function contextUsage(s, activeManager) {
+    const model = models.find((m) => m.key === s.model)
+    const contextWindow = model?.contextWindow || 0
+    const result = {
+      contextWindow, model: s.model, tokens: null, messages: s.messages.length,
+      percent: null, compactPercent: s.compactPercent ?? null, threshold: null,
+    }
+    if (!contextWindow) return result
+    const definition = runtime.getModel(s.model.split('/')[0], s.model.slice(s.model.indexOf('/') + 1))
+    if (!definition) return result
+    // A statistics request only needs the global compaction configuration.
+    // Do not acquire the file-backed settings lock or load project settings.
+    const settings = SettingsManager.inMemory({ compaction: load(path.join(home, 'settings.json'), {})?.compaction }, { projectTrusted: false })
+    const policy = applyContextPolicy(s, definition, settings)
+    if (policy.enabled) result.threshold = Math.max(0, contextWindow - policy.reserveTokens)
+    // Avoid opening an AgentSession here. Even opening a file-backed manager
+    // can rewrite old sessions during migration. Replay a private copy instead.
+    let manager = activeManager
+    if (!manager && s.file) {
+      let jsonl
+      try { jsonl = await fs.promises.readFile(s.file, 'utf8') }
+      catch (e) { if (e.code !== 'ENOENT') throw e }
+      if (jsonl) manager = SessionManager.inMemory(s.cwd, {}, sdk.parseSessionEntries(jsonl))
+    }
+    if (!manager) return result
+    const projection = manager.buildSessionProjection()
+    const branch = manager.getBranch()
+    const estimate = estimateProjectedContextTokens(projection, branch)
+    if (!projection.messages.length) return result
+    const system = getCurrentSystemMessage(projection.messages)
+    const groups = { tools: [], mcp: [], skills: [] }
+    const weights = new Map()
+    const add = (key, n) => { if (n > 0) weights.set(key, (weights.get(key) || 0) + n) }
+    for (const m of projection.messages) {
+      if (m.role === 'system') continue
+      const key = m.role === 'toolResult' || m.role === 'bashExecution' ? 'results'
+        : m.role === 'compactionSummary' || m.role === 'branchSummary' ? 'summaries' : 'messages'
+      add(key, sdk.estimateTokens(m))
+    }
+    if (system) {
+      const { toolsAdded, sections = {}, ...prompt } = system
+      const { skills, project_context, ...other } = sections
+      if (skills) {
+        add('skills', Math.ceil(skills.length / 4))
+        groups.skills = [...skills.matchAll(/<skill>\s*<name>([^<]+)<\/name>/g)].map((m) => m[1])
+      }
+      if (project_context) add('project', Math.ceil(project_context.length / 4))
+      add('prompt', sdk.estimateTokens({ ...prompt, sections: other }))
+      for (const tool of toolsAdded || []) {
+        const category = tool.name.startsWith('mcp__') ? 'mcp' : 'tools'
+        groups[category].push(tool.name)
+        add(category, Math.ceil(JSON.stringify(tool).length / 4))
+      }
+    }
+    // Only the overall usage may be provider reported. Allocate the total by
+    // relative local estimates and never return prompt, schema or message text.
+    const totalWeight = [...weights.values()].reduce((a, b) => a + b, 0)
+    const tokens = estimate.tokens
+    let weight = 0, assigned = 0
+    const parts = []
+    for (const [key, n] of weights) {
+      weight += n
+      const cumulative = Math.round(tokens * weight / totalWeight)
+      if (cumulative > assigned) parts.push({ key, tokens: cumulative - assigned })
+      assigned = cumulative
+    }
+    return { ...result, tokens, percent: 100 * tokens / contextWindow, parts, groups,
+      measured: estimate.lastUsageIndex !== null,
+      afterCompaction: estimate.lastUsageIndex === null && !!sdk.getLatestCompactionEntry(branch) }
   }
   async function open(s, { changed, ask, config, scheduler, onEvent, hooks, turnMessage, mailbox, createBranch }, readonly = false) {
     const cwd = s.cwd
@@ -299,6 +400,8 @@ export async function engine(home, workflows, registry) {
     const ro = !!readonly
     const mailTools = mailbox ? ['list_peers', 'send_message', 'read_messages'] : []
     const readTools = ['read', 'grep', 'find', 'ls', 'search_workflows', ...mailTools]
+    const model = runtime.getModel(s.model.split('/')[0], s.model.split('/').slice(1).join('/'))
+    check(model, '请选择已配置的模型')
     const settingsManager = SettingsManager.create(cwd, home, { projectTrusted: false })
     // Children (read-only or writable) are disposable: keep their transcripts in
     // memory so months of subagent runs do not accumulate orphan session files.
@@ -333,8 +436,6 @@ export async function engine(home, workflows, registry) {
       noContextFiles: true,
     })
     await loader.reload()
-    const model = runtime.getModel(s.model.split('/')[0], s.model.split('/').slice(1).join('/'))
-    check(model, '请选择已配置的模型')
     // Apply additions to restored tool lists too, including sessions created before messaging.
     const collaboration = [...mailTools, ...(!ro && !s.parent && !s.parentAgent && createBranch ? ['create_branch'] : [])]
     const { session } = await sdk.createAgentSession({
@@ -380,6 +481,9 @@ export async function engine(home, workflows, registry) {
         await session.setModel(model)
       if (config.thinkingLevel && session.thinkingLevel !== config.thinkingLevel)
         session.setThinkingLevel(config.thinkingLevel)
+      // Resource loading reloads settings from disk. Apply the in-memory
+      // override last, after model selection, before prompt or compact.
+      applyContextPolicy(s, model, settingsManager)
       return session
     } catch (e) {
       session.dispose()
@@ -388,9 +492,11 @@ export async function engine(home, workflows, registry) {
   }
   return {
     open,
+    contextUsage,
     configure,
     saveProvider: (input) => serialize(() => saveProvider(input)),
     deleteProvider: (id) => serialize(() => deleteProvider(id)),
+    refreshCapabilities: (id) => serialize(() => refreshCapabilities(id)),
     providerModels,
     testProvider,
     get models() {

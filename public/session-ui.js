@@ -245,7 +245,8 @@ function sessionMenu(sessionId, anchor) {
     { divider: true },
     { label: item.archivedAt ? '恢复归档' : '归档', icon: 'archive', action: 'archivesession', value: sessionId },
     { label: '清空对话', icon: 'eraser', action: 'clearsession', value: sessionId },
-    { label: '删除会话', icon: 'trash-2', action: 'deletesession', value: sessionId, danger: true },
+    { label: '移入回收站', icon: 'trash-2', action: 'trashsession', value: sessionId },
+    { label: '永久删除…', icon: 'trash-2', action: 'deletesession', value: sessionId, danger: true },
   ], anchor)
 }
 function targetSession(sessionId) {

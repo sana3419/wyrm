@@ -77,11 +77,13 @@ export class Scheduler extends Map {
     try {
       signal?.throwIfAborted()
       check(!this.get(parent.id)?.controller.signal.aborted, '父任务已停止')
+      if (parent.refreshPlan) parent.plan = parent.refreshPlan()
       // Only bind an existing plan step when explicitly requested by stepId;
       // otherwise use a memory-only auto step so a subagent never occupies an
       // unrelated pending step the user did not assign to it.
       let step = stepId ? parent.plan.find((x) => x.id === stepId) : null
-      if (stepId) check(step && !this.has(step.subagent_id), '计划步骤不存在或正在执行')
+      if (stepId) check(step && !this.has(step.subagent_id) &&
+        !parent.children.some((c) => c.stepId === stepId && this.has(c.id)), '计划步骤不存在或正在执行')
       let auto = false
       if (!step) {
         // Auto steps track the subagent in memory only; they are never

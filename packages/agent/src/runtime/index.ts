@@ -271,12 +271,29 @@ export class AgentRuntime {
         check(['inherit', 'read', 'ask', 'full'].includes(requested), '无效的子代理权限');
         const mode = this.options.policy?.mode ?? 'ask';
         check(requested !== 'full' || mode === 'full', '完全访问需要所属会话已开启完全访问');
-        const effective = mode === 'read' || !this.planApproved() || requested === 'read' || !this.options.child
+        const approved = this.planApproved();
+        const approvalId = mode === 'plan' && approved ? this.planApproval?.approvalId : undefined;
+        const effective = mode === 'read' || !approved || requested === 'read' || !this.options.child || opts.web
             ? 'read' : mode === 'full' && requested !== 'ask' ? 'full' : 'ask';
+        const initial = this.plan;
+        const expected = stepId && initial.find((step) => step.id === stepId);
+        const refreshPlan = () => {
+            check(!this.closed && (this.options.policy?.mode ?? 'ask') === mode, '会话已关闭或权限已变化，请重新派发');
+            if (mode === 'plan' && approved)
+                check(this.planApproved() && this.planApproval?.approvalId === approvalId, '计划审批已失效，请重新派发');
+            const current = this.plan;
+            if (stepId) {
+                const step = current.find((row) => row.id === stepId);
+                check(expected && step && step.title === expected.title && step.status === expected.status &&
+                    step.subagent_id === expected.subagent_id, '计划步骤已更改，请重新派发');
+            }
+            return current;
+        };
         const parent = {
             id: this.id,
             parentAgent: this.options.parentAgent,
-            plan: this.plan,
+            plan: initial,
+            refreshPlan,
             children: this.children,
             childNames: () => this.mailbox?.childNames?.(this.id),
         };
@@ -284,30 +301,31 @@ export class AgentRuntime {
         const stop = AbortSignal.any([this.signal(signal), controller.signal]);
         stop.throwIfAborted();
         const child = (await this.scheduler.reserve(parent, task, stepId, {
+            ...opts,
             signal: stop,
             controller,
-            ...opts,
             permission: effective,
         }));
         // Reserve may have queued for a while: re-read the latest plan and merge
         // only this child's step, so parallel dispatches never overwrite siblings.
-        const reservedStep = parent.plan.find((s) => s.id === child.stepId);
-        const persistStep = () => {
-            if (child.autoStep || !reservedStep)
+        const persistStep = (finishing = false) => {
+            if (child.autoStep)
                 return;
             // Synchronous read-merge-write: no await, so sibling dispatches and
             // manual edits cannot interleave between revision check and append.
             const state = readPlan(this.options.manager);
             const fresh = state.plan;
-            const i = fresh.findIndex((s) => s.id === reservedStep.id);
-            if (i >= 0)
-                fresh[i] = { ...fresh[i], ...reservedStep };
-            else
-                fresh.push(reservedStep);
+            const step = fresh.find((s) => s.id === child.stepId);
+            if (!step || (finishing && step.subagent_id !== child.id))
+                return;
+            step.status = child.status;
+            step.subagent_id = child.id;
             this.commit(fresh, state.revision);
         };
         this.running++;
         try {
+            stop.throwIfAborted();
+            refreshPlan();
             persistStep();
             this.emit('subagent_started', child);
             const info = {
@@ -348,10 +366,7 @@ export class AgentRuntime {
             this.scheduler.finish(parent, child, child.status);
             this.running--;
             try {
-                if (!child.autoStep && reservedStep) {
-                    reservedStep.status = child.status;
-                    persistStep();
-                }
+                persistStep(true);
                 this.emit('subagent_finished', child);
             }
             finally {

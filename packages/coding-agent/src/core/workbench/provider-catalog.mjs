@@ -76,6 +76,60 @@ export function providerExtras(input, saved) {
   return { headers: unchanged ? saved.headers : undefined }
 }
 
+// ── Unified model capability discovery ─────────────────────────────────────
+// Priority: user override > upstream declaration > local capability library >
+// conservative default (left undefined / marked unconfirmed, never fabricated).
+const CONTEXT_FIELDS = ['max_input_tokens', 'context_window', 'context_length', 'max_context_length', 'input_token_limit', 'inputTokenLimit', 'max_input_context', 'context_size']
+const OUTPUT_FIELDS = ['max_output_tokens', 'max_tokens', 'output_token_limit', 'outputTokenLimit', 'max_completion_tokens']
+const positive = (v) => (typeof v === 'number' && v > 0 ? v : typeof v === 'string' && /^\d+$/.test(v) ? Number(v) : undefined)
+
+// Read whatever capability metadata the upstream /models row declares. Different
+// protocols expose different fields; absent fields stay undefined (not guessed).
+export function extractModelMeta(row) {
+  if (!row || typeof row !== 'object') return {}
+  const meta = {}
+  for (const f of CONTEXT_FIELDS) { const v = positive(row[f]); if (v) { meta.contextWindow = v; break } }
+  for (const f of OUTPUT_FIELDS) { const v = positive(row[f]); if (v) { meta.maxTokens = v; break } }
+  const name = row.display_name || row.displayName
+  if (name && name !== row.id) meta.name = String(name)
+  if (typeof row.reasoning === 'boolean') meta.reasoning = row.reasoning
+  else if (typeof row.supports_reasoning === 'boolean') meta.reasoning = row.supports_reasoning
+  const modalities = row.input_modalities || row.capabilities?.input_modalities || row.modalities
+  if (Array.isArray(modalities)) meta.input = modalities.includes('image') ? ['text', 'image'] : ['text']
+  if (row.supports_vision === true || row.capabilities?.vision === true) meta.input = ['text', 'image']
+  return meta
+}
+
+// Conservative local library for well-known families, used only when the
+// upstream is silent. Values are widely documented defaults, marked as library.
+const CAPABILITY_LIBRARY = [
+  [/^claude-/, { contextWindow: 200000, reasoning: true }],
+  [/^gpt-4o|^gpt-4\.1|^gpt-4-turbo|^chatgpt-4o/, { contextWindow: 128000 }],
+  [/^gpt-5|^o[134](?:-|$)/, { contextWindow: 400000, reasoning: true }],
+  [/^gemini-/, { contextWindow: 1000000 }],
+  [/^deepseek-(chat|reasoner|v3|r1)/, { contextWindow: 128000, reasoning: true }],
+  [/^qwen/, { contextWindow: 128000 }],
+  [/^step-/, { contextWindow: 128000 }],
+  [/^glm-/, { contextWindow: 128000 }],
+  [/^kimi|^moonshot/, { contextWindow: 128000 }],
+]
+export function libraryCapabilities(id) {
+  for (const [re, cap] of CAPABILITY_LIBRARY) if (re.test(String(id))) return { ...cap }
+  return {}
+}
+
+// Merge a saved model with discovered capabilities. Explicit user-set fields on
+// the saved model always win; otherwise upstream, then library.
+export function mergeModelCapabilities(saved, discovered) {
+  const out = { ...saved }
+  const lib = libraryCapabilities(saved.id)
+  const src = { ...lib, ...discovered }
+  for (const field of ['name', 'contextWindow', 'maxTokens', 'reasoning', 'input']) {
+    if (out[field] == null && src[field] != null) out[field] = src[field]
+  }
+  return out
+}
+
 export async function discoverProviderModels(input, saved) {
   const api = input.api || saved?.api || 'openai-completions'
   const baseUrl = providerAddress(input.baseUrl ?? saved?.baseUrl, api)
@@ -84,10 +138,10 @@ export async function discoverProviderModels(input, saved) {
   const anthropic = api === 'anthropic-messages'
   const gemini = api === 'google-generative-ai'
   const url = new URL(baseUrl + (anthropic ? '/v1/models' : '/models'))
-  const headers = providerHeaders(api, key, saved?.headers || input.headers)
+  const headers = providerHeaders(api, key, providerExtras(input, saved).headers)
 
   const signal = AbortSignal.timeout(15000)
-  const ids = new Set()
+  const found = new Map()
   const pages = new Set()
   while (true) {
     let response
@@ -106,7 +160,10 @@ export async function discoverProviderModels(input, saved) {
       const raw = typeof row === 'string' ? row : row?.id || row?.name
       if (typeof raw !== 'string') continue
       const id = gemini ? raw.trim().replace(/^models\//, '') : raw.trim()
-      if (id) ids.add(id)
+      if (!id) continue
+      const upstream = typeof row === 'object' ? extractModelMeta(row) : {}
+      const prev = found.get(id) || {}
+      found.set(id, { ...prev, ...upstream })
     }
     const cursor = gemini ? json.nextPageToken : anthropic && json.has_more ? json.last_id : null
     if (!cursor) break
@@ -114,7 +171,28 @@ export async function discoverProviderModels(input, saved) {
     pages.add(cursor)
     url.searchParams.set(gemini ? 'pageToken' : 'after_id', cursor)
   }
-  return [...ids]
+  // Cross-protocol supplement: OpenAI-style /models is often sparse. When the
+  // primary query declared no context window, best-effort re-query the same
+  // origin addressed as Anthropic, which exposes richer capability metadata.
+  const hasContext = [...found.values()].some((m) => m.contextWindow)
+  if (!hasContext && !anthropic && found.size) {
+    try {
+      const alt = new URL(new URL(baseUrl).origin + '/v1/models')
+      const altHeaders = { Accept: 'application/json', 'anthropic-version': '2023-06-01', ...(key ? { 'x-api-key': key } : {}) }
+      const r = await fetch(alt, { headers: altHeaders, signal: AbortSignal.timeout(10000), redirect: 'error' })
+      if (r.ok) {
+        const j = await r.json()
+        const rows = Array.isArray(j) ? j : j?.data ?? j?.models
+        if (Array.isArray(rows)) for (const row of rows) {
+          const id = typeof row === 'string' ? row : row?.id
+          if (!id || !found.has(id)) continue
+          found.set(id, { ...found.get(id), ...extractModelMeta(row) })
+        }
+      }
+    } catch {}
+  }
+  // Return rich capability objects: upstream declaration over local library.
+  return [...found.entries()].map(([id, meta]) => ({ id, ...libraryCapabilities(id), ...meta }))
 }
 
 // A real minimal generation request, not just /models. Response bodies are
@@ -125,7 +203,7 @@ export async function testProviderConnection(input, saved) {
   const key = providerKey(input.key, saved, baseUrl)
   const model = String(input.model || saved?.models?.[0]?.id || '').trim()
   if (!model) throw Error('请先选择或填写一个用于测试的模型')
-  const headers = { 'Content-Type': 'application/json', ...providerHeaders(api, key, saved?.headers || input.headers) }
+  const headers = { 'Content-Type': 'application/json', ...providerHeaders(api, key, providerExtras(input, saved).headers) }
   let url, body
   if (api === 'anthropic-messages') {
     url = baseUrl + '/v1/messages'

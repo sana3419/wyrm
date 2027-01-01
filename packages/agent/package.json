@@ -1,6 +1,6 @@
 {
   "name": "@wyrm/agent-core",
-  "version": "0.6.0",
+  "version": "0.6.2",
   "description": "General-purpose agent with transport abstraction, state management, and attachment support",
   "type": "module",
   "main": "./dist/index.js",
@@ -17,8 +17,8 @@
     }
   },
   "dependencies": {
-    "@wyrm/ai": "0.6.0",
-    "@wyrm/schema": "0.6.0",
+    "@wyrm/ai": "0.6.2",
+    "@wyrm/schema": "0.6.2",
     "typebox": "1.3.27"
   },
   "keywords": [

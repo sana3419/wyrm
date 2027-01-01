@@ -99,7 +99,7 @@ let data,
   panelArtifacts = [],
   changeSelections = new Map(),
   terminalId = '',
-  terminalBuffer = '',
+  terminalBuffers = new Map(),
   detailLevel = 'standard',
   dismissedActions = new Set(),
   gitInfo = { current: '', local: [] },
@@ -128,8 +128,9 @@ function toast(t, duration = 3800) {
 window.addEventListener('unhandledrejection', (e) => toast(e.reason.message || e.reason))
 // The frontend is served straight from public/, the backend from dist/. Warn
 // once when the running server is an older build missing actions we rely on.
-const FRONTEND_VERSION = '0.6.0'
+const FRONTEND_VERSION = '0.6.2'
 const REQUIRED_ACTIONS = [
+  'context_usage', 'context_policy', 'create_and_run', 'mcp_delete', 'research_tools',
   'start_child', 'edit_message', 'fork_at', 'rewind', 'rewind_preview', 'clear_session', 'plan',
   'approve_plan', 'reject_plan', 'session_settings', 'list_peers', 'send_message', 'mail_seen',
   'mark_read', 'cancel_queued', 'export_session', 'search_sessions', 'terminal_open', 'git_changes',
@@ -145,9 +146,9 @@ function checkServerCompat(payload) {
   const missing = Array.isArray(payload.actions)
     ? REQUIRED_ACTIONS.filter((a) => !payload.actions.includes(a))
     : ['（服务未提供能力清单）']
-  if (missing.length || (payload.version && payload.version !== FRONTEND_VERSION)) {
+  if (missing.length || [payload.version, payload.build?.version].some((v) => v && v !== FRONTEND_VERSION)) {
     compatWarned = true
-    toast('界面与后台服务版本不一致' + (Array.isArray(payload.actions) ? '，缺少：' + missing.join('、') : '（后台为旧构建）') +
+    toast('界面与后台服务版本不一致' + (missing.length ? '，缺少 ' + missing.join('、') : '（后台为旧构建）') +
       '。请在仓库执行 npm run build 并重启 Wyrm，否则部分按钮不可用。', 15000)
   }
 }
@@ -212,10 +213,14 @@ function draftStash() {
 function stashDraft(d) {
   if (!d?.text?.trim()) return
   const stash = draftStash().filter((x) => x.draftId !== d.draftId)
-  stash.unshift({ draftId: d.draftId, text: d.text, cwd: d.cwd, model: d.model, preferences: d.preferences || {}, createdAt: d.createdAt || Date.now() })
+  const { draftId, text, cwd, model, preferences, branch, createBranch, independent, attachments, createdAt } = d
+  stash.unshift({ draftId, text, cwd, model, preferences, branch, createBranch, independent, attachments, createdAt: createdAt || Date.now() })
   localStorage.wyrmDraftStash = JSON.stringify(stash.slice(0, 20))
 }
 function resetDraftFolder(cwd) {
+  if (draft.cwd !== cwd) {
+    for (const key of ['permissionMode', 'write', 'shell', 'web']) delete draft.preferences[key]
+  }
   draft.cwd = cwd
   draft.branch = ''
   draft.createBranch = false
@@ -235,7 +240,7 @@ function startDraft(cwd, fresh = false) {
   saveDraft()
   // Explicit "new session" always starts blank; the previous unsent draft is
   // stashed for recovery. Startup/switch restore the saved draft instead.
-  if (fresh) { stashDraft(draft); draft = newDraft() }
+  if (fresh) { stashDraft(draft || loadDraft()); draft = newDraft() }
   else draft = loadDraft()
   input.value = draft.text || ''
   if (cwd && cwd !== draft.cwd) resetDraftFolder(cwd)
@@ -247,7 +252,6 @@ function startDraft(cwd, fresh = false) {
   flowSession = false
   history = null
   terminalId = ''
-  terminalBuffer = ''
   filePath = ''
   filePreview = null
   fileItems = null
@@ -269,7 +273,6 @@ async function switchTo(next) {
   if (!data.sessions.some((x) => x.id === next)) data = (await (await fetch('/state')).json()).payload
   closeMenu()
   closeContextPopover()
-  refreshContext(next)
   if (draft) saveDraft()
   else drafts.set(id, input.value)
   draft = null
@@ -296,10 +299,10 @@ async function switchTo(next) {
   workflow = ''
   gitCwd = ''
   id = localStorage.wyrmId = next
+  refreshContext(next)
   mode = 'chat'
   flowSession = false
   terminalId = ''
-  terminalBuffer = ''
   filePath = ''
   filePreview = null
   fileItems = null
@@ -927,7 +930,8 @@ async function loadInspectorPanel() {
       box.innerHTML = result.items.length ? result.items.map((a, i) => artifactCard(a, 'art:' + i)).join('') : '<p class="hint">当前会话没有产物</p>'
     } else if (panelMode === 'terminal') {
       const tabs = (data.terminals || []).filter((t) => t.sessionId === id)
-      if (!terminalId && tabs.length) terminalId = tabs[0].terminalId
+      if (!tabs.some((tab) => tab.terminalId === terminalId)) terminalId = tabs[0]?.terminalId || ''
+      if (terminalId && !terminalBuffers.has(terminalId)) void readTerminal(id, terminalId)
       const active = tabs.find((t) => t.terminalId === terminalId)
       box.innerHTML =
         '<div class="terminal-bar">' +
@@ -937,7 +941,7 @@ async function loadInspectorPanel() {
         '</div>' +
         (active && active.cwd !== s.cwd ? '<p class="hint">终端仍在旧目录：' + esc(active.cwd) + '。可新建终端进入当前目录。</p>' : '') +
         (terminalId
-          ? '<pre class="terminal-output" data-terminal="' + esc(terminalId) + '">' + esc(terminalBuffer) + '</pre>' +
+          ? '<pre class="terminal-output" data-terminal="' + esc(terminalId) + '">' + esc(terminalBuffers.get(terminalId)?.text || '') + '</pre>' +
             '<div class="terminal-keys">' +
             ['Ctrl+C', 'Ctrl+D', 'Tab', '↑', '↓'].map((key) => btn('terminalkey', key, 'outline tiny', key)).join('') +
             '</div>' +
@@ -956,6 +960,7 @@ async function loadInspectorPanel() {
         const pre = box.querySelector('.terminal-output')
         if (pre)
           requestAnimationFrame(() => {
+            if (!pre.isConnected || pre.dataset.terminal !== terminalId) return
             const cols = Math.max(40, Math.floor(pre.clientWidth / 8))
             const rows = Math.max(10, Math.floor(pre.clientHeight / 18))
             void api('terminal_resize', { terminalId, cols, rows }).catch(() => {})
@@ -972,14 +977,38 @@ async function sendTerminal(data) {
   await api('terminal_input', { terminalId, data: data + '\n' })
   setTimeout(() => loadGitInfo(true), 400)
 }
-function terminalPatch(p) {
-  if (p.terminalId !== terminalId) return
-  terminalBuffer = (terminalBuffer + p.data).slice(-200000)
-  const pre = $('[data-terminal="' + p.terminalId + '"]')
+function drawTerminal(key) {
+  if (terminalId !== key) return
+  const pre = $('[data-terminal="' + key + '"]')
   if (pre) {
-    pre.textContent = terminalBuffer
+    pre.textContent = terminalBuffers.get(key)?.text || ''
     pre.scrollTop = pre.scrollHeight
   }
+}
+async function readTerminal(owner, key) {
+  const state = { text: '', sequence: 0, pending: [] }
+  terminalBuffers.set(key, state)
+  try {
+    const r = await api('terminal_read', { id: owner, terminalId: key, lines: 500 })
+    if (terminalBuffers.get(key) !== state) return
+    // Replay only events newer than this exact history snapshot.
+    state.text = (r.output + state.pending.filter((p) => p.sequence > r.sequence).map((p) => p.data).join('')).slice(-200000)
+    state.sequence = Math.max(state.sequence, r.sequence || 0)
+    delete state.pending
+    drawTerminal(key)
+  } catch (error) {
+    if (terminalBuffers.get(key) !== state) return
+    terminalBuffers.delete(key)
+    if (id === owner && terminalId === key) toast(error.message)
+  }
+}
+function terminalPatch(p) {
+  const state = terminalBuffers.get(p.terminalId)
+  if (!state || (p.sequence && p.sequence <= state.sequence)) return
+  state.sequence = p.sequence || state.sequence
+  state.pending?.push(p)
+  state.text = (state.text + p.data).slice(-200000)
+  drawTerminal(p.terminalId)
 }
 function fileRows(items, nextCursor) {
   return (
@@ -1346,7 +1375,7 @@ function resourcePanel() {
             '</p>'
           : '') +
         '<p class="hint">注册信息不代表当前连接状态。</p>' +
-        btn('deletemcp', icon('trash-2') + '删除服务器', 'outline wide danger', item.name) +
+        btn('deletemcp', icon('trash-2') + '移除服务器', 'outline wide danger', item.name) +
         btn('chat', icon('messages-square') + '返回会话', 'outline wide')) +
     '</div><div class="section resource-panel"><h3>' +
     icon('folder') +
@@ -1467,79 +1496,166 @@ function modelChoice() {
   const effort = [preference, data.settings?.defaultThinking].find((level) => levels.includes(level))
   return { model, levels, effort }
 }
-// Context usage comes from the backend projection estimate (post-compaction
-// aware), cached per session; never the stale last-assistant-usage heuristic.
-const contextCache = {}
-async function refreshContext(sid) {
-  if (!sid || sid === 'draft') return
-  const owner = sid
-  try {
-    const u = await api('context_usage', { id: sid })
-    if (owner !== id) return
-    contextCache[sid] = u
-    refreshModelControl()
-  } catch {}
+// A late response must never repaint another conversation or another model.
+let contextReading = null, contextRequest = null, contextPopover = null, contextObserver = null
+const contextAnchor = () => $('#actions .context-btn')
+function contextKey(item) {
+  const model = data.models.find((m) => m.key === item.model)
+  return JSON.stringify([item.id || item.draftId, item.model, model?.contextWindow, item.compactPercent,
+    item.resultRevision, data.busy.includes(item.id) ? 'running' : item.messages?.length])
+}
+async function refreshContext(sid, force = false) {
+  if (!sid || id !== sid || sid === 'draft') return
+  const item = data.sessions.find((x) => x.id === sid)
+  if (!item?.model) return
+  const key = contextKey(item)
+  if (contextRequest?.key === key || (!force && contextReading?.key === key)) return
+  const request = contextRequest = { key }
+  let usage
+  try { usage = await api('context_usage', { id: sid }) }
+  catch { usage = { error: true } }
+  if (contextRequest !== request) return
+  contextRequest = null
+  if (sid !== id || !s || contextKey(s) !== key) return
+  contextReading = { key, usage }
+  const ring = contextAnchor()
+  if (ring) { ring.innerHTML = contextRing(); localIcons(ring) }
+  if (contextPopover) drawContextPopover()
 }
 function contextRing() {
-  const u = contextCache[id]
-  const percent = u?.percent != null ? Math.min(100, Math.round(u.percent)) : null
-  return percent == null ? icon('circle-dashed') : '<span class="ctx-ring" style="--pct:' + percent + '" title="上下文已用 ' + percent + '%（估算）"></span>'
+  const u = !draft && contextReading?.key === contextKey(s) ? contextReading.usage : null
+  if (u?.percent == null) return icon('circle-dashed')
+  const percent = Math.round(u.percent)
+  return '<span class="ctx-ring" style="--pct:' + Math.min(100, percent) + '" title="上下文已用 ' + percent + '%（估算）"></span>'
 }
-// Lightweight anchored popover: no backdrop, closes on outside/Esc/toggle/switch.
-let contextPopover = null, contextAnchor = null
 function closeContextPopover() {
-  if (contextPopover) { contextPopover.remove(); contextPopover = null; contextAnchor = null }
+  if (!contextPopover) return
+  contextObserver?.disconnect()
+  contextObserver = null
+  contextAnchor()?.setAttribute('aria-expanded', 'false')
+  contextPopover.remove()
+  contextPopover = null
 }
-async function openContextPopover(anchor) {
-  if (contextPopover) { closeContextPopover(); return }
+function placeContextPopover() {
+  const panel = contextPopover
+  if (!panel) return
+  const anchor = contextAnchor()
+  if (!anchor || !anchor.getClientRects().length || panel.dataset.owner !== id || browsing()) return closeContextPopover()
+  anchor.setAttribute('aria-expanded', 'true')
+  const r = anchor.getBoundingClientRect()
+  const w = panel.offsetWidth, h = panel.offsetHeight
+  const left = Math.max(8, Math.min(r.right - w, innerWidth - w - 8))
+  const top = r.top >= h + 16 ? r.top - h - 8 : Math.max(8, Math.min(r.bottom + 8, innerHeight - h - 8))
+  panel.style.left = left + 'px'
+  panel.style.top = top + 'px'
+}
+const contextLabels = {
+  messages: '对话消息', results: '工具结果', summaries: '历史摘要',
+  tools: '其他工具定义', mcp: 'MCP 工具定义', prompt: '系统提示词',
+  skills: '技能说明', project: '项目上下文', buffer: '压缩预留', free: '可用空间',
+}
+function contextSize(n) {
+  if (n < 1000) return String(n)
+  const unit = n >= 1000000 ? 1000000 : 1000
+  return Number((n / unit).toFixed(unit === 1000 ? 1 : 2)) + (unit === 1000 ? 'K' : 'M')
+}
+function drawContextPopover() {
+  const panel = contextPopover
+  if (!panel || panel.dataset.owner !== id) return closeContextPopover()
+  const model = data.models.find((m) => m.key === s.model)
+  const u = draft ? { contextWindow: model?.contextWindow } : contextReading?.key === contextKey(s) ? contextReading.usage : null
+  const busy = data.busy.includes(id)
+  const key = JSON.stringify([u, busy, draft?.draftId])
+  if (panel.dataset.view === key) return placeContextPopover()
+  panel.dataset.view = key
+  const win = u?.contextWindow || 0
+  const fmt = contextSize
+  let html = '<div class="ctx-pop-head">上下文</div>'
+  if (!u) html += '<p class="hint">正在读取用量…</p>'
+  else if (u.error) html += '<p class="hint">暂时无法读取用量，请稍后重试。</p>'
+  else if (!win) html += '<p class="hint">当前模型未提供上下文窗口。</p>'
+  else if (draft) html += '<div class="ctx-pop-used">模型窗口<span>' + fmt(win) + '</span></div><p class="hint">发送第一条消息后可查看用量和设置自动压缩。</p>'
+  else {
+    const parts = (u.parts || []).filter((x) => Object.hasOwn(contextLabels, x.key))
+    if (u.tokens != null) {
+      const remaining = Math.max(0, win - u.tokens)
+      const buffer = u.threshold == null ? 0 : Math.min(remaining, win - u.threshold)
+      if (buffer) parts.push({ key: 'buffer', tokens: buffer })
+      parts.push({ key: 'free', tokens: remaining - buffer })
+      html += '<div class="ctx-pop-used"><strong>已用 ' + Math.round(u.percent) + '%</strong><span>' + fmt(u.tokens) + ' / ' + fmt(win) + '</span></div>' +
+        '<div class="ctx-bar">' + parts.map((x) => '<i class="ctx-' + x.key + '" style="width:' + 100 * x.tokens / win + '%"></i>').join('') + '</div>'
+    } else html += '<div class="ctx-pop-used">用量待统计<span>窗口 ' + fmt(win) + '</span></div>'
+    const options = [null, 50, 70, 80, 85, 90, 95]
+    if (u.compactPercent != null && !options.includes(u.compactPercent)) options.push(u.compactPercent)
+    html += '<label class="ctx-policy">自动压缩阈值<select aria-label="当前会话自动压缩阈值"' + (busy ? ' disabled' : '') + '>' +
+      options.map((n) => '<option value="' + (n ?? '') + '"' + (n === u.compactPercent ? ' selected' : '') + '>' +
+        (n == null ? '默认' + (u.compactPercent == null ? ' · ' + (u.threshold == null ? '关闭' : fmt(u.threshold)) : '') :
+          fmt(Math.floor(win * n / 100)) + ' · ' + n + '%') + '</option>').join('') + '</select></label>' +
+      '<p class="hint">' + (busy ? '本轮结束后可调整阈值。' : '仅对当前会话生效，调低后会更早压缩旧消息。') + '</p>'
+    if (parts.length) {
+      html += '<div class="ctx-parts">' + parts.map((x) =>
+        '<div><i class="ctx-' + x.key + '"></i><span>' + contextLabels[x.key] + '</span><span>' + fmt(x.tokens) +
+        '</span><span>' + (x.tokens && x.tokens / win < 0.001 ? '&lt;0.1' : (100 * x.tokens / win).toFixed(1)) + '%</span></div>').join('') + '</div>' +
+        '<p class="hint">' + (u.afterCompaction ? '压缩后按保留内容估算。' : u.measured ? '总量参考模型用量，分类按内容占比估算。' : '用量与分类均按本地内容估算。') + '</p>'
+    }
+    for (const category of ['mcp', 'skills', 'tools']) {
+      const names = u.groups?.[category]
+      if (names?.length) html += '<details class="ctx-names"><summary>' + contextLabels[category] +
+        '<span>' + names.length + '</span></summary><ul>' + names.map((name) => '<li>' + esc(name) + '</li>').join('') + '</ul></details>'
+    }
+    if (!busy && u.tokens > 0 && s.messages.length) html += '<button type="button" class="outline wide" data-a="compactnow">' + icon('archive') + '立即压缩</button>'
+  }
+  const refocus = panel.contains(document.activeElement)
+  panel.innerHTML = html
+  localIcons(panel)
+  if (refocus) (panel.querySelector('select:not(:disabled)') || panel).focus({ preventScroll: true })
+  placeContextPopover()
+}
+function openContextPopover(anchor) {
+  if (contextPopover) return closeContextPopover()
   closeMenu()
-  const owner = id
-  const panel = document.createElement('div')
+  const panel = contextPopover = document.createElement('div')
   panel.className = 'ctx-popover'
+  panel.dataset.owner = id
+  panel.tabIndex = -1
   panel.setAttribute('role', 'dialog')
   panel.setAttribute('aria-label', '上下文用量')
-  panel.innerHTML = '<p class="hint">读取上下文用量…</p>'
-  document.body.append(panel)
-  contextPopover = panel
-  contextAnchor = anchor
-  const place = () => {
-    const r = anchor.getBoundingClientRect()
-    const w = panel.offsetWidth, h = panel.offsetHeight
-    const left = Math.min(Math.max(8, r.right - w), innerWidth - w - 8)
-    let top = r.top - h - 8
-    if (top < 8) top = Math.min(r.bottom + 8, innerHeight - h - 8)
-    panel.style.left = left + 'px'
-    panel.style.top = top + 'px'
+  panel.onchange = async (e) => {
+    if (!e.target.matches('.ctx-policy select')) return
+    const owner = id, model = s.model
+    const percent = e.target.value ? Number(e.target.value) : null
+    e.target.disabled = true
+    try {
+      await api('context_policy', { id: owner, model, percent })
+      if (id === owner && s.model === model) {
+        s.compactPercent = percent
+        await refreshContext(owner, true)
+      }
+    } catch (error) {
+      toast(error.message)
+      if (contextPopover === panel) { delete panel.dataset.view; drawContextPopover() }
+    }
   }
-  place()
-  let u
-  try { u = await api('context_usage', { id: owner }) } catch { u = { tokens: null, contextWindow: 0, percent: null, messages: s.messages.length } }
-  if (contextPopover !== panel || owner !== id) return
-  contextCache[owner] = u
-  const fmt = (n) => (n >= 1000 ? (n / 1000).toFixed(1) + 'K' : String(n ?? 0))
-  const win = u.contextWindow || 0
-  const pct = u.percent != null ? Math.min(100, Math.round(u.percent)) : null
-  const canCompact = !draft && s.model && s.messages.length && !data.busy.includes(id)
-  panel.innerHTML = '<div class="ctx-pop-head">上下文</div>' +
-    (win > 0 && pct != null
-      ? '<div class="ctx-pop-used"><span>已使用 ' + pct + '%</span><span>' + fmt(u.tokens) + ' / ' + fmt(win) + '</span></div>' +
-        '<div class="ctx-bar"><div style="width:' + pct + '%"></div></div>' +
-        '<p class="hint">基于会话投影估算 · 剩余 ' + fmt(Math.max(0, win - u.tokens)) + '</p>'
-      : win > 0
-        ? '<div class="ctx-pop-used"><span>用量未知</span><span>窗口 ' + fmt(win) + '</span></div><p class="hint">压缩后需下一轮回复才能估算。</p>'
-        : '<p class="hint">当前模型未配置上下文窗口，无法计算占比。请在「模型与供应商」的模型详情设置。</p>') +
-    '<p class="hint">消息 ' + (u.messages ?? s.messages.length) + ' 条</p>' +
-    (canCompact ? '<button type="button" class="outline wide" data-a="compactnow">' + icon('archive') + '立即压缩</button>' : '')
-  localIcons(panel)
-  place()
-  refreshModelControl()
+  document.body.append(panel)
+  contextObserver = new ResizeObserver(placeContextPopover)
+  contextObserver.observe(panel)
+  contextObserver.observe($('#actions'))
+  drawContextPopover()
+  if (!draft) void refreshContext(id, true)
+  if (anchor.matches(':focus-visible')) panel.focus({ preventScroll: true })
 }
+window.addEventListener('resize', placeContextPopover)
 document.addEventListener('pointerdown', (e) => {
-  if (contextPopover && !contextPopover.contains(e.target) && !contextAnchor?.contains(e.target)) closeContextPopover()
+  if (contextPopover && !contextPopover.contains(e.target) && !contextAnchor()?.contains(e.target)) closeContextPopover()
 }, true)
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape' && contextPopover) { e.preventDefault(); closeContextPopover() }
-})
+  if (e.key === 'Escape' && contextPopover) {
+    e.preventDefault()
+    e.stopPropagation()
+    closeContextPopover()
+    contextAnchor()?.focus({ preventScroll: true })
+  }
+}, true)
 function modelControl() {
   const { model, levels, effort } = modelChoice()
   const label = model?.label || (s.model ? '模型已失效，请重选' : '未选择模型')
@@ -1559,8 +1675,9 @@ function refreshModelControl() {
   localIcons(control)
 }
 function renderWorkspace() {
-  const branch = draft?.branch || gitInfo.current || s.worktree?.branch
-  const git = gitInfo.current || s.worktree?.branch || draft?.branch
+  const linkedBranch = s.worktree?.path === s.cwd ? s.worktree?.branch : ''
+  const branch = draft?.branch || gitInfo.current || linkedBranch || (s.worktree?.path ? '返回独立工作目录' : '')
+  const git = gitInfo.current || linkedBranch || draft?.branch || s.worktree?.path
   $('#context').innerHTML =
     btn('workspacepick', icon('folder') + '<span class="ellipsis">' + esc(project(s.cwd).name) + '</span>' + icon('chevron-down'), 'toolbar-btn', '', s.cwd) +
     (git ? btn('branchpick', icon('git-branch') + '<span class="ellipsis">' + esc((draft?.independent ? '独立 · ' : '') + branch) + '</span>' + icon('chevron-down'), 'toolbar-btn', '', branch) : '')
@@ -1597,6 +1714,7 @@ function render() {
   feed.hidden = browsing()
   layout.classList.toggle('browsing', browsing())
   if (browsing()) {
+    closeContextPopover()
     renderDirectory()
     inspector()
     draw()
@@ -1645,6 +1763,8 @@ function render() {
           : '') +
         ib('stop', 'square', '停止运行')
       : btn('send', icon('arrow-up'), 'send primary', '', '发送'))
+  if (!draft && (!busy || contextPopover)) void refreshContext(id)
+  if (contextPopover) drawContextPopover()
   if (gitCwd !== s.cwd) gitInfo = { current: '', local: [] }
   renderWorkspace()
   $('#send-hint').textContent = localStorage.wyrmSendKey === 'ctrl-enter' ? 'Ctrl + Enter 发送' : 'Enter 发送　Shift + Enter 换行'
@@ -1858,20 +1978,10 @@ function patch({ type, sessionId, payload: p }) {
   }
   if (type === 'terminal_updated') {
     data.terminals = p.terminals
-    if (target === s && panelMode === 'terminal' && !draft) {
-      const tabs = p.terminals.filter((t) => t.sessionId === id)
-      if (terminalId && !tabs.some((t) => t.terminalId === terminalId)) {
-        // Current terminal died: fall back to another live one and restore its
-        // history; never keep typing into an exited shell.
-        terminalId = tabs[0]?.terminalId || ''
-        terminalBuffer = ''
-        if (terminalId) {
-          void api('terminal_read', { terminalId, lines: 500 })
-            .then((r) => { terminalBuffer = r.output; if (panelMode === 'terminal') void loadInspectorPanel() })
-            .catch(() => {})
-        } else void loadInspectorPanel()
-      } else void loadInspectorPanel()
+    for (const key of terminalBuffers.keys()) {
+      if (!p.terminals.some((tab) => tab.terminalId === key)) terminalBuffers.delete(key)
     }
+    if (target === s && panelMode === 'terminal' && !draft) void loadInspectorPanel()
     return
   }
   if (type === 'run_started' || type === 'run_finished') {
@@ -1892,7 +2002,7 @@ function patch({ type, sessionId, payload: p }) {
     }
     if (target === s && !browsing()) render()
     else sidebar()
-    if (type === 'run_finished' && target === s) refreshContext(id)
+    if (type === 'run_finished' && target === s) refreshContext(id, true)
     return
   }
   if (type === 'plan_approval_updated') {
@@ -1910,7 +2020,7 @@ function patch({ type, sessionId, payload: p }) {
   if (type === 'session_updated') {
     const priorRevision = target.resultRevision || 0
     const cwdChanged = Object.hasOwn(p, 'cwd') && p.cwd !== target.cwd
-    for (const key of ['pinnedAt', 'pinOrder', 'sectionId', 'archivedAt', 'activityAt', 'resultRevision', 'readRevision', 'preferences', 'title', 'model', 'cwd', 'worktree', 'failed', 'stopped'])
+    for (const key of ['compactPercent', 'pinnedAt', 'pinOrder', 'sectionId', 'archivedAt', 'activityAt', 'resultRevision', 'readRevision', 'preferences', 'title', 'model', 'cwd', 'worktree', 'failed', 'stopped'])
       if (Object.hasOwn(p, key)) target[key] = p[key]
     if (cwdChanged && target === s) {
       gitCwd = ''
@@ -2030,6 +2140,7 @@ events.onmessage = (e) => {
     return
   }
   if (!Array.isArray(event.payload?.sessions)) return
+  if (event.type === 'snapshot') terminalBuffers.clear()
   const previousId = id
   const currentChanged = event.sessionId === id
   data = event.payload
@@ -2083,6 +2194,12 @@ modal.onsubmit = async (e) => {
   e.target.dataset.submitting = '1'
   let done
   try { done = await callback(Object.fromEntries(new FormData(e.target))) }
+  catch (error) {
+    const problem = e.target.querySelector('#problem')
+    if (modal.open && problem?.isConnected) problem.textContent = error.message
+    else toast(error.message)
+    return
+  }
   finally { delete e.target.dataset.submitting }
   if (done !== false) modal.close()
 }
@@ -2098,6 +2215,15 @@ const field = (name, title, value = '', placeholder = '', type = 'text') =>
   '" placeholder="' +
   esc(placeholder) +
   '">'
+function confirmWorktreeCleanup() {
+  const owner = id, expectedPath = s.worktree?.path
+  if (!expectedPath || expectedPath !== s.cwd) return toast('请先返回该独立工作目录')
+  show('清理独立工作目录？', '<pre class="output">' + esc(expectedPath) +
+    '</pre><p>将移除该工作目录，并尝试删除已合并的非保护分支。会话将返回原仓库。</p>', '清理', async () => {
+    await api('cleanup_worktree', { id: owner, expectedPath })
+    toast('已清理独立工作目录')
+  })
+}
 function sessionConfig() {
   const p = draft ? { ...data.workspacePreferences?.[s.cwd], ...draft.preferences } : s.preferences || {}
   const pick = (key, fallback) => (Object.hasOwn(p, key) && p[key] != null ? p[key] : fallback)
@@ -2108,16 +2234,61 @@ function sessionConfig() {
     web: pick('web', data.config.web),
   }
 }
-function planStepsFromText(text) {
-  const lines = String(text || '').split('\n').map((x) => x.trim()).filter(Boolean)
-  const used = new Set()
-  // Match by stable title, never array position: inserting/reordering steps must
-  // not inherit another step's status/ID/subagent binding.
-  return lines.map((title) => {
-    const old = s.plan.find((x) => x.title === title && !used.has(x.id)) || null
-    if (old) { used.add(old.id); return { ...old, title } }
-    return { title, status: 'pending', id: crypto.randomUUID() }
+function editPlan() {
+  const owner = id
+  const revision = s.planRevision || 0
+  const original = new Map(s.plan.map((step) => [step.id, { ...step }]))
+  const row = (step = {}) => '<div class="plan-edit-row" data-step-id="' + esc(step.id || crypto.randomUUID()) + '">' +
+    '<input aria-label="步骤标题" placeholder="填写步骤，可粘贴多行" required value="' + esc(step.title || '') + '">' +
+    ib('planup', 'chevron-up', '上移') + ib('plandown', 'chevron-down', '下移') +
+    ib('planremove', 'x', '移除步骤') + '</div>'
+  show('编辑执行计划', '<div id="plan-rows">' + (s.plan.length ? s.plan.map(row).join('') : row()) +
+    '</div>' + btn('planadd', icon('plus') + '添加步骤', 'outline tiny'), '保存计划', async () => {
+    const steps = [...rows.children].map((el) => {
+      const stepId = el.dataset.stepId
+      return { id: stepId, title: el.querySelector('input').value.trim(), status: original.get(stepId)?.status || 'pending' }
+    })
+    if (steps.some((step) => !step.title)) throw Error('请填写步骤标题，或移除空白步骤')
+    try {
+      await api('plan', { id: owner, steps, expectedRevision: revision })
+    } catch (error) {
+      if (error.code === 'PLAN_CONFLICT' || error.revision != null)
+        throw Error('执行计划已更新。请保留需要的文字，重新打开计划后再编辑，以免覆盖新进度。')
+      throw error
+    }
   })
+  const rows = modal.querySelector('#plan-rows')
+  const add = (values = [''], after = rows.lastElementChild) => {
+    if (rows.children.length + values.length > 60) return toast('计划最多 60 步')
+    const html = values.map((title) => row({ title })).join('')
+    if (after) after.insertAdjacentHTML('afterend', html)
+    else rows.innerHTML = html
+    localIcons(rows)
+    ;(after?.nextElementSibling || rows.firstElementChild)?.querySelector('input').focus()
+  }
+  modal.querySelector('[data-a="planadd"]').onclick = () => add()
+  rows.onclick = (event) => {
+    const b = event.target.closest('button')
+    if (!b) return
+    const el = b.parentElement
+    if (b.dataset.a === 'planup') el.previousElementSibling?.before(el)
+    if (b.dataset.a === 'plandown') el.nextElementSibling?.after(el)
+    if (b.dataset.a === 'planremove') el.remove()
+  }
+  rows.onkeydown = (event) => {
+    if (event.key === 'Enter' && event.target.matches('input') && !event.isComposing) {
+      event.preventDefault()
+      add([''], event.target.parentElement)
+    }
+  }
+  rows.onpaste = (event) => {
+    const lines = event.clipboardData.getData('text').split(/\r?\n/).map((v) => v.trim()).filter(Boolean)
+    if (lines.length < 2 || !event.target.matches('input')) return
+    event.preventDefault()
+    if (rows.children.length + lines.length - 1 > 60) return toast('计划最多 60 步')
+    event.target.value = lines.shift()
+    add(lines, event.target.parentElement)
+  }
 }
 function settings(tab) {
   openSettingsPanel(({ settings: 'general', session: 'general', plugins: 'extensions' })[tab] || tab)
@@ -2223,6 +2394,13 @@ document.onkeydown = (e) => {
   }
 }
 document.oninput = (e) => {
+  if (settingsEditingProvider && ['providerApi', 'providerUrl', 'providerHeaders', 'providerKey', 'providerId'].includes(e.target.name)) {
+    providerFetchSeq++
+    if (e.target.name === 'providerKey' && e.target.value) {
+      providerClearKey = false
+      modal.querySelector('#keyClearHint')?.remove()
+    }
+  }
   if (e.target.id === 'providerModelSearch') {
     providerModelQuery = e.target.value
     modal.querySelector('#providerModelList').innerHTML = providerModelList()
@@ -2264,21 +2442,23 @@ document.onclick = async (e) => {
       modal.close()
       break
     case 'terminalnew': {
+      const owner = id
       const terminal = await api('terminal_open', {})
+      if (id !== owner) break
       terminalId = terminal.terminalId
-      terminalBuffer = ''
+      if (!data.terminals.some((tab) => tab.terminalId === terminalId)) data.terminals.push({ ...terminal, sessionId: owner })
       await loadInspectorPanel()
       break
     }
     case 'terminalselect':
       terminalId = v
-      terminalBuffer = (await api('terminal_read', { terminalId, lines: 500 })).output
+      if (!terminalBuffers.has(v)) void readTerminal(id, v)
       await loadInspectorPanel()
       break
     case 'terminalclose':
       await api('terminal_close', { terminalId: v })
       if (terminalId === v) terminalId = ''
-      terminalBuffer = ''
+      terminalBuffers.delete(v)
       await loadInspectorPanel()
       break
     case 'terminalkey': {
@@ -2291,21 +2471,20 @@ document.onclick = async (e) => {
       const { command } = JSON.parse(v)
       // Lock the target terminal at confirmation time so a tab switch while the
       // dialog is open cannot redirect the command to a different terminal.
-      const lockedId = terminalId || ''
-      const terminal = data.terminals?.find((t) => t.terminalId === lockedId)
-      const cwd = terminal?.cwd || s.cwd
-      const note = terminal
-        ? '命令发送到当前选中终端。下方是该终端的创建目录；若 shell 已 cd，实际执行目录以终端当前目录为准。'
-        : '将新建一个终端并在其中运行（创建目录如下）。'
-      show('运行命令', '<p>目标目录（终端创建目录）</p><pre class="output">' + esc(cwd) + '</pre><p class="hint">' + esc(note) + '</p><p>完整命令</p><pre class="output">' + esc(command) + '</pre>', '运行', async () => {
-        let target = lockedId
-        if (target) {
-          if (!data.terminals?.some((t) => t.terminalId === target)) throw Error('目标终端已退出，请重新选择终端后再运行。')
-        } else {
-          target = (await api('terminal_open', {})).terminalId
-          terminalId = target
-        }
-        await api('terminal_input', { terminalId: target, data: command + '\n' })
+      const owner = id
+      const terminal = data.terminals?.find((t) => t.terminalId === terminalId && t.sessionId === owner)
+      const live = terminal && await api('terminal_read', { id: owner, terminalId: terminal.terminalId, lines: 1 })
+      if (id !== owner) break
+      const lockedId = live?.currentCwd ? terminal.terminalId : null
+      const cwd = live?.currentCwd || s.cwd
+      const note = lockedId ? '将发送至当前终端，请确认它正在等待命令。' : '将新建终端，在此工作目录中运行。'
+      show('运行命令', '<p>目标目录</p><pre class="output">' + esc(cwd) + '</pre><p class="hint">' + esc(note) +
+        '</p><p>完整命令</p><pre class="output">' + esc(command) + '</pre>', '运行', async () => {
+        if (owner !== id) throw Error('会话已切换，请重新确认')
+        const target = lockedId || (await api('terminal_open', { id: owner, expectedCwd: cwd })).terminalId
+        await api('terminal_input', { id: owner, terminalId: target, expectedCwd: lockedId ? cwd : undefined, data: command + '\n' })
+        if (id !== owner) return
+        terminalId = target
         panelMode = 'terminal'
         inspector()
         setTimeout(() => loadGitInfo(true), 400)
@@ -2319,10 +2498,7 @@ document.onclick = async (e) => {
       render()
       break
     case 'cleanupworktree':
-      await api('cleanup_worktree', {})
-      modal.close()
-      toast('已清理独立工作目录')
-      render()
+      confirmWorktreeCleanup()
       break
     case 'new':
       startDraft(undefined, true)
@@ -2330,11 +2506,10 @@ document.onclick = async (e) => {
     case 'restoredraft': {
       const d = draftStash().find((x) => x.draftId === v)
       if (!d) return toast('草稿已不存在')
-      if (!draft) startDraft(undefined, true)
-      draft.text = d.text
-      if (d.cwd) draft.cwd = d.cwd
-      if (d.model) draft.model = d.model
-      draft.preferences = d.preferences || draft.preferences
+      startDraft(undefined, true)
+      draft = { ...newDraft(), branch: '', createBranch: false, independent: false, ...d,
+        preferences: { ...(d.preferences || {}) }, draftId: crypto.randomUUID() }
+      gitCwd = ''
       input.value = d.text
       localStorage.wyrmDraftStash = JSON.stringify(draftStash().filter((x) => x.draftId !== v))
       saveDraft()
@@ -2402,8 +2577,8 @@ document.onclick = async (e) => {
       const selected = sel?.toString() || ''
       if (!selected) return toast('请先在 Diff 中选中要评论的行')
       // Scope the capture to this diff so selections elsewhere are not pulled in.
-      const diffEl = b.closest('.diff')
-      if (diffEl && sel.rangeCount && !diffEl.contains(sel.getRangeAt(0).commonAncestorContainer))
+      const diffEl = b.closest('.diff, .change-patch')
+      if (!diffEl || !sel.rangeCount || !diffEl.contains(sel.getRangeAt(0).commonAncestorContainer))
         return toast('请在该 Diff 内选中要评论的行')
       input.value += (input.value ? '\n' : '') + '// ' + v + '\n' + selected
       input.focus()
@@ -2506,12 +2681,28 @@ document.onclick = async (e) => {
       }
       break
     }
+    case 'trashsession':
+      await api('trash_session', { id: v })
+      toast('已移入回收站，可在设置的「数据管理」中恢复')
+      break
+    case 'restoretrash':
+      await api('restore_session', { id: v })
+      data = (await (await fetch('/state')).json()).payload
+      if (modal.open && settingsCategory === 'data') renderSettingsPanel()
+      toast('已恢复会话')
+      break
+    case 'emptytrash':
+      show('永久清空回收站？', '<p>将永久删除回收站中的会话及独占记录。保留在外的分支将成为独立主会话。此操作无法撤销。</p>', '永久清空', async () => {
+        await api('empty_trash', { permanent: true })
+        toast('回收站已清空')
+      })
+      break
     case 'deletesession': {
       const target = targetSession(v)
-      const branches = target.parent ? [] : data.sessions.filter((x) => !x.deletedAt && x.id !== target.id && rootOf(x) === target.id)
+      const branches = target.parent ? [] : data.sessions.filter((x) => x.id !== target.id && rootOf(x) === target.id)
       show('永久删除会话？', '<p>「' + esc(target.title) + '」及其独占记录将被永久删除，项目文件不受影响。</p>' +
         (branches.length
-          ? '<p>该主会话还有 ' + branches.length + ' 个会话分支（' +
+          ? '<p>该主会话还有 ' + branches.length + ' 个会话分支（含回收站中的分支，' +
             esc(branches.slice(0, 5).map((x) => x.title).join('、')) + (branches.length > 5 ? ' 等' : '') + '）。</p>' +
             '<label for="branch-fate">分支处理</label><select id="branch-fate" name="branchHandling">' +
             '<option value="promote">将分支提升为独立主会话（保留）</option>' +
@@ -2613,7 +2804,7 @@ document.onclick = async (e) => {
       ], b)
       break
     case 'newinworkspace':
-      startDraft(v)
+      startDraft(v, true)
       break
     case 'renameworkspace':
       show('重命名工作区', field('name', '显示名称', project(v).name), '保存', async (p) => {
@@ -2793,31 +2984,9 @@ document.onclick = async (e) => {
     case 'deny':
       await api('allow', { token: v, allow: a === 'allow' })
       break
-    case 'plan': {
-      let revision = s.planRevision || 0
-      show(
-        '编辑执行计划',
-        '<p>每行一个步骤，已完成的步骤会保留状态。</p><textarea required name="body" placeholder="检查项目结构&#10;修改代码&#10;运行测试">' +
-          esc(s.plan.map((p) => p.title).join('\n')) +
-          '</textarea>',
-        '保存计划',
-        async (p) => {
-          const steps = planStepsFromText(p.body)
-          try {
-            await api('plan', { steps, expectedRevision: revision })
-            return true
-          } catch (error) {
-            if (error.code === 'PLAN_CONFLICT' || error.revision != null) {
-              revision = error.revision
-              $('#problem').textContent = error.message + '（已加载最新版本，请再次保存）'
-              return false
-            }
-            throw error
-          }
-        },
-      )
+    case 'plan':
+      editPlan()
       break
-    }
     case 'step': {
       const steps = structuredClone(s.plan)
       steps[v].status = steps[v].status === 'completed' ? 'pending' : 'completed'
@@ -3005,15 +3174,22 @@ document.onclick = async (e) => {
       closeMenu()
       toast('已复制工作目录')
       break
-    case 'branchpick':
+    case 'branchpick': {
+      const owner = id, cwd = s.cwd
+      await loadGitInfo(true)
+      const anchor = $('#context [data-a=branchpick]')
+      if (owner !== id || s.cwd !== cwd || !anchor || modal.open || browsing()) break
       openMenu([
-        { label: '当前分支：' + (gitInfo.current || s.worktree?.branch || '未知'), icon: 'git-branch', action: 'noop' },
+        { label: '当前分支：' + (gitInfo.current || (s.worktree?.path === s.cwd && s.worktree?.branch) || '未知'), icon: 'git-branch', action: 'noop' },
         { divider: true },
         ...gitInfo.local.map((b) => ({ label: b, icon: 'git-branch', checked: b === (draft?.branch || gitInfo.current), action: 'checkoutbranch', value: b })),
         { label: '创建新分支…', icon: 'plus', action: 'createbranch' },
-        { label: s.worktree ? '清理独立 Worktree' : '使用独立 Worktree', icon: 'workflow', action: 'toggleworktree', checked: !!(s.worktree || draft?.independent) },
-      ], b)
+        s.worktree && s.worktree.path !== s.cwd
+          ? { label: '返回独立工作目录', icon: 'folder', action: 'choosecwd', value: s.worktree.path }
+          : { label: s.worktree ? '清理独立工作目录' : '使用独立工作目录', icon: 'workflow', action: 'toggleworktree', checked: !!(s.worktree || draft?.independent) },
+      ], anchor)
       break
+    }
     case 'checkoutbranch':
       if (draft) { draft.branch = v; draft.createBranch = false; draft.independent = false; saveDraft(); render() }
       else { await api('git_checkout', { name: v }); gitCwd = ''; closeMenu(); render() }
@@ -3026,7 +3202,7 @@ document.onclick = async (e) => {
       break
     case 'toggleworktree':
       if (draft) { draft.independent = !draft.independent; if (!draft.createBranch) draft.branch = ''; saveDraft(); render() }
-      else if (s.worktree) { await api('cleanup_worktree'); closeMenu(); render() }
+      else if (s.worktree) confirmWorktreeCleanup()
       else { await api('create_worktree'); closeMenu(); render() }
       break
     case 'permissionpick': {
@@ -3046,14 +3222,14 @@ document.onclick = async (e) => {
       openContextPopover(b)
       break
     }
-    case 'compactnow':
-      if (data.busy.includes(id)) return toast('请等待当前任务完成')
+    case 'compactnow': {
+      if (draft || data.busy.includes(id)) return toast('请等待当前任务完成')
+      const owner = id
       closeContextPopover()
-      await api('compact')
-      await refreshContext(id)
-      render()
-      toast('已压缩上下文')
+      await api('compact', { id: owner })
+      if (id === owner) toast('已压缩上下文')
       break
+    }
     case 'models': {
       const { levels, effort } = modelChoice()
       openMenu([
@@ -3066,6 +3242,7 @@ document.onclick = async (e) => {
       break
     }
     case 'model': {
+      if (!draft && data.busy.includes(id) && s.model !== v) return toast('本轮结束后可切换模型')
       const owner = id
       const levels = data.models.find((m) => m.key === v)?.efforts || []
       if (draft) {
@@ -3097,10 +3274,10 @@ document.onclick = async (e) => {
       captureSettingsForm()
       settingsCategory = v
       settingsEditingProvider = null
-      searchClearKeys = []
       renderSettingsPanel()
       break
     case 'closesettings':
+      rememberSettingsOnClose()
       modal.close()
       break
     case 'settingsback':
@@ -3108,6 +3285,7 @@ document.onclick = async (e) => {
       renderSettingsPanel()
       break
     case 'savesettings': {
+      const savedPage = settingsCategory
       const form = Object.fromEntries(new FormData(modal.querySelector('form')))
       if (settingsCategory === 'general') {
         localStorage.wyrmStartup = form.startup
@@ -3130,10 +3308,10 @@ document.onclick = async (e) => {
         await api('hooks', { config: JSON.stringify(config) })
       }
       data = (await (await fetch('/state')).json()).payload
-      renderSettingsPanel()
+      delete settingsDraft[savedPage]
+      if (modal.open && modal.classList.contains('settings-modal')) renderSettingsPanel()
       render()
-      toast('设置已保存')
-      delete settingsDraft[settingsCategory]
+      toast('本页设置已保存')
       break
     }
     case 'settingsdefaultcwd':
@@ -3143,6 +3321,7 @@ document.onclick = async (e) => {
       const form = Object.fromEntries(new FormData(modal.querySelector('form')))
       await api('settings_update', { defaultModel: form.defaultModel, defaultThinking: form.defaultThinking })
       data = (await (await fetch('/state')).json()).payload
+      delete settingsDraft.models
       renderSettingsPanel()
       toast('默认模型已保存')
       break
@@ -3206,6 +3385,7 @@ document.onclick = async (e) => {
       break
     }
     case 'clearproviderkey':
+      providerFetchSeq++
       providerClearKey = true
       modal.querySelector('[name=providerKey]').value = ''
       if (!modal.querySelector('#keyClearHint'))
@@ -3235,6 +3415,7 @@ document.onclick = async (e) => {
       const id = form.providerId || ('wyrm-' + Date.now())
       await api('provider_save', {
         id,
+        create: settingsEditingProvider === '__new__',
         name: form.providerName || id,
         baseUrl: form.providerUrl,
         api: form.providerApi,
@@ -3251,7 +3432,7 @@ document.onclick = async (e) => {
     }
     case 'fetchprovider': {
       const form = Object.fromEntries(new FormData(modal.querySelector('form')))
-      const saved = (data.providers || []).find((p) => p.id === form.providerId)
+      const saved = settingsEditingProvider !== '__new__' && (data.providers || []).find((p) => p.id === settingsEditingProvider)
       // Guard against a slow old request overwriting results after the user
       // switched provider/editing target.
       const seq = ++providerFetchSeq
@@ -3265,14 +3446,31 @@ document.onclick = async (e) => {
       })
       if (seq !== providerFetchSeq || settingsEditingProvider !== editing || !modal.open) return
       const known = new Map(providerDraftModels.map((m) => [m.id, m]))
-      for (const id of list) if (!known.has(id)) providerDraftModels.push({ id })
+      // Discovery now returns capability objects; auto-fill missing fields while
+      // preserving any user-set values (user override > upstream > library).
+      for (const d of list) {
+        const id = typeof d === 'string' ? d : d.id
+        const meta = typeof d === 'object' && d ? d : {}
+        const ex = known.get(id)
+        if (!ex) { const m = { id }; for (const f of ['name', 'contextWindow', 'maxTokens', 'reasoning', 'input']) if (meta[f] != null) m[f] = meta[f]; providerDraftModels.push(m); known.set(id, m) }
+        else for (const f of ['name', 'contextWindow', 'maxTokens', 'reasoning', 'input']) if (ex[f] == null && meta[f] != null) ex[f] = meta[f]
+      }
       modal.querySelector('#providerModelArea').innerHTML = providerModelRows()
-      toast('获取到 ' + list.length + ' 个模型，已合并到列表')
+      toast('获取到 ' + list.length + ' 个模型，能力已自动填充')
+      break
+    }
+    case 'refreshcaps': {
+      toast('正在从上游刷新模型能力…')
+      await api('provider_refresh_capabilities', { id: v })
+      data = (await (await fetch('/state')).json()).payload
+      renderSettingsPanel()
+      render()
+      toast('模型能力已按上游声明更新')
       break
     }
     case 'testprovider': {
       const form = Object.fromEntries(new FormData(modal.querySelector('form')))
-      const saved = (data.providers || []).find((p) => p.id === form.providerId)
+      const saved = settingsEditingProvider !== '__new__' && (data.providers || []).find((p) => p.id === settingsEditingProvider)
       const model = providerDraftModels[0]?.id || ''
       const result = await api('provider_test', {
         ...(saved ? { id: saved.id } : { id: null }),
@@ -3285,8 +3483,25 @@ document.onclick = async (e) => {
       toast('连接成功 · ' + result.model + ' · ' + result.latencyMs + 'ms')
       break
     }
+    case 'saveresearchtools': {
+      const fields = settingsFields()
+      const tools = {}
+      for (const role of ['search', 'fetch']) {
+        const server = fields[role + 'McpServer']
+        tools[role] = server ? { server, tool: fields[role + 'McpTool'], argument: fields[role + 'McpArgument'] } : null
+      }
+      data.researchTools = await api('research_tools', { tools })
+      captureSettingsForm()
+      renderSettingsPanel()
+      toast('工具选择已保存')
+      break
+    }
     case 'savesearch':
       await api('search_settings', searchFormDraft())
+      captureSettingsForm()
+      if (settingsDraft.search) {
+        for (const key of Object.keys(settingsDraft.search)) if (!key.includes('Mcp')) delete settingsDraft.search[key]
+      }
       searchClearKeys = []
       data = (await (await fetch('/state')).json()).payload
       renderSettingsPanel()
@@ -3444,11 +3659,11 @@ document.onclick = async (e) => {
       break
     }
     case 'deletemcp':
-      show('删除 MCP 服务器？', '<p>将删除「' + esc(v) + '」的配置。已注册的工具随之移除，不影响其他服务。</p>', '删除', async () => {
+      show('移除 MCP 服务器？', '<p>将注销「' + esc(v) + '」的工具。脚本与数据保留，原配置在同目录重命名为 manifest.removed-…json，可手动恢复。</p>', '移除', async () => {
         await api('mcp_delete', { name: v })
         selection.mcp = ''
         render()
-        toast('已删除 MCP 服务器')
+        toast('已移除 MCP 服务器，原文件已保留')
       })
       break
     case 'plus':
@@ -3461,7 +3676,7 @@ document.onclick = async (e) => {
         { label: 'MCP 服务器', icon: 'plug-zap', action: 'mcp' },
         { label: '工作流', icon: 'workflow', action: 'flows' },
         { label: '快捷命令', icon: 'square-slash', action: 'commands' },
-        ...(draftStash().length ? [{ divider: true }, { label: '恢复未发送草稿', icon: 'history', children: draftStash().slice(0, 10).map((d) => ({ label: d.text.replace(/\s+/g, ' ').slice(0, 40), detail: new Date(d.createdAt).toLocaleDateString(), action: 'restoredraft', value: d.draftId })) }] : []),
+        ...(draftStash().length ? [{ divider: true }, { label: '恢复未发送草稿', icon: 'history', children: draftStash().map((d) => ({ label: d.text.replace(/\s+/g, ' ').slice(0, 40), detail: new Date(d.createdAt).toLocaleDateString(), action: 'restoredraft', value: d.draftId })) }] : []),
       ], b)
       break
     case 'commands':
@@ -3512,11 +3727,19 @@ document.onclick = async (e) => {
       nodeId = ''
       openFlowSession()
       break
-    case 'resume':
-      openFlowSession()
-      await api('resume', { run: v })
+    case 'resume': {
+      const previous = history, owner = id
       history = null
-      render()
+      workflow = previous?.workflowId || workflow
+      nodeId = ''
+      openFlowSession()
+      try { await api('resume', { run: v, id: owner }) }
+      catch (error) {
+        if (id === owner && !history && s.lastRun?.id !== v) { history = previous; render() }
+        throw error
+      }
+      if (id === owner) render()
+    }
       break
     case 'run': {
       const w = current()
@@ -3552,11 +3775,29 @@ document.onclick = async (e) => {
               // Preserve numeric params as numbers; nodes expect typed values.
               params[key] = el?.type === 'number' ? Number(v) : String(v).trim()
             }
+          const owner = id, pending = draft
+          const runOptions = { workflow: selected, filter: p.filter, params }
+          let res
+          if (pending) {
+            if (creating) return false
+            creating = true
+            saveDraft()
+            try {
+              res = await api('create_and_run', { ...pending, ...runOptions })
+              if (draft !== pending) return
+              if (pending.text) drafts.set(res.id, pending.text)
+              if (JSON.parse(localStorage.wyrmDraft || 'null')?.draftId === pending.draftId) localStorage.removeItem('wyrmDraft')
+              draft = null
+              await switchTo(res.id)
+            } finally { creating = false }
+          } else {
+            res = await api('run', { id: owner, ...runOptions, background: true })
+            if (id !== owner) return
+          }
           history = null
+          nodeId = ''
           workflow = selected
-          modal.close()
           openFlowSession()
-          const res = await api('run', { workflow: selected, filter: p.filter, params })
           if (res?.queued) toast('已排队，前面还有 ' + (res.queued - 1) + ' 个任务')
         },
       )
@@ -3594,6 +3835,7 @@ document.onclick = async (e) => {
   }
 }
 modal.oncancel = (event) => {
+  if (modal.classList.contains('settings-modal')) rememberSettingsOnClose()
   if (modal.querySelector('form[data-submitting] #restore-mode')) event.preventDefault()
 }
 modal.onclose = () => {
