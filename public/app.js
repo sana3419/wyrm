@@ -393,30 +393,53 @@ function diff(m, i) {
     '</div></div>'
   )
 }
-function calls(tools, i) {
+// English activity states for tool calls (Thinking/Reading/Writing/Running…).
+const TOOL_STATE = {
+  read: 'Reading', write: 'Writing', edit: 'Editing', bash: 'Running', grep: 'Searching',
+  find: 'Finding', ls: 'Listing', search_workflows: 'Searching workflows', update_plan: 'Planning',
+  review_workspace: 'Reviewing', save_workflow: 'Saving workflow', run_workflow: 'Running workflow',
+  send_message: 'Messaging', read_messages: 'Reading mail', list_peers: 'Listing peers',
+  create_branch: 'Branching', ext_web_search: 'Searching web', ext_web_fetch: 'Fetching web', child_log: 'Reading log',
+}
+const toolState = (t) => TOOL_STATE[t.name] || (t.name ? t.name[0].toUpperCase() + t.name.slice(1).replace(/_/g, ' ') : 'Working')
+// A tool-only assistant message (no text/artifact) merges with adjacent ones.
+const isToolOnly = (m) => !!m && m.role === 'assistant' && !!m.tools?.length && !String(m.text || '').trim() && !m.artifact && !m.tests
+function toolRunStart(i) {
+  let j = i
+  while (j > 0 && isToolOnly(s.messages[j - 1]) && s.messages[j - 1].turnId === s.messages[i].turnId) j--
+  return j
+}
+function toolRunTools(start) {
+  let end = start
+  while (isToolOnly(s.messages[end + 1]) && s.messages[end + 1].turnId === s.messages[start].turnId) end++
+  const out = []
+  for (let k = start; k <= end; k++) out.push(...(s.messages[k].tools || []))
+  return out
+}
+function calls(tools, groupId) {
   return (
     '<details data-detail="tools' +
-    i +
+    groupId +
     '" class="tools"><summary>' +
     icon('terminal') +
-    '工具调用 · ' +
+    'Activity · ' +
     tools.length +
-    ' 次 ' +
+    ' ' +
     icon('chevron-right', 'arrow') +
     '</summary>' +
     tools
       .map(
         (t, k) =>
           '<details data-detail="tool' +
-          i +
+          groupId +
           '-' +
           k +
           '" class="tool"><summary>' +
           icon(!t.done ? 'loader-circle' : t.error ? 'circle-x' : 'circle-check', t.error ? 'error' : 'ok') +
           '<b>' +
-          esc(t.name) +
+          esc(toolState(t)) +
           '</b><span class="ellipsis grow">' +
-          esc(t.args?.path || t.args?.command) +
+          esc(t.args?.path || t.args?.command || t.args?.query || '') +
           '</span>' +
           icon('chevron-right', 'arrow') +
           '</summary><pre class="output">' +
@@ -764,6 +787,8 @@ function messageBody(m, i) {
   if (m.role === 'user') return userMessage(m, i)
   if (m.role === 'diff') return diff(m, i)
   if (m.role === 'plan') return planCard(m)
+  // Consecutive tool-only segments collapse into the run's first block.
+  if (isToolOnly(m) && i !== toolRunStart(i)) return ''
   const blocks = bashBlocks(m.text)
   let prev = i - 1
   while (prev >= 0 && (s.messages[prev].steering || ['diff', 'plan'].includes(s.messages[prev].role))) prev--
@@ -781,7 +806,7 @@ function messageBody(m, i) {
         blocks.map((command) => btn('runblock', icon('play') + '运行命令', 'outline tiny', JSON.stringify({ command, cwd: s.cwd }))).join('') +
         '</div>'
       : '') +
-    (m.tools?.length ? calls(m.tools, i) : '') +
+    (isToolOnly(m) ? calls(toolRunTools(i), i) : m.tools?.length ? calls(m.tools, i) : '') +
     (m.tests
       ? '<div class="row test">' + icon('circle-check') + '全部 ' + m.tests + ' 项测试通过</div>'
       : '') +
@@ -1874,10 +1899,10 @@ function updateActivity() {
     activity.dataset.phase = phase
     activityLabel.textContent = {
       idle: '',
-      approval: '等待审批',
-      executing: '正在执行…',
-      thinking: '正在思考…',
-      replying: '正在回复…',
+      approval: 'Awaiting approval',
+      executing: 'Running…',
+      thinking: 'Thinking…',
+      replying: 'Replying…',
     }[phase]
   }
 }
@@ -2111,7 +2136,8 @@ function patch({ type, sessionId, payload: p }) {
     for (const [i, added] of (p.added || []).entries()) target.messages[p.start + i] = added
   }
   if (target !== s || browsing()) return
-  queuePatch(p.index, p.delta || '', type !== 'message_delta')
+  const gi = isToolOnly(s.messages[p.index]) ? toolRunStart(p.index) : p.index
+  queuePatch(gi, p.delta || '', type !== 'message_delta')
   for (const i of (p.added || []).keys()) queuePatch(p.start + i, '', true)
   if (type !== 'message_delta' || activity.dataset.phase === 'thinking') updateActivity()
 }
