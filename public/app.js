@@ -3514,7 +3514,7 @@ document.onclick = async (e) => {
         if (clearedEdit) {
           const keepSet = new Set((clearedEdit.previousAttachments || []).map((x) => x.id).filter(Boolean))
           // 仅当该 id 不在恢复列表、也不在其他待发送位置（草稿/暂存/其他会话）时才剔除。
-          const otherRefs = typeof attPendingIdsExceptList === 'function' ? attPendingIdsExceptList(attPending.get(v)) : new Set()
+          const otherRefs = new Set(typeof attPendingIdsExceptList === 'function' ? attPendingIdsExceptList(attPending.get(v)) : [])
           const drop = new Set((attPending.get(v) || []).map((x) => x.id).filter((id) => id && !keepSet.has(id) && !otherRefs.has(id)))
           keepAttachments = keepAttachments.filter((id) => !drop.has(id))
         }
@@ -4527,6 +4527,7 @@ document.onclick = async (e) => {
       } else if (modal.open && modal.classList.contains('settings-modal') && settingsCategory === 'models' && settingsEditingProvider === null && !envEditing) {
         // 等待期间已返回供应商列表：重绘列表以显示恢复后的能力与来源标记。
         renderSettingsPanel()
+        toast('已恢复自动识别')
       }
       break
     }
