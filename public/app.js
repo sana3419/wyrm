@@ -289,7 +289,7 @@ function draftStash() {
   try { const v = JSON.parse(localStorage.wyrmDraftStash || '[]'); return Array.isArray(v) ? v : [] } catch { return [] }
 }
 function stashDraft(d) {
-  if (!d?.text?.trim()) return
+  if (!d?.text?.trim() && !d?.attachments?.length) return
   const stash = draftStash().filter((x) => x.draftId !== d.draftId)
   const { draftId, text, cwd, environment, model, preferences, branch, createBranch, independent, attachments, createdAt } = d
   stash.unshift({ draftId, text, cwd, environment: environment || 'local', model, preferences, branch, createBranch, independent, attachments, createdAt: createdAt || Date.now() })
@@ -326,13 +326,8 @@ function startDraft(cwd, fresh = false, envId = null, { keepBrowse = false } = {
   // stashed for recovery. Startup/switch restore the saved draft instead.
   if (fresh) {
     const prev = draft || loadDraft()
-    if (prev?.text?.trim()) stashDraft(prev)
-    else if (prev?.attachments?.length && typeof attReleaseEntries === 'function') {
-      // 先解除当前草稿与 localStorage 引用，再释放附件（避免同 id 芯片互判仍被引用）。
-      draft = null
-      try { localStorage.removeItem('wyrmDraft') } catch {}
-      attReleaseEntries(prev.attachments)
-    }
+    // 有文本或仅有附件都暂存，供「恢复未发送草稿」找回，不丢弃用户已添加的附件。
+    if (prev?.text?.trim() || prev?.attachments?.length) stashDraft(prev)
     draft = newDraft()
   } else draft = loadDraft()
   input.value = draft.text || ''
@@ -4575,7 +4570,7 @@ document.onclick = async (e) => {
         { label: '分析项目', icon: 'folder-search', action: 'insert', value: '/scan' },
         { divider: true },
         { label: '快捷命令', icon: 'square-slash', action: 'commands' },
-        ...(draftStash().length ? [{ divider: true }, { label: '恢复未发送草稿', icon: 'history', children: draftStash().map((d) => ({ label: d.text.replace(/\s+/g, ' ').slice(0, 40), detail: new Date(d.createdAt).toLocaleDateString(), action: 'restoredraft', value: d.draftId })) }] : []),
+        ...(draftStash().length ? [{ divider: true }, { label: '恢复未发送草稿', icon: 'history', children: draftStash().map((d) => ({ label: (d.text || '（仅附件）').replace(/\s+/g, ' ').slice(0, 40), detail: new Date(d.createdAt).toLocaleDateString(), action: 'restoredraft', value: d.draftId })) }] : []),
       ], b)
       break
     case 'commands':
