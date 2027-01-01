@@ -199,8 +199,6 @@ async function reloadState() {
     if (seq !== stateReloadSeq) return { payload: fresh, applied: false }
     if (snap === snapshotSeq) {
       data = fresh
-      // 全量重载（保存/删除/刷新能力等）代表更新的权威状态：使在途恢复自动识别响应失效。
-      for (const k of restoreAutoSeq.keys()) restoreAutoSeq.set(k, restoreAutoSeq.get(k) + 1)
       return { payload: fresh, applied: true }
     }
   }
@@ -4432,7 +4430,8 @@ document.onclick = async (e) => {
           applied = res.applied
         }
         refreshModelControl()
-        if (applied) syncProviderDraftAfterExternalChange(pid, mid, { authoritative: true })
+        // 报错时服务端未必执行了恢复：不整体替换草稿（保留未保存编辑），仅做外部删除清理与自动字段合并。
+        if (applied) syncProviderDraftAfterExternalChange(pid, mid, { authoritative: false })
         toast('恢复自动识别失败：' + (error.message || error))
         break
       }
@@ -4443,7 +4442,8 @@ document.onclick = async (e) => {
       const curJson = JSON.stringify(currentModel ?? null)
       const freshJson = JSON.stringify(freshModel ?? null)
       const externalChanged = curJson !== modelAtStart && curJson !== freshJson
-      if (restoreAutoSeq.get(restoreKey) !== rseq || externalChanged) {
+      const seqCurrent = restoreAutoSeq.get(restoreKey) === rseq
+      if (!seqCurrent || externalChanged) {
         // 只有 reloadState 真正落定（applied=true，data 已是最新权威状态）才合并草稿；
         // 被并发重载取代时重试几次，仍不落定或网络失败则不改动草稿，避免用旧 data 覆盖。
         let applied = false
@@ -4453,7 +4453,9 @@ document.onclick = async (e) => {
           applied = res.applied
         }
         refreshModelControl()
-        if (applied) syncProviderDraftAfterExternalChange(pid, mid, { authoritative: externalChanged && restoreAutoSeq.get(restoreKey) === rseq })
+        // 序号仍是最新且因外部数据变化而重读：被恢复模型以服务端为准清除草稿旧手动覆盖；
+        // 若已被更新的同模型请求/保存取代，则保留草稿里的较新编辑。
+        if (applied) syncProviderDraftAfterExternalChange(pid, mid, { authoritative: externalChanged && seqCurrent })
         break
       }
       const idx = (data.providers || []).findIndex((x) => x.id === pid)
