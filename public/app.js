@@ -196,14 +196,16 @@ async function reloadState() {
   for (let attempt = 0; attempt < 3; attempt++) {
     const snap = snapshotSeq
     fresh = (await (await fetch('/state')).json()).payload
-    if (seq !== stateReloadSeq) return fresh
+    if (seq !== stateReloadSeq) return { payload: fresh, applied: false }
     if (snap === snapshotSeq) {
       data = fresh
-      return fresh
+      // 全量重载（保存/删除/刷新能力等）代表更新的权威状态：使在途恢复自动识别响应失效。
+      for (const k of restoreAutoSeq.keys()) restoreAutoSeq.set(k, restoreAutoSeq.get(k) + 1)
+      return { payload: fresh, applied: true }
     }
   }
   // 3 次重取期间仍持续有快照到达：保留已到达的快照数据，不用可能较旧的 /state 覆盖。
-  return fresh
+  return { payload: fresh, applied: false }
 }
 // 把服务端最新模型自动字段并入供应商草稿：以草稿为底保留手动字段/samplingParams/清空字段，
 // 只覆盖非手动字段的来源与值（保存失败回读与后台映射刷新共用）。
@@ -356,6 +358,11 @@ function startDraft(cwd, fresh = false, envId = null, { keepBrowse = false } = {
   const preserveBrowse = keepBrowse && browsing()
   // 新建草稿前先暂存当前草稿（含仅附件草稿）：暂存写入失败（如配额不足）时在改动任何
   // 界面状态之前中止并保留当前草稿，避免丢失未发送内容。
+  // 非新建（切回草稿）且当前草稿写不进 localStorage 时，在改动任何界面状态前中止。
+  if (!fresh && draft && !saveDraft()) {
+    toast('本地存储空间不足，未能保存当前草稿；已取消切换')
+    return false
+  }
   let droppedStash = []
   if (fresh) {
     const prev = draft || loadDraft()
@@ -378,12 +385,7 @@ function startDraft(cwd, fresh = false, envId = null, { keepBrowse = false } = {
     if (purgedSessions.has(id)) purgedSessions.delete(id) // 永久删除的会话不写回 drafts
     else drafts.set(id, input.value)
   }
-  const savedOk = saveDraft()
-  if (!fresh && !savedOk) {
-    // 本地存储已满：写不进最新草稿，回读 localStorage 会拿到旧快照并覆盖当前输入，因此中止。
-    toast('本地存储空间不足，未能保存当前草稿；已取消切换')
-    return false
-  }
+  saveDraft()
   // Explicit "new session" always starts blank; the previous unsent draft is
   // stashed for recovery. Startup/switch restore the saved draft instead.
   draft = fresh ? newDraft() : loadDraft()
@@ -4381,22 +4383,40 @@ document.onclick = async (e) => {
       const restoreKey = pid + '/' + mid
       const rseq = (restoreAutoSeq.get(restoreKey) || 0) + 1
       restoreAutoSeq.set(restoreKey, rseq)
+      const modelAtStart = JSON.stringify((data.providers || []).find((x) => x.id === pid)?.models?.find((m) => m.id === mid) ?? null)
       const updated = await api('model_restore_auto', { providerId: pid, modelId: mid })
       const freshModel = updated?.models?.find((m) => m.id === mid)
-      // 外部更新判定：本操作自身触发的整包快照会把 data.providers 里的该模型更新为与响应相同的值，
-      // 不算过期；若当前 data.providers 中该模型已与响应不同（后台映射刷新/另一窗口更新），
-      // 或序号已被更新的操作取代，则视为过期，改为重读服务端权威状态。
+      // 外部更新判定：当前 data.providers 中该模型既不是发起前值（否则是自身 SSE 快照尚未到达的滞后），
+      // 也不是本次响应值（否则自身快照已到），说明期间发生了外部映射刷新/另一窗口更新/删除，视为过期。
       const currentModel = (data.providers || []).find((x) => x.id === pid)?.models?.find((m) => m.id === mid)
-      const externalChanged = !!(currentModel && freshModel && JSON.stringify(currentModel) !== JSON.stringify(freshModel))
+      const curJson = JSON.stringify(currentModel ?? null)
+      const freshJson = JSON.stringify(freshModel ?? null)
+      const externalChanged = curJson !== modelAtStart && curJson !== freshJson
       if (restoreAutoSeq.get(restoreKey) !== rseq || externalChanged) {
-        await reloadState().catch(() => {})
+        const res = await reloadState().catch(() => null)
         refreshModelControl()
-        if (modal.open && modal.classList.contains('settings-modal') && settingsCategory === 'models') {
+        // 重读失败时不回写任何草稿/界面，避免用旧 data 覆盖；成功（或已由更新的快照/重载更新 data）时按 data 合并。
+        if (res && modal.open && modal.classList.contains('settings-modal') && settingsCategory === 'models') {
           if (settingsEditingProvider === pid) {
             const sp = (data.providers || []).find((x) => x.id === pid)
             if (sp) {
+              if (!(sp.models || []).some((m) => m.id === mid)) {
+                // 模型已被外部删除：从草稿移除，正在编辑它则关闭编辑器。
+                const di = providerDraftModels.findIndex((m) => m.id === mid)
+                if (di >= 0) providerDraftModels.splice(di, 1)
+                if (providerEditingModel === mid) {
+                  providerEditingModel = null
+                  providerModelEditorDirty = false
+                }
+              }
               mergeServerModelsIntoDraft(sp.models || [])
               renderProviderModelArea(providerModelEditorDirty ? providerModelEditorBaseline : null)
+            } else {
+              // 供应商已被外部删除：返回供应商列表。
+              settingsEditingProvider = null
+              providerEditingModel = null
+              providerModelEditorDirty = false
+              renderSettingsPanel()
             }
           } else if (settingsEditingProvider === null && !envEditing) renderSettingsPanel()
         }
@@ -4421,10 +4441,10 @@ document.onclick = async (e) => {
         // 只合并被恢复的模型且仅当它仍在草稿列表（等待期间被移除的不复活）；
         // 其他模型的草稿编辑与编辑表单输入不受影响。
         if (freshModel && di >= 0) {
-          // 服务端视图只带 hasSamplingParams、不带 samplingParams：保留草稿里未提交的采样参数修改。
+          // 服务端视图只带 hasSamplingParams、不带 samplingParams：保留草稿里未提交的采样参数修改
+          // （hasSamplingParams 仅作界面提示保留在草稿，保存供应商载荷时剥离）。
           const prev = providerDraftModels[di]
-          const { hasSamplingParams, ...serverModel } = freshModel
-          providerDraftModels[di] = { ...serverModel, ...(prev.samplingParams !== undefined ? { samplingParams: prev.samplingParams } : {}) }
+          providerDraftModels[di] = { ...freshModel, ...(prev.samplingParams !== undefined ? { samplingParams: prev.samplingParams } : {}) }
         }
         // 统一走区域重绘：行标签/提示同步刷新并保留 details/焦点；用户有未保存输入时
         // 按编辑器最近渲染基线只保留已改动控件，其余自动字段采用恢复后的新值。
@@ -4531,14 +4551,14 @@ document.onclick = async (e) => {
           key: form.providerKey,
           clearKey: providerClearKey,
           headers: form.providerHeaders || undefined,
-          models: providerDraftModels.map(({ _gatewayFilled, ...m }) => ({ ...m, selected: undefined })),
+          models: providerDraftModels.map(({ _gatewayFilled, hasSamplingParams, ...m }) => ({ ...m, selected: undefined })),
         })
       } catch (error) {
         // 保存失败：回滚序号并以服务端为准回读该供应商模型（含保存期间已完成的恢复），
         // 避免陈旧草稿在下一次保存时覆盖服务端已恢复的能力。
         for (const [k, prev] of bumped) if (restoreAutoSeq.get(k) === prev + 1) restoreAutoSeq.set(k, prev)
         try {
-          const fresh = await reloadState()
+          const fresh = (await reloadState())?.payload
           if (settingsEditingProvider === id) {
             const sp = (fresh?.providers || []).find((x) => x.id === id)
             if (sp) {
