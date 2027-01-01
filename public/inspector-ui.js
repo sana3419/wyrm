@@ -105,7 +105,6 @@ function insConnectorGroup() {
       '<span class="grow ellipsis">' + esc(title) + '</span>' +
       '<small class="ellipsis">' + esc(providerName(kind, cfg)) + '</small>' +
       '<b class="env-dot ' + (ready ? 'connected' : 'idle') + '" title="' + (ready ? '已配置' : '待配置密钥') + '"></b>' +
-      ib('connectordetail', kind === 'search' ? 'globe' : 'link-2', '查看与配置', kind, 'tiny ins-hover') +
       '</div>'
   }
   const rows = servers.map((item) => {
@@ -121,8 +120,7 @@ function insConnectorGroup() {
   }).join('') +
     builtin('联网搜索', 'globe', 'search', search) +
     builtin('网页抓取', 'link-2', 'fetch', fetch)
-  return insGroup('连接器', 'plug-zap', rows,
-    ib('connectordetail', 'settings-2', '联网搜索设置', 'search'))
+  return insGroup('连接器', 'plug-zap', rows)
 }
 
 function insPlanGroup() {
