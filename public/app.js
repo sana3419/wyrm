@@ -2997,13 +2997,22 @@ document.onclick = async (e) => {
       startDraft(undefined, true)
       break
     case 'restoredraft': {
-      const d = draftStash().find((x) => x.draftId === v)
+      const prevStash = draftStash()
+      const targetIndex = prevStash.findIndex((x) => x.draftId === v)
+      const d = prevStash[targetIndex]
       if (!d) return toast('草稿已不存在')
       // 先把目标草稿移出暂存栈，再压入当前草稿：避免栈满 20 条时把要恢复的这条挤出并被释放附件。
-      // startDraft 若抛异常则把目标放回暂存栈，避免丢失。
-      localStorage.wyrmDraftStash = JSON.stringify(draftStash().filter((x) => x.draftId !== v))
+      // startDraft 若抛异常则按原位置把目标放回暂存栈，超 20 条挤出的旧草稿释放其附件。
+      localStorage.wyrmDraftStash = JSON.stringify(prevStash.filter((x) => x.draftId !== v))
       try { startDraft(undefined, true) } catch (error) {
-        try { localStorage.wyrmDraftStash = JSON.stringify([d, ...draftStash().filter((x) => x.draftId !== v)].slice(0, 20)) } catch {}
+        try {
+          const restored = draftStash().filter((x) => x.draftId !== v)
+          restored.splice(Math.min(targetIndex, restored.length), 0, d)
+          const kept = restored.slice(0, 20), dropped = restored.slice(20)
+          localStorage.wyrmDraftStash = JSON.stringify(kept)
+          if (dropped.length && typeof attReleaseEntries === 'function')
+            for (const x of dropped) if (x.attachments?.length) attReleaseEntries(x.attachments)
+        } catch {}
         throw error
       }
       draft = { ...newDraft(), branch: '', createBranch: false, independent: false, ...d,
