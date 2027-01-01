@@ -1,13 +1,27 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { spawn } from 'node:child_process'
 import { Type } from 'typebox'
 import { createJiti } from 'jiti'
 import { check, load, save } from '@wyrm/agent-core/runtime'
 import { getMcpToolExposure, loadMcpConfig } from '../../extensions/mcp/config.js'
 import { registerBuiltinWeb } from './websearch.mjs'
-const jitiOptions = { moduleCache: true }
+const jitiOptions = { moduleCache: false, fsCache: false }
 let jiti = createJiti(import.meta.url, jitiOptions)
+
+const FLOW_WORKFLOW_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
+const FLOW_KEY_ESCAPES = { _: '_u', '-': '_h', '.': '_d' }
+
+// Published Flow IDs may contain '-', '_' or '.'. Escape all three so distinct
+// workflow IDs cannot collapse onto the same Agent tool key.
+export function flowToolKey(workflowId) {
+  const id = typeof workflowId === 'string' ? workflowId : ''
+  check(FLOW_WORKFLOW_ID.test(id) && !id.includes('..'), 'Flow workflow ID 无效')
+  const key = 'wf_' + id.replace(/[_.-]/g, (char) => FLOW_KEY_ESCAPES[char])
+  check(/^[A-Za-z_][A-Za-z0-9_]{0,54}$/.test(key), 'Flow 工具 key 无效或过长')
+  return key
+}
 
 // Only the exact, user-selected read tools are reachable through the research
 // aliases. A broken mapping must not silently send a query to a different provider.
@@ -130,17 +144,19 @@ export function registry(home) {
     return found
   }
   function discover() {
-    // Modules stay cached between calls for speed; a rescan rebuilds the
-    // loader so edited extensions are picked up on refresh.
+    // Rebuild the loader and version ESM entry URLs so upgrades and rollbacks
+    // never invoke the previously cached module.
     jiti = createJiti(import.meta.url, jitiOptions)
     nodes.clear()
     tools.clear()
     hooks.clear()
     entries.length = 0
     for (const k of Object.keys(servers)) delete servers[k]
-    const manifests = fs.readdirSync(dir, { withFileTypes: true }).filter((item) => item.isDirectory() || item.isSymbolicLink())
+    const manifests = fs.readdirSync(dir, { withFileTypes: true })
+      .filter((item) => (item.isDirectory() || item.isSymbolicLink()) && !/\.bak-\d+$/.test(item.name))
       .map(({ name }) => ({ name, m: load(path.join(dir, name, 'manifest.json')) }))
     const ids = new Map()
+    const errors = []
     for (const { m } of manifests) if (m) ids.set(m.id, (ids.get(m.id) || 0) + 1)
     for (const { name, m } of manifests) {
       const folder = path.join(dir, name)
@@ -173,9 +189,15 @@ export function registry(home) {
           const defs = Array.isArray(m.nodes)
             ? m.nodes
             : [{ key: m.key || m.id, entry: m.entry, name: m.name, description: m.description }]
+          if (m.runtime === 'flow') {
+            check(m.kind === 'tool', 'Flow 仅支持发布为工具')
+            check(!Array.isArray(m.nodes), 'Flow 发布清单不能声明 nodes')
+            const expectedKey = flowToolKey(m.workflow)
+            check(defs[0]?.key === expectedKey, 'Flow 工具 key 与 workflow 不匹配')
+          }
           for (const def of defs) {
             const key = def.key
-            check(typeof def.entry === 'string' && def.entry, '缺少入口')
+            if (m.runtime !== 'flow') check(typeof def.entry === 'string' && def.entry, '缺少入口')
             if (m.kind === 'tool') check(/^[A-Za-z_][A-Za-z0-9_]{0,54}$/.test(key), '工具名格式错误')
             check(!nodes.has(key) && !['files', 'stats', 'report'].includes(key), '重复节点 ' + key)
             const limit = def.timeoutMs || m.timeoutMs || 30000
@@ -186,7 +208,17 @@ export function registry(home) {
               // Subprocess adapters speak JSON over stdin/stdout; the live ctx
               // (spawn, artifacts) is only available to the JS/TS track.
               if (m.runtime === 'subprocess') return subprocess(folder, { ...m, entry: def.entry }, data, stop)
-              if (m.runtime === 'flow') { check(flowRunner, 'Flow 运行器未就绪'); return flowRunner(m.workflow, n.params || {}, { signal: stop, cwd: ctx?.cwd, runId: ctx?.runId }) }
+              if (m.runtime === 'flow') {
+                check(flowRunner, 'Flow 运行器未就绪')
+                return flowRunner(m.workflow, n.params || {}, {
+                  signal: stop,
+                  cwd: ctx?.cwd,
+                  runId: ctx?.runId,
+                  owner: ctx?.owner,
+                  environmentId: ctx?.environmentId,
+                  model: ctx?.model,
+                })
+              }
               stop.throwIfAborted()
               let rejectAbort
               const aborted = new Promise((_, reject) => {
@@ -197,7 +229,13 @@ export function registry(home) {
                 return await Promise.race([
                   aborted,
                   (async () => {
-                    const mod = await jiti.import(path.resolve(folder, def.entry))
+                    const entryPath = path.resolve(folder, def.entry)
+                    const entryUrl = pathToFileURL(entryPath)
+                    const stat = fs.statSync(entryPath)
+                    entryUrl.searchParams.set('wyrm', `${m.version || 1}-${stat.mtimeMs}-${stat.size}`)
+                    const mod = /\.mjs$/.test(entryPath)
+                      ? await import(entryUrl.href)
+                      : await jiti.import(entryUrl.href)
                     stop.throwIfAborted()
                     return mod.default(data, stop, ctx)
                   })(),
@@ -213,12 +251,15 @@ export function registry(home) {
         }
         entries.push({ id: m.id, kind: m.kind, key: m.key || m.id, enabled: true })
       } catch (e) {
-        entries.push({ id: name, error: e.message })
+        const error = { id: m?.id || name, error: e.message }
+        entries.push(error)
+        errors.push(error)
       }
     }
     registerBuiltinWeb({ nodes, tools, entries }, home)
     const output = path.join(dir, 'mcp.json')
     if (Object.keys(servers).length || fs.existsSync(output)) save(output, { mcpServers: servers })
+    return errors
   }
   discover()
   // Only user-defined business tools use the extension API.
