@@ -388,7 +388,7 @@
   }
   function summaryOf(n) {
     const p = n.params || {}
-    const pick = { code: p.language, if: p.cond, switch: p.value, search: p.query, fetch: p.url, http: (p.method || 'GET') + ' ' + (p.url || ''), model: p.prompt, image: p.prompt, video: p.prompt, tts: p.text, asr: p.audio, wait: p.ms != null ? p.ms + ' ms' : '', subflow: p.workflow, foreach: p.items, set: p.value, output: p.value, end: p.value, human: p.prompt, loop: p.max != null ? '≤ ' + p.max + ' 次' : '', while: p.until, for: p.max != null ? '≤ ' + p.max + ' 次' : '' }[n.kind]
+    const pick = { code: p.code ? String(p.code).split('\n')[0] : p.language, if: p.cond, switch: p.value, search: p.query, fetch: p.url, http: (p.method || 'GET') + ' ' + (p.url || ''), model: p.prompt, image: p.prompt, video: p.prompt, tts: p.text, asr: p.audio, wait: p.ms != null ? p.ms + ' ms' : '', subflow: p.workflow, foreach: p.items, set: p.value, output: p.value, end: p.value, human: p.prompt, loop: p.max != null ? '≤ ' + p.max + ' 次' : '', while: p.until, for: p.max != null ? '≤ ' + p.max + ' 次' : '' }[n.kind]
     let s = pick == null ? '' : cut(jstr(pick), 44)
     const kids = (n.body?.nodes?.length || 0) + (n.branches ? Object.values(n.branches).reduce((a, b) => a + (b.nodes?.length || 0), 0) : 0)
     if (kids) s = (s ? s + ' · ' : '') + kids + ' 子节点'
@@ -671,7 +671,7 @@
           : r.mimeType.startsWith('audio/') ? `<audio controls src="data:${esc(r.mimeType)};base64,${cached.data}"></audio>` : ''
         : ''
       return `<div class="fx-resrow">
-        <div class="row">${icon(kindIcon)}<b class="grow fx-ellipsis">${esc(r.name)}</b><small>${esc(r.kind || '')} · ${(r.size / 1024).toFixed(1)} KB${r.sourceNode ? ' · ' + esc(r.sourceNode) : ''}</small>
+        <div class="row">${icon(kindIcon)}<b class="grow fx-ellipsis">${esc(r.name)}</b><small>${esc(r.kind || '')} · ${((Number(r.size) || 0) / 1024).toFixed(1)} KB${r.sourceNode ? ' · ' + esc(r.sourceNode) : ''}</small>
         ${r.mimeType.startsWith('image/') || r.mimeType.startsWith('audio/') ? `<button type="button" class="outline" data-a="fc-res-view" data-v="${esc(r.id)}">${icon('eye')}查看</button>` : ''}</div>
         ${preview}${cached?.truncated ? '<p class="hint">资源过大，预览已截断。</p>' : ''}
       </div>`
@@ -952,9 +952,8 @@
       }
       if (e.target.closest('.fx-stage') && !e.target.closest('.fx-tools') && !suppressClick) clearPending()
     })
-    // 名称
+    // 名称只在 change 提交（input 期间不改数据，保证撤销快照是编辑前状态）。
     dlg.addEventListener('input', (e) => {
-      if (e.target.classList.contains('fx-name')) { wf.name = e.target.value; markDirty() }
       if (e.target.classList.contains('fx-libsearch')) renderLibrary()
     })
     dlg.addEventListener('change', (e) => {
@@ -1009,11 +1008,13 @@
       const card = e.target.closest('.fx-node')
       if (card) {
         const id = card.dataset.node, p = posOf(id)
-        drag = { type: 'node', id, sx: e.clientX, sy: e.clientY, ox: p.x, oy: p.y, moved: false, before: JSON.stringify(wf) }
+        drag = { type: 'node', id, sx: e.clientX, sy: e.clientY, ox: p.x, oy: p.y, moved: false, before: JSON.stringify(wf), el: card }
+        // 捕获在卡片上：click 仍落在卡片内，选中逻辑不被指针捕获重定向。
+        try { card.setPointerCapture(e.pointerId) } catch {}
       } else if (!e.target.closest('.fx-ehit')) {
-        drag = { type: 'pan', sx: e.clientX, sy: e.clientY, ox: view.x, oy: view.y, moved: false }
+        drag = { type: 'pan', sx: e.clientX, sy: e.clientY, ox: view.x, oy: view.y, moved: false, el: stage }
+        try { stage.setPointerCapture(e.pointerId) } catch {}
       } else return
-      stage.setPointerCapture(e.pointerId)
     })
     stage.addEventListener('pointermove', (e) => {
       if (pending) updatePreview(e.clientX, e.clientY)
@@ -1042,8 +1043,8 @@
       if (drag.type === 'pan' && !drag.moved) clearPending()
       suppressClick = drag.moved
       setTimeout(() => { suppressClick = false }, 0)
+      try { drag.el.releasePointerCapture(e.pointerId) } catch {}
       drag = null
-      try { stage.releasePointerCapture(e.pointerId) } catch {}
     }
     stage.addEventListener('pointerup', endDrag)
     stage.addEventListener('pointercancel', endDrag)
@@ -1170,12 +1171,14 @@
         const i = Number(iRaw)
         const sub = subOf(n, scope)
         if (!sub.nodes?.[i]) break
-        pushUndo()
-        if (a === 'fc-child-del') sub.nodes.splice(i, 1)
-        else {
+        if (a !== 'fc-child-del') {
           const j = a === 'fc-child-up' ? i - 1 : i + 1
-          if (j < 0 || j >= sub.nodes.length) { undoStack.pop(); break }
+          if (j < 0 || j >= sub.nodes.length) break
+          pushUndo()
           ;[sub.nodes[i], sub.nodes[j]] = [sub.nodes[j], sub.nodes[i]]
+        } else {
+          pushUndo()
+          sub.nodes.splice(i, 1)
         }
         rechain(sub)
         updateNode(n.id)
@@ -1292,7 +1295,7 @@
     view = cached?.view ? { ...cached.view } : { x: 60, y: 60, z: 1 }
     pending = null
     bottomOpen = running
-    activeTab = running ? 'rec' : 'rec'
+    activeTab = 'rec'
     q('.fx-runpop').hidden = true
     q('.fx-verpop').hidden = true
     q('.fx-closepop').hidden = true
