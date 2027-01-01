@@ -322,7 +322,12 @@ function startDraft(cwd, fresh = false, envId = null, { keepBrowse = false } = {
   if (fresh) {
     const prev = draft || loadDraft()
     if (prev?.text?.trim()) stashDraft(prev)
-    else if (prev?.attachments?.length && typeof attReleaseEntries === 'function') attReleaseEntries(prev.attachments)
+    else if (prev?.attachments?.length && typeof attReleaseEntries === 'function') {
+      // 先解除当前草稿与 localStorage 引用，再释放附件（避免同 id 芯片互判仍被引用）。
+      draft = null
+      try { localStorage.removeItem('wyrmDraft') } catch {}
+      attReleaseEntries(prev.attachments)
+    }
     draft = newDraft()
   } else draft = loadDraft()
   input.value = draft.text || ''
@@ -370,12 +375,12 @@ function adoptSession(next, { keepBrowse = false } = {}) {
   closeMenu()
   closeContextPopover()
   if (draft) saveDraft()
-  else drafts.set(id, input.value)
+  else if (data.sessions.some((x) => x.id === id)) drafts.set(id, input.value)
   draft = null
   if (drafts.size > 100) {
-    const oldest = drafts.keys().next().value
-    // 不淘汰正在进入的目标会话或当前会话（drafts.set 不刷新旧键顺序，长期使用后 oldest 可能就是 next）。
-    if (oldest !== next && oldest !== id) {
+    // 不淘汰正在进入的目标会话或当前会话；drafts.set 不刷新旧键顺序，命中跳过时向后找次旧键。
+    const oldest = [...drafts.keys()].find((k) => k !== next && k !== id)
+    if (oldest !== undefined) {
       drafts.delete(oldest)
       const evictedEdit = revisions.get(oldest)
       if (evictedEdit) {
