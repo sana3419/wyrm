@@ -250,8 +250,12 @@ export async function engine(home, workflows, registry) {
         showInPicker, toolCall, selected, samplingParams, ...fields
       } = m
       const entry = { ...oldModels.get(modelId), ...fields, id: modelId }
-      if (entry.contextWindow == null && contextLength != null) entry.contextWindow = contextLength
-      if (entry.maxTokens == null && maxOutputTokens != null) entry.maxTokens = maxOutputTokens
+      // 用户手动清空的字段（manualFields 中值为 null 或未提供）：删除旧值与旧来源，回到自动识别。
+      // （null 不能直接写入 models.json：模型 schema 只接受数字，会令整份配置校验失败。）
+      const manual = Array.isArray(m.manualFields) ? m.manualFields : []
+      for (const f of manual) if (fields[f] == null) delete entry[f]
+      if (!manual.includes('contextWindow') && entry.contextWindow == null && contextLength != null) entry.contextWindow = contextLength
+      if (!manual.includes('maxTokens') && entry.maxTokens == null && maxOutputTokens != null) entry.maxTokens = maxOutputTokens
       if (samplingParams != null) {
         let value = samplingParams
         if (typeof value === 'string') {
@@ -264,9 +268,11 @@ export async function engine(home, workflows, registry) {
         delete entry[key]
       if (old?.api && old.api !== api && entry.api === old.api) delete entry.api
       // 用户手动覆盖标记（UI 高级编辑传 manualFields）；其余字段自动解析。
-      const manual = Array.isArray(m.manualFields) ? m.manualFields : []
       entry.capabilitySources = { ...(oldModels.get(modelId)?.capabilitySources || {}), ...(m.capabilitySources || {}) }
-      for (const f of manual) entry.capabilitySources[f] = 'user'
+      for (const f of manual) {
+        if (entry[f] != null) entry.capabilitySources[f] = 'user'
+        else delete entry.capabilitySources[f]
+      }
       // 网关原始声明单独作为 gateway 层输入，首次保存不被目录/默认覆盖。
       const declared = {}
       for (const f of ['name', 'contextWindow', 'maxTokens', 'reasoning', 'input', 'thinkingLevelMap'])
@@ -274,6 +280,8 @@ export async function engine(home, workflows, registry) {
       if (entry.provider) declared.provider = entry.provider
       if (entry.upstreamModel) declared.upstreamModel = entry.upstreamModel
       const resolved = resolveModelCapabilities(entry, declared).model
+      // 已清空的手动字段不再保留手动标记（否则界面仍显示手动覆盖）。
+      resolved.manualFields = manual.filter((f) => resolved.capabilitySources?.[f] === 'user')
       resolved.declared = { ...(oldModels.get(modelId)?.declared || {}), ...declared }
       models.set(modelId, resolved)
     }
