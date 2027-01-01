@@ -334,6 +334,8 @@ async function switchTo(next) {
     revisions.delete(oldest)
   }
   panelMemory.set(id, panelMode)
+  capturePanelScroll()
+  if (!draft && panelMode === 'files') stashFileView(id)
   panelMode = panelMemory.get(next) || 'overview'
   const selected = data.sessions.find((item) => item.id === next)
   if (selected?.parent) {
@@ -358,9 +360,8 @@ async function switchTo(next) {
   mode = 'chat'
   flowSession = false
   terminalId = ''
-  filePath = ''
-  filePreview = null
-  fileItems = null
+  restoreFileView(next)
+  if (panelMode !== 'terminal' && terminalMax) { terminalMax = false; applyTerminalMax() }
   panelArtifacts = []
   history = null
   sticky = true
@@ -970,73 +971,27 @@ function refreshFileScope() {
 }
 function inspector() {
   refreshFileScope()
+  capturePanelScroll()
   const oldScroll = $('.dag-scroll')
-  const plan = s.plan,
-    n = plan.filter((p) => p.status === 'completed').length
-  const effective = sessionConfig()
-  const permission = '<div class="permission-line">' + icon('shield-check') +
-    '<span class="grow">权限模式</span>' +
-    btn('permissionpick', esc(permissionNames[effective.mode] || '询问') + icon('chevron-down'), 'permission-picker' + (effective.mode === 'full' ? ' full-access' : ''), '', '切换当前会话的权限模式') + '</div>'
   const pending = data.pending.find((x) => x.session === id)
-  const tabsHtml = [['overview','概览'],['files','文件'],['changes','变更'],['artifacts','产物'],['terminal','终端']]
-    .map(([key, title]) => btn('panel', title, 'ins-tab' + (panelMode === key ? ' active' : ''), key)).join('')
-  const connectors = (data.catalog?.mcp || []).filter((m) => m.enabled !== false)
-  const builtinWeb = (data.extensions || []).filter((e) => e.builtin && e.enabled !== false)
-  const recentArts = (s.messages || []).filter((m) => m.artifact).slice(-4).reverse()
-  const delBranches = (data.sessions || []).filter((x) => x.parent && !x.deletedAt && (x.rootId || x.parent) === (s.rootId || s.id) && x.id !== s.id)
-  const hasGit = !!(gitInfo.current || s.worktree)
-  const overviewHtml =
-    '<div class="ov-group">' + permission + '</div>' +
-    (connectors.length || builtinWeb.length
-      ? '<div class="ov-group"><h3>' + icon('plug') + '连接器</h3>' +
-        builtinWeb.map((e) => '<div class="ov-row"><span class="ov-ico">' + icon('globe') + '</span><span class="grow">' + esc(e.name || e.id) + '</span><b class="dot ok"></b></div>').join('') +
-        connectors.map((m) => '<div class="ov-row"><span class="ov-ico">' + icon('server') + '</span><span class="grow ellipsis">' + esc(m.name) + '</span><b class="dot ' + (m.status === 'available' ? 'ok' : m.status === 'failed' ? 'err' : 'idle') + '"></b>' + ib('mcp', 'settings-2', '查看详情', '', 'ov-act') + '</div>').join('') +
-        '</div>'
-      : '') +
-    '<div class="ov-group"><h3>' + icon('list-checks') + '<span class="grow">执行计划</span>' +
-      (plan.length ? '<span class="pct">' + n + ' / ' + plan.length + '</span>' + ib('plan', 'pencil', '编辑计划') : btn('plan', icon('plus') + '创建', 'empty-action')) + '</h3>' +
-      (plan.length
-        ? '<div class="track"><span style="width:' + (n / plan.length) * 100 + '%"></span></div>' +
-          plan.map((p, i) => btn('step', icon(symbol[p.status]) + '<span>' + esc(p.title) + '</span>', 'step ' + p.status, i, label[p.status] + ' · 点击切换状态')).join('')
-        : '<p class="empty-note">暂无计划</p>') +
-      (s.planApproval?.state === 'awaiting'
-        ? '<div class="approval"><b>计划待批准</b><div class="row">' + btn('rejectplan', '拒绝', 'outline', s.planApproval.approvalId) + btn('approveplan', '批准并执行', 'primary', s.planApproval.approvalId) + '</div></div>'
-        : '') +
-    '</div>' +
-    '<div class="ov-group"><h3>' + icon('network') + '<span class="grow">Agent</span>' +
-      (s.children.length || delBranches.length ? '<span class="tag">' + (s.children.length + delBranches.length) + '</span>' : '') +
-      ib('review', 'plus', '启动子代理') + '</h3>' +
-      (s.children.length ? childTree() : '') +
-      (delBranches.length
-        ? delBranches.map((b) => '<div class="ov-row ov-branch" data-a="switch" data-v="' + esc(b.id) + '"><span class="ov-ico">' + icon(b.worktree ? 'git-branch' : 'message-square') + '</span><span class="grow ellipsis">' + esc(b.title) + '</span><small>' + esc(b.worktree ? '独立' : '共享') + '</small></div>').join('')
-        : (!s.children.length ? '<p class="empty-note">暂无子代理或委派分支</p>' : '')) +
-    '</div>' +
-    (recentArts.length
-      ? '<div class="ov-group"><h3>' + icon('package') + '<span class="grow">最近产物</span>' + btn('panel', '查看更多', 'empty-action', 'artifacts') + '</h3>' +
-        recentArts.map((m) => '<div class="ov-row"><span class="ov-ico">' + icon(/image/.test(m.artifact.type || '') ? 'image' : 'file-code') + '</span><span class="grow ellipsis">' + esc(m.artifact.meta?.name || m.artifact.id) + '</span></div>').join('') + '</div>'
-      : '') +
-    (hasGit
-      ? '<div class="ov-group"><h3>' + icon('git-branch') + '<span class="grow">变更</span>' + btn('panel', '查看', 'empty-action', 'changes') + '</h3>' +
-        '<div class="ov-row"><span class="ov-ico">' + icon('git-branch') + '</span><span class="grow ellipsis">' + esc(s.worktree?.branch || gitInfo.current || '') + '</span>' + (s.worktree ? '<small>独立工作目录</small>' : '') + '</div></div>'
-      : '')
   $('#inspector').innerHTML =
     mode === 'chat'
-      ? '<div class="inspector-nav">' + (draft ? '<span class="grow"></span>' : tabsHtml + '<span class="grow"></span>') + ib('right', 'panel-right', '收起检查器') + '</div>' +
+      ? (draft ? '' : inspectorNav()) +
         (draft
-          ? '<p class="draft-permission-note">' + esc(permissionDescriptions[effective.mode]) + '</p>' + permission
-          : panelMode === 'overview' ? '<div class="section overview">' + overviewHtml + '</div>' : '<div class="section panel-content"></div>')
+          ? '<div class="section ins-draft">' + insPermissionGroup() +
+            '<p class="draft-permission-note">发送第一条消息后，这里会显示文件、变更、产物与终端。</p></div>'
+          : panelMode === 'overview' ? '<div class="overview-scroll">' + overviewPanel() + '</div>' : '<div class="section panel-content"></div>')
       : '<div class="bar"><span class="grow">' +
         esc(mode === 'flows' ? '工作流详情' : mode === 'skills' ? '技能详情' : mode === 'search' ? '会话搜索' : '服务器详情') +
         '</span>' + ib('right', 'panel-right', '收起检查器') + '</div>' +
         (mode === 'skills' || mode === 'mcp' ? resourcePanel()
           : mode === 'search' ? '<div class="section"><h3>' + icon('search') + '本地会话搜索</h3><p class="hint">按标题、用户与助手正文做子串匹配；不检索工具参数或密钥。</p>' + btn('export', icon('download') + '导出当前会话', 'outline wide') + '</div>'
           : mode === 'flows' ? flowPanel() : '')
-  if (mode !== 'flows')
-    $('#inspector')
-      .querySelectorAll('.step')
-      .forEach((el, i) => {
-        if (plan[i]) el.dataset.step = plan[i].id
-      })
+  if (mode === 'chat' || mode === 'flows') {
+    const plan = s.plan || []
+    const steps = [...$('#inspector').querySelectorAll('.step')]
+    steps.forEach((el, i) => { if (plan[i]) el.dataset.step = plan[i].id })
+  }
   const graph = $('.dag-scroll')
   if (graph && oldScroll) {
     graph.scrollLeft = oldScroll.scrollLeft
@@ -1055,6 +1010,7 @@ function inspector() {
     : ''
   localIcons($('#inspector'))
   localIcons($('#approval'))
+  restorePanelScroll()
   if (!draft && mode === 'chat' && panelMode !== 'overview') void loadInspectorPanel()
 }
 async function loadInspectorPanel() {
@@ -1098,26 +1054,14 @@ async function loadInspectorPanel() {
       const result = await api('list_artifacts', {})
       if (!box.isConnected) return
       panelArtifacts = result.items
-      box.innerHTML = result.items.length ? result.items.map((a, i) => artifactCard(a, 'art:' + i)).join('') : '<p class="hint">当前会话没有产物</p>'
+      renderArtifactsPanel(box, result.items)
     } else if (panelMode === 'terminal') {
       const tabs = (data.terminals || []).filter((t) => t.sessionId === id)
       if (!tabs.some((tab) => tab.terminalId === terminalId)) terminalId = tabs[0]?.terminalId || ''
       if (terminalId && !terminalBuffers.has(terminalId)) void readTerminal(id, terminalId)
       const active = tabs.find((t) => t.terminalId === terminalId)
-      box.innerHTML =
-        '<div class="terminal-bar">' +
-        btn('terminalnew', icon('plus') + '新终端', 'outline tiny') +
-        tabs.map((t) => btn('terminalselect', t.terminalId.slice(0, 4), terminalId === t.terminalId ? 'active' : '', t.terminalId)).join('') +
-        (terminalId ? ib('terminalclose', 'x', '关闭终端', terminalId, 'tiny') : '') +
-        '</div>' +
-        (active && active.cwd !== s.cwd ? '<p class="hint">终端仍在旧目录：' + esc(active.cwd) + '。可新建终端进入当前目录。</p>' : '') +
-        (terminalId
-          ? '<pre class="terminal-output" data-terminal="' + esc(terminalId) + '">' + esc(terminalBuffers.get(terminalId)?.text || '') + '</pre>' +
-            '<div class="terminal-keys">' +
-            ['Ctrl+C', 'Ctrl+D', 'Tab', '↑', '↓'].map((key) => btn('terminalkey', key, 'outline tiny', key)).join('') +
-            '</div>' +
-            '<div class="terminal-input"><span>$</span><input id="terminalInput" autocomplete="off" spellcheck="false" placeholder="输入命令，Enter 执行"></div>'
-          : '<p class="hint">打开一个交互终端。终端由你直接控制，模型不会自动读取输出。</p>')
+      box.innerHTML = terminalPanelHtml(tabs, active)
+      applyTerminalMax()
       const input = $('#terminalInput')
       if (input) {
         input.onkeydown = (e) => {
@@ -1139,13 +1083,17 @@ async function loadInspectorPanel() {
       }
     }
     localIcons(box)
+    restorePanelScroll()
     // 离开文件列表视图时移除拖拽监听，避免影响其它面板。
     if (!(panelMode === 'files' && !filePreview)) {
       box.ondragover = box.ondragleave = box.ondrop = null
       box.classList.remove('drag-over')
     }
   } catch (e) {
-    box.innerHTML = '<p class="error">' + esc(e.message) + '</p>'
+    box.innerHTML = '<div class="ins-notice warn">' + icon('circle-alert') +
+      '<div class="grow"><b>面板加载失败</b><p>' + esc(e.message) + '</p></div>' +
+      ib('panelretry', 'rotate-cw', '重试', '', 'tiny') + '</div>'
+    localIcons(box)
   }
 }
 async function sendTerminal(data) {
@@ -1186,20 +1134,7 @@ function terminalPatch(p) {
   state.text = (state.text + p.data).slice(-200000)
   drawTerminal(p.terminalId)
 }
-function fileRows(items, nextCursor) {
-  return (
-    '<div class="file-list">' +
-    '<div class="row">' +
-    (fileItems.parent !== null ? ib('fileback', 'arrow-left', '返回上级') : '') +
-    '<span class="ellipsis grow" title="' + esc(fileItems.directory || filePath) + '">' + esc(fileItems.directory || filePath || '会话目录') + '</span>' +
-    ib('uploadfile', 'upload', '上传到当前目录') +
-    '</div>' +
-    '<input type="file" id="fileUploadInput" multiple hidden>' +
-    items.map((item) => btn('fileopen', icon(item.kind === 'directory' ? 'folder' : 'file') + '<span class="ellipsis grow">' + esc(item.name) + '</span>' + (item.size != null ? '<small>' + item.size + '</small>' : ''), 'file-row', item.path)).join('') +
-    (nextCursor ? btn('filemore', '加载更多', 'outline wide', nextCursor) : '') +
-    '</div>'
-  )
-}
+// fileRows / fileCrumbs / fileIcon 已移至 inspector-ui.js（面包屑路径栏 + 悬停操作）。
 // ── 文件下载 / 上传（download_file / upload_file，路径相对会话 cwd）──────────
 const MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 function saveBase64File(result) {
@@ -1278,19 +1213,19 @@ function childTree() {
     btn(
       'log',
       icon('bot') +
-        '<span class="ellipsis grow">' +
+        '<span class="child-copy"><span class="ellipsis">' +
         esc(childName(c)) +
-        '</span>' +
+        '</span><small class="ellipsis">' +
+        esc([label[c.status] || c.status, permissionNames[c.permission] || c.permission || '只读', insDuration(c)].filter(Boolean).join(' · ')) +
+        '</small></span>' +
         badgeOf(c) +
-        (c.usage?.totalTokens ? '<small class="usage">' + c.usage.totalTokens + ' tok</small>' : '') +
-        '<small>' +
-        esc(label[c.status] || c.status) + ' · ' + esc(permissionNames[c.permission] || c.permission || '只读') +
-        '</small>',
+        (c.usage?.totalTokens ? '<small class="usage">' + c.usage.totalTokens + ' tok</small>' : ''),
       'child ' + c.status,
       c.id,
+      esc(c.title || ''),
     ) +
-    (!s.parent && (!c.runId || data.busy.includes(c.id)) ? ib('mailbox', 'message-circle', '查看与' + childName(c) + '的消息', c.id, 'tiny') : '') +
-    (c.status === 'in_progress' ? ib('stop', 'square', '停止子代理', c.id, 'tiny') : '') +
+    (!s.parent && (!c.runId || data.busy.includes(c.id)) ? ib('mailbox', 'message-circle', '查看与' + childName(c) + '的消息', c.id, 'tiny ins-hover') : '') +
+    (c.status === 'in_progress' ? ib('stop', 'square', '停止子代理', c.id, 'tiny ins-hover') : '') +
     '</div>' +
     (idx.byParent.get(c.id) || []).map((x) => render(x, depth + 1)).join('')
   // Group roots by run so months of history stay navigable.
@@ -2853,6 +2788,7 @@ document.onclick = async (e) => {
   switch (a) {
     case 'left':
     case 'right':
+      if (a === 'right' && terminalMax) { terminalMax = false; applyTerminalMax() }
       if (innerWidth <= 920) {
         layout.classList.toggle(a === 'left' ? 'showLeft' : 'showRight')
       } else if (a === 'right' && draft && mode === 'chat') {
@@ -2958,12 +2894,26 @@ document.onclick = async (e) => {
       openLocalFolder(undefined, 'project')
       break
     case 'panel':
-      panelMemory.set(id, v)
-      panelMode = v
-      filePath = ''
+    case 'changes':
+    case 'artifacts': {
+      const next = a === 'panel' ? v : a
+      capturePanelScroll()
+      if (panelMode === 'files') stashFileView(id)
+      panelMemory.set(id, next)
+      panelMode = next
+      if (next === 'files') restoreFileView(id)
+      if (next !== 'terminal' && terminalMax) { terminalMax = false; applyTerminalMax() }
+      inspector()
+      break
+    }
+    case 'panelretry':
+      await loadInspectorPanel()
+      break
+    case 'filecrumb':
+      filePath = v
       filePreview = null
       fileItems = null
-      inspector()
+      await loadInspectorPanel()
       break
     case 'openfile':
     case 'fileopen': {
@@ -3129,39 +3079,77 @@ document.onclick = async (e) => {
       const target = targetSession(b.dataset.target || v)
       await switchTo(await api('fork', { id: target.id, mode: v }))
       closeMenu()
+      // 快捷分支共享源目录：源会话有 Agent 运行时提示冲突风险。
+      if (data.busy.includes(target.id)) toast('分支与源会话共享目录，源会话仍在运行；同时写入可能冲突，可在会话菜单用「高级创建」改为独立 Worktree', 6500)
       break
     }
     case 'advbranch': {
       const target = targetSession(b.dataset.target || v)
       closeMenu()
-      const hasGit = !!(gitInfo.current || target.worktree)
-      const envs = data.environments || []
-      const wsOpts = [['shared', '共享当前工作目录'], ...(hasGit ? [['worktree', '创建独立 Worktree'], ['existing-worktree', '使用已有 Worktree']] : []), ['directory', '选择其他工作目录']]
-      show('创建分支',
-        '<div class="form-grid">' +
-        '<label>分支名称<input name="title" placeholder="' + esc(target.title) + ' 的分支"></label>' +
-        '<label>对话上下文<select name="mode"><option value="full">继承当前对话</option><option value="blank">空白对话</option></select></label>' +
-        '<label>工作目录<select name="wsmode">' + wsOpts.map(([k, t]) => '<option value="' + k + '"' + (k === 'worktree' && hasGit ? ' selected' : '') + '>' + t + '</option>').join('') + '</select></label>' +
-        (hasGit ? '<label>代码起点<select name="base"><option value="HEAD">当前 HEAD</option><option value="uncommitted">包含当前未提交修改</option></select></label>' +
-          '<label>Git 分支名<input name="branchName" placeholder="留空自动命名"></label>' : '<p class="hint">非 Git 项目：无法使用 Git 隔离选项。</p>') +
-        '<label>运行环境<select name="environmentId"><option value="inherit">继承（' + esc(envName(envIdOf(target))) + '）</option>' + envs.filter((e) => e.id !== 'local').map((e) => '<option value="' + esc(e.id) + '">' + esc(e.name) + '</option>').join('') + '</select></label>' +
-        '<label>权限<select name="permission"><option value="inherit">继承</option><option value="read">只读</option><option value="ask">询问</option><option value="plan">计划</option><option value="full">完全访问</option></select></label>' +
-        '<label class="check"><input type="checkbox" name="start"> 创建后立即执行任务</label>' +
-        '<label>任务（立即执行时）<textarea name="task" rows="2" placeholder="描述要独立完成的工作"></textarea></label>' +
-        '</div>',
-        '创建分支', async (f) => {
-          const ws = { mode: f.wsmode || 'shared' }
-          if (f.base === 'uncommitted') { ws.base = 'HEAD'; ws.includeUncommitted = true; ws.includeUntracked = true }
-          else if (f.base) ws.base = f.base
-          if (f.branchName) ws.branchName = f.branchName
-          const r = await api('create_branch_advanced', {
-            id: target.id, mode: f.mode || 'full', title: f.title || undefined,
-            workspace: ws, environmentId: f.environmentId || 'inherit',
-            permission: f.permission || 'inherit', start: f.start === 'on', task: f.task || undefined,
-          })
-          await switchTo(r.sessionId)
-          toast('分支已创建' + (r.isolated ? '（独立工作目录）' : ''))
-        })
+      // Git 信息可能尚未加载（新会话/刚切目录）：先取一次再开对话框。
+      if (envIdOf(target) === envIdOf(s) && target.cwd === s.cwd) await loadGitInfo()
+      branchAdvancedDialog(target.id)
+      break
+    }
+    case 'stopbranch':
+      await api('stop_branch', { sessionId: v })
+      toast('已停止分支任务')
+      render()
+      break
+    case 'mcpquicktest': {
+      toast('正在测试「' + v + '」…')
+      try {
+        const result = await api('test_mcp', { name: v })
+        toast(result.state === 'available' ? '「' + v + '」可用 · ' + result.toolCount + ' 个工具' : '「' + v + '」连接失败：' + result.error)
+      } catch (e) { toast(e.message) }
+      render()
+      break
+    }
+    case 'mcpdetail':
+      selection.mcp = v
+      query = ''
+      openDirectory('mcp')
+      break
+    case 'connectordetail':
+      openSettingsPanel('search')
+      break
+    case 'terminalmax':
+      terminalMax = !terminalMax
+      applyTerminalMax()
+      await loadInspectorPanel()
+      break
+    case 'terminalretry': {
+      const key = v || terminalId
+      // 终端进程已退出/断线：原 id 不可复活，直接开新终端进入当前目录。
+      const alive = (data.terminals || []).some((t) => t.terminalId === key && t.sessionId === id)
+      if (alive) {
+        terminalBuffers.delete(key)
+        void readTerminal(id, key)
+      } else {
+        const owner = id
+        const terminal = await api('terminal_open', {})
+        if (id !== owner) break
+        terminalId = terminal.terminalId
+        if (!data.terminals.some((tab) => tab.terminalId === terminalId)) data.terminals.push({ ...terminal, sessionId: owner })
+        toast('原终端已结束，已新建终端')
+      }
+      await loadInspectorPanel()
+      break
+    }
+    case 'artsource': {
+      const art = panelArtifacts[Number(v.slice(4))]
+      if (!art) throw Error('产物不可用')
+      if (art.runId) {
+        history = await api('history', { run: art.runId })
+        workflow = history.workflowId
+        nodeId = art.nodeId || ''
+        openFlowSession()
+      } else {
+        const i = s.messages.findIndex((m) => m.artifact?.id === art.id)
+        const el = i >= 0 ? feed.querySelector('[data-message="' + i + '"]') : null
+        if (el) { layout.classList.remove('rightOff'); flash(el); el.scrollIntoView({ block: 'center', behavior: 'smooth' }) }
+        else toast('来源消息已不在当前记录中')
+      }
       break
     }
     case 'copysessionid':
@@ -3231,6 +3219,8 @@ document.onclick = async (e) => {
         revisions.delete(v)
         panelMemory.delete(v)
         changeSelections.delete(v)
+        panelViewMemory.delete(v)
+        for (const key of panelScrollMemory.keys()) if (key.startsWith(v + '::')) panelScrollMemory.delete(key)
       })
       break
     }
@@ -3558,9 +3548,11 @@ document.onclick = async (e) => {
     }
     case 'log': {
       const c = s.children.find((x) => x.id === v)
+      const dur = insDuration(c)
       show(
         childName(c),
-        '<p>' + esc(c.title) + '</p><p>' + esc(childInfo(c)) +
+        '<p>' + esc(c.title) + '</p><p class="hint">' + esc(childInfo(c)) +
+          (dur ? ' · 运行 ' + esc(dur) : '') + (c.runId ? ' · 运行 ' + esc(c.runId.slice(0, 8)) : '') +
           '</p><pre class="output" data-log="' +
           esc(c.id) +
           '">' +
@@ -3660,25 +3652,7 @@ document.onclick = async (e) => {
       setTimeout(() => URL.revokeObjectURL(link.href), 500)
       break
     }
-    case 'artifacts':
-      show(
-        '产物与变更',
-        s.messages
-          .map((x, i) =>
-            x.lines
-              ? nav('expand', 'file-diff', x.file, i)
-              : x.artifact
-                ? nav(
-                    'download',
-                    x.artifact.uri && x.artifact.content == null ? 'copy' : 'download',
-                    x.artifact.meta?.name || x.artifact.type,
-                    i,
-                  )
-                : '',
-          )
-          .join('') || '<p>当前会话没有产物。</p>',
-      )
-      break
+    // 'artifacts' 动作现在直达检查器产物页（见 case 'panel' 合并分支）。
     case 'workspacepick':
       folderPicker(b)
       break

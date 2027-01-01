@@ -1986,21 +1986,6 @@ select {
 .plan-card li {
   margin: 4px 0;
 }
-.inspector-tabs {
-  display: flex;
-  gap: 2px;
-  margin-left: 8px;
-}
-.inspector-tabs button {
-  font-size: 11px;
-  padding: 3px 6px;
-  border-radius: 6px;
-  color: var(--muted);
-}
-.inspector-tabs button.active {
-  background: var(--soft);
-  color: var(--violet);
-}
 .file-list {
   display: grid;
   gap: 3px;
@@ -2498,14 +2483,10 @@ button.danger:hover { background: #da383814 }
 
 /* Only the inspector owns the per-session permission switch. */
 #inspector > .bar { padding: 0 17px; min-height: 52px; font-size: 14px }
-.permission-line { display: flex; gap: 8px; align-items: center; padding: 9px 15px 8px 18px; font-size: 13px }
-.permission-line > svg { color: var(--muted); width: 16px }
 .permission-picker { padding: 5px 9px; border-radius: 7px; font-size: 13px; background: var(--bg); border: 1px solid var(--rule); color: var(--ink) }
 .permission-picker:hover, .permission-picker[aria-expanded=true] { background: var(--soft) }
 .permission-picker svg { height: 13px; width: 13px }
-.draft-permission-note { margin: 0 18px 16px; color: var(--muted); font-size: 12px }
-.inspector-tabs { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 2px; margin: 0; padding: 2px 12px 9px; border-bottom: 1px solid var(--rule) }
-.inspector-tabs button { font-size: 12px; padding: 6px 1px; white-space: nowrap }
+.draft-permission-note { margin: 10px 0 0; color: var(--muted); font-size: 12px }
 #inspector > .panel-content { flex: 1; min-height: 0; overflow: auto; padding: 14px }
 #inspector > .panel-content:has(.terminal-output) { display: flex; flex-direction: column }
 .panel-content .terminal-output { flex: 1; min-height: 130px; margin-block: 8px }
@@ -2549,7 +2530,7 @@ button.danger:hover { background: #da383814 }
   .settings-nav .brand { display: none }
   #actions .model-btn { max-width: 43% }
 }
-:root[data-theme="dark"] :is(.nav,.workspace-label,.nav svg,.toolbar-btn,.menu-item[aria-checked=true] .menu-copy > span,.settings-nav > button.active,.inspector-tabs button.active) { color: var(--ink) }
+:root[data-theme="dark"] :is(.nav,.workspace-label,.nav svg,.toolbar-btn,.menu-item[aria-checked=true] .menu-copy > span,.settings-nav > button.active) { color: var(--ink) }
 :root[data-theme="dark"] :is(.selected,.menu-check) { color: #c3baff !important }
 :root[data-theme="dark"] :is(.art,.tag,.output,.approval,.diffhead,.code,.card,.directory-card,.status,.chip,.toolbar-btn:hover) { background: var(--bg); color: var(--ink); border-color: var(--rule) }
 :root[data-theme="dark"] .tool-body .cmd { background: var(--inline-code-bg); }
@@ -3050,16 +3031,6 @@ button.danger:hover { background: #da383814 }
 .draft-view #box { padding: 14px 13px 11px; border-radius: 18px }
 .draft-view #draft-welcome { gap: 12px; margin-bottom: 25px }
 #inspector .section h3 { font-size: 14px }
-#inspector .overview-block { padding: 16px 18px }
-#inspector .overview-block h3 { min-height: 26px; gap: 7px }
-#inspector .overview-block h3 > svg { color: var(--muted) }
-#inspector .overview-block .empty-note { margin: 4px 0 0 24px; font-size: 12px; color: var(--sub) }
-#inspector .overview-block .empty-action {
-  padding: 4px 6px; gap: 4px; color: var(--muted); font-size: 12px; font-weight: 400;
-}
-#inspector .overview-block .empty-action svg { width: 14px; height: 14px }
-#inspector .overview-block .empty-action:hover { background: var(--soft); color: var(--ink) }
-#inspector .overview-block .pct { color: var(--muted) }
 #inspector .panel-content { overscroll-behavior: contain; scrollbar-width: thin }
 #inspector .file-list { grid-template-columns: minmax(0,1fr) }
 #inspector .file-list .row { min-width: 0 }
@@ -3319,37 +3290,176 @@ button.att-body:hover, .msg-att:hover { background: var(--soft) }
 /* hidden 属性优先，避免全局 input 规则暴露隐藏文件选择器 */
 [hidden] { display: none !important; }
 
-/* ── 会话检查器重构：轻量导航+分组概览 ── */
-.inspector-nav { display:flex; align-items:center; gap:2px; padding:6px 8px; border-bottom:1px solid var(--rule); }
-.inspector-nav .grow { flex:1; }
-.ins-tab { background:none; border:none; border-bottom:2px solid transparent; border-radius:0; padding:6px 8px; color:var(--muted); font-size:12.5px; }
-.ins-tab:hover { color:var(--ink); background:none; }
-.ins-tab.active { color:var(--ink); border-bottom-color:var(--accent); background:none; font-weight:600; }
-.overview { padding:4px 0; }
-.ov-group { padding:10px 12px; border-bottom:1px solid var(--rule); }
-.ov-group:last-child { border-bottom:none; }
-.ov-group h3 { display:flex; align-items:center; gap:6px; margin:0 0 8px; font-size:12px; color:var(--muted); font-weight:600; }
-.ov-group h3 .grow { flex:1; }
-.ov-row { display:flex; align-items:center; gap:8px; padding:4px 0; font-size:12.5px; }
-.ov-row .grow { flex:1; min-width:0; }
-.ov-row small { color:var(--muted); font-size:11px; }
-.ov-ico { display:inline-flex; color:var(--muted); }
-.ov-ico svg, .ov-row svg { width:14px; height:14px; }
-.ov-act { opacity:0; }
-.ov-row:hover .ov-act { opacity:1; }
-.ov-branch { cursor:pointer; border-radius:4px; }
-.ov-branch:hover { background:var(--surface-2); }
-.dot { width:7px; height:7px; border-radius:50%; background:var(--muted); flex:none; }
-.dot.ok { background:var(--ok); }
-.dot.err { background:#e5534b; }
-.dot.idle { background:var(--muted); opacity:.5; }
-.ov-group .permission-line { border:none; padding:0; margin:0; }
-.ov-group .track { margin:4px 0 8px; }
-.ov-group .step { padding:3px 0; }
-.ov-group .empty-note { margin:2px 0; }
+/* ── 会话检查器：导航行（五页 + 收起同排，轻量下划线）─────────────────────
+   分组靠留白 + 细分隔线；无嵌套卡片；统一 14px 图标 / 12-13px 字体层级。 */
+.inspector-nav {
+  display: flex; align-items: stretch; gap: 0; flex: none;
+  padding: 0 6px 0 10px; min-height: 46px;
+  border-bottom: 1px solid var(--rule);
+  position: sticky; top: 0; background: var(--surface); z-index: 2;
+}
+.inspector-tab {
+  flex: 1 1 auto; min-width: 0; justify-content: center;
+  background: none; border-radius: 0; padding: 0 4px;
+  border-bottom: 2px solid transparent; margin-bottom: -1px;
+  color: var(--muted); font-size: 12.5px; white-space: nowrap;
+}
+.inspector-tab:hover { color: var(--ink); background: none }
+.inspector-tab.active { color: var(--ink); border-bottom-color: var(--accent); font-weight: 600 }
+.inspector-collapse { flex: none; align-self: center; margin-left: 2px }
+.overview-scroll { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin }
+#inspector .ins-draft { border-bottom: 0 }
+#inspector .ins-draft .ins-group { padding-inline: 0 }
 
-/* 高级分支创建表单 */
-.form-grid { display:flex; flex-direction:column; gap:10px; }
-.form-grid label { display:flex; flex-direction:column; gap:4px; font-size:12.5px; color:var(--muted); }
-.form-grid label.check { flex-direction:row; align-items:center; gap:6px; }
-.form-grid input, .form-grid select, .form-grid textarea { padding:6px 8px; border:1px solid var(--rule); border-radius:6px; background:var(--surface); color:var(--ink); font:inherit; }
+/* 分组：标题行 12px 灰、正文 13px；组间仅一条细线 */
+.ins-group { padding: 13px 16px 14px; border-bottom: 1px solid var(--rule) }
+.ins-group:last-child { border-bottom: 0 }
+.ins-head { display: flex; align-items: center; gap: 7px; min-height: 22px; margin-bottom: 7px }
+.ins-head > svg { width: 14px; height: 14px; color: var(--muted); stroke-width: 1.8 }
+.ins-head h3 { font-size: 12px; font-weight: 600; color: var(--muted); letter-spacing: .02em }
+.ins-head .icon { padding: 3px }
+.ins-head .icon svg { width: 14px; height: 14px }
+.ins-count { font-size: 11px; color: var(--sub); white-space: nowrap }
+.ins-note { font-size: 12px; color: var(--muted); line-height: 1.55; margin: 2px 0 0 }
+.ins-scope { color: var(--sub); white-space: nowrap }
+.ins-permission .ins-head { margin-bottom: 4px }
+.ins-permission .permission-picker { padding: 3px 8px; font-size: 12.5px; border-radius: 6px }
+.ins-empty { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--sub); margin: 2px 0; line-height: 1.6 }
+.ins-link { padding: 2px 5px; font-size: 12px; color: var(--violet); gap: 4px; border-radius: 5px }
+.ins-link svg { width: 13px; height: 13px }
+.ins-link:hover { background: var(--soft) }
+.ins-subhead { font-size: 11px; color: var(--sub); margin: 8px 0 3px }
+.ins-subhead:first-of-type { margin-top: 0 }
+
+/* 行：图标 + 主文 + 次级信息；普通操作悬停显示、键盘聚焦也可见 */
+.ins-row { display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; padding: 4px 2px; font-size: 12.5px; text-align: left }
+.ins-row > svg { width: 14px; height: 14px; color: var(--muted); flex: none }
+.ins-row small { color: var(--sub); font-size: 11px; flex: none; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.ins-line { justify-content: flex-start; border-radius: 6px }
+.ins-line:hover { background: var(--bg) }
+.ins-hover { opacity: 0; flex: none }
+.ins-row:hover .ins-hover, .ins-row:focus-within .ins-hover,
+.childrow:hover .ins-hover, .childrow:focus-within .ins-hover,
+.file-row-wrap:hover .file-actions, .file-row-wrap:focus-within .file-actions { opacity: 1 }
+@media (hover: none) { .ins-hover, .file-actions { opacity: 1 } }
+.ins-connector .env-dot { margin-inline: 1px }
+
+/* 计划组：完成数/当前步骤/进度 一条细轨 */
+.ins-meta { display: flex; gap: 8px; font-size: 11.5px; color: var(--muted); margin-bottom: 5px }
+.ins-track { height: 3px; margin: 0 0 8px; border-radius: 2px }
+.ins-track span { border-radius: 2px }
+.ins-current { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--violet); margin: 0 0 4px; min-width: 0 }
+.ins-current svg { width: 13px; height: 13px; animation: wyrm-spin 1.6s linear infinite }
+.ins-group .step { margin: 8px 0; font-size: 12.5px; gap: 9px }
+.ins-group .step svg { width: 15px; height: 15px }
+.ins-group .step:not(:last-child):after { left: 7px; top: 19px }
+.ins-approval { margin: 0 0 9px; padding: 9px 11px; border-radius: 8px; font-size: 12.5px }
+.ins-approval p { font-size: 11.5px; margin: 3px 0 7px }
+
+/* Agent 组：分支行两行排版（名称 / 状态·环境·Worktree·时长） */
+.ins-agent { padding: 0; gap: 2px }
+.ins-agent-main { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; padding: 5px 4px; border-radius: 6px; text-align: left; justify-content: flex-start }
+.ins-agent-main > svg { width: 14px; height: 14px; color: var(--muted); flex: none }
+.ins-agent-main .grow { font-size: 12.5px }
+.ins-agent-main small { display: block; font-size: 11px; color: var(--sub); max-width: 46% }
+.ins-agent-main.running > svg { color: var(--violet) }
+.ins-agent-main.failed .grow { color: #c04545 }
+.ins-plus, .ins-minus { font-style: normal; font-size: 11.5px; font-family: ui-monospace, Consolas, monospace }
+.ins-plus { color: var(--ok) }
+.ins-minus { color: #c04545 }
+
+/* 子代理行：边框卡片 → 轻量两行 */
+.ins-group .child { border: 0; padding: 4px 2px; margin-top: 2px; border-radius: 6px; align-items: center }
+.ins-group .child:hover { background: var(--bg) }
+.child-copy { flex: 1; min-width: 0; display: block }
+.child-copy > span { display: block; font-size: 12.5px }
+.child-copy small { display: block; font-size: 11px; color: var(--sub); line-height: 1.5 }
+.ins-group .child.in_progress .child-copy > span { color: var(--violet) }
+.ins-group .child.failed .child-copy > span { color: #c04545 }
+.ins-group .childrow .usage { font-size: 10px }
+.ins-group .childgroup { margin-top: 9px; font-size: 11.5px }
+
+/* 通知条（环境离线 / 面板错误 / 冲突提示）：细边框浅底，非大色块 */
+.ins-notice {
+  display: flex; align-items: flex-start; gap: 8px; padding: 8px 10px;
+  border: 1px solid var(--rule); border-radius: 8px; background: var(--bg);
+  font-size: 12px; line-height: 1.5;
+}
+.ins-notice > svg { width: 14px; height: 14px; flex: none; margin-top: 2px; color: var(--muted) }
+.ins-notice b { font-weight: 550; font-size: 12px }
+.ins-notice p { color: var(--muted); font-size: 11.5px; margin: 1px 0 0; overflow-wrap: anywhere }
+.ins-notice .icon { flex: none; align-self: center }
+.ins-notice.warn { border-color: color-mix(in srgb, #d99a2b 40%, var(--rule)); background: color-mix(in srgb, #d99a2b 7%, var(--surface)) }
+.ins-notice.warn > svg { color: #b07a1d }
+
+/* 文件页：面包屑路径栏 + 类型图标 + 悬停操作 */
+.file-pathbar { display: flex; align-items: center; gap: 4px; padding: 2px 0 7px; border-bottom: 1px solid var(--rule); margin-bottom: 4px; min-width: 0 }
+.file-crumbs { display: flex; align-items: center; gap: 1px; flex: 1; min-width: 0; overflow: hidden; font-size: 12px }
+.file-crumbs i { font-style: normal; color: var(--sub); flex: none }
+.ins-crumb { padding: 2px 4px; font-size: 12px; color: var(--muted); border-radius: 4px; gap: 4px; white-space: nowrap; flex: none }
+.ins-crumb svg { width: 13px; height: 13px }
+.ins-crumb:hover { color: var(--ink) }
+.ins-crumb.active { color: var(--ink); font-weight: 550 }
+.file-row-wrap { display: flex; align-items: center; min-width: 0; border-bottom: 1px solid var(--rule) }
+.file-row-wrap:last-of-type { border-bottom: 0 }
+.file-row-wrap .file-row { border-bottom: 0; flex: 1; min-width: 0; padding: 6px 2px; font-size: 12.5px; border-radius: 5px }
+.file-row-wrap .file-row > svg { width: 14px; height: 14px; color: var(--muted) }
+.file-actions { display: flex; gap: 0; opacity: 0; flex: none }
+.file-actions .icon { padding: 4px }
+
+/* 产物页：分类分组 + 来源行 */
+.ins-artifacts .art { margin: 8px 0 2px; border-radius: 8px }
+.ins-artifact-src { display: flex; align-items: center; gap: 6px; padding: 0 2px 6px }
+.ins-artifact-src small { color: var(--sub); font-size: 11px; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+
+/* 变更页：范围行 + 下划线式范围切换（替换胶囊底） */
+.changes-scope { display: flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--muted); padding: 0 2px 8px; min-width: 0 }
+.changes-scope svg { width: 13px; height: 13px; flex: none }
+.changes-scope small { color: var(--sub); font-family: ui-monospace, Consolas, monospace; font-size: 10.5px }
+.panel-content .changes-tabs { background: none; border: 0; border-bottom: 1px solid var(--rule); border-radius: 0; padding: 0; gap: 0 }
+.panel-content .changes-tabs button { border-radius: 0; border-bottom: 2px solid transparent; margin-bottom: -1px; padding: 5px 6px; font-size: 12px }
+.panel-content .changes-tabs button[aria-pressed=true] { background: none; box-shadow: none; color: var(--ink); border-bottom-color: var(--accent); font-weight: 600 }
+
+/* 终端页：标签行 + 环境/目录元信息 + 最大化 */
+.terminal-tab { display: inline-flex; align-items: center; flex: none; border-bottom: 2px solid transparent; margin-bottom: -1px }
+.terminal-tab > button:first-child { font-size: 12px; padding: 4px 4px 4px 7px; border-radius: 5px 0 0 5px; color: var(--muted) }
+.terminal-tab > .icon { padding: 4px 5px 4px 1px; border-radius: 0 5px 5px 0; opacity: 0 }
+.terminal-tab:hover > .icon, .terminal-tab:focus-within > .icon { opacity: 1 }
+.terminal-tab.active { border-bottom-color: var(--accent) }
+.terminal-tab.active > button:first-child { color: var(--ink); font-weight: 550; background: none }
+.panel-content .terminal-bar { border-bottom: 1px solid var(--rule); padding-bottom: 0; margin-bottom: 6px }
+.terminal-meta { display: flex; align-items: center; gap: 12px; font-size: 11px; color: var(--muted); padding: 0 2px 4px; min-width: 0 }
+.terminal-meta span { display: inline-flex; align-items: center; gap: 5px; min-width: 0 }
+.terminal-meta svg { width: 12px; height: 12px; flex: none }
+.terminal-meta span:last-child { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.terminal-keys { align-items: center }
+.terminal-keys .icon { margin-left: auto }
+/* 最大化：检查器扩为宽栏（保留会话可见），再次点击还原 */
+#layout.terminal-max { grid-template-columns: var(--nav-width) minmax(0, 1fr) min(62vw, 860px) }
+#layout.terminal-max.leftOff { grid-template-columns: 0 minmax(0, 1fr) min(62vw, 860px) }
+#layout.terminal-max .terminal-output { min-height: 50vh }
+@media (max-width: 920px) {
+  #layout.terminal-max, #layout.terminal-max.leftOff { grid-template-columns: minmax(0, 1fr) }
+  #layout.terminal-max #inspector { width: 100vw }
+  .inspector-tab { font-size: 12px; padding-inline: 2px }
+}
+
+/* 高级分支创建对话框：分组区块，细线分隔，无嵌套卡片 */
+#modal:has(.branch-advanced) { width: min(520px, 94vw) }
+.branch-advanced > label:first-child { margin-top: 0 }
+.branch-block { padding: 12px 0 4px; border-top: 1px solid var(--rule); margin-top: 12px }
+.branch-block h4 { display: flex; align-items: center; gap: 7px; font-size: 12px; font-weight: 600; color: var(--muted); margin: 0 0 4px }
+.branch-block h4 svg { width: 14px; height: 14px }
+.branch-block h4 small { font-weight: 400; color: var(--sub) }
+.branch-block label { margin: 9px 0 4px; font-size: 12.5px }
+.branch-block .hint { font-size: 11.5px; margin: 5px 0 6px }
+.branch-check { display: flex !important; align-items: center; gap: 8px; font-size: 12.5px; cursor: pointer }
+.branch-check input[type=checkbox] { width: 15px; height: 15px; margin: 0; accent-color: var(--accent); display: inline-block }
+.branch-advanced .ins-notice { margin-top: 12px }
+
+/* 深色主题：新增组件全部走变量，仅补两处硬色 */
+:root[data-theme="dark"] .ins-notice.warn { background: color-mix(in srgb, #d99a2b 13%, var(--surface)) }
+:root[data-theme="dark"] .ins-notice.warn > svg { color: #e5b566 }
+:root[data-theme="dark"] :is(.inspector-tab.active, .terminal-tab.active > button:first-child) { color: var(--ink) }
+:root[data-theme="dark"] .ins-plus { color: #78e2ac }
+:root[data-theme="dark"] .ins-minus { color: #ff9da8 }

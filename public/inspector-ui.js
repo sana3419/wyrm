@@ -4,30 +4,32 @@
 // 视觉规范：分组靠留白 + 细分隔线；统一图标尺寸/字体层级；普通操作悬停显示。
 let panelScrollMemory = new Map() // sessionId::panel → 滚动位置（切页/切会话保持）
 const panelViewMemory = new Map() // sessionId → { filePath, filePreview, fileItems }（文件页浏览位置）
-let overviewSummary = null, overviewSummaryKey = ''
+let overviewSummary = null, overviewSummaryKey = '', overviewSummaryOwner = ''
 let terminalMax = false
 const inspectorPanelKey = () => id + '::' + panelMode
 
 // 切页/重绘保持滚动位置：重绘前 capture，重绘后 restore。
 function capturePanelScroll() {
-  const box = $('#inspector .panel-content') || $('#inspector')
-  if (box && mode === 'chat') panelScrollMemory.set(inspectorPanelKey(), box.scrollTop)
+  if (mode !== 'chat') return
+  const box = $('#inspector .panel-content') || $('#inspector .overview-scroll')
+  if (box) panelScrollMemory.set(inspectorPanelKey(), box.scrollTop)
 }
 function restorePanelScroll() {
-  const box = $('#inspector .panel-content') || $('#inspector')
+  const box = $('#inspector .panel-content') || $('#inspector .overview-scroll')
   const top = panelScrollMemory.get(inspectorPanelKey())
   if (box && top) box.scrollTop = top
 }
-// 文件页浏览位置随会话保存（panelMemory 同款语义）。
+// 文件页浏览位置随会话保存（panelMemory 同款语义）；scope 变化即失效。
 function stashFileView(owner) {
   if (!owner || owner === 'draft') return
-  panelViewMemory.set(owner, { filePath, filePreview, fileItems })
+  panelViewMemory.set(owner, { filePath, filePreview, fileItems, scope: fileScope() })
 }
 function restoreFileView(owner) {
   const view = panelViewMemory.get(owner)
-  filePath = view?.filePath || ''
-  filePreview = view?.filePreview || null
-  fileItems = view?.fileItems || null
+  const usable = view && view.scope === fileScope()
+  filePath = usable ? view.filePath : ''
+  filePreview = usable ? view.filePreview : null
+  fileItems = usable ? view.fileItems : null
 }
 
 // ── 导航行：五页 + 收起按钮同排，当前页轻量下划线 ─────────────────────────
@@ -55,7 +57,10 @@ function insGroup(title, glyph, body, actions = '') {
 function insPermissionGroup() {
   const effective = sessionConfig()
   const envId = draftEnvId()
-  const scope = envId === 'local' ? '工作区' : 'Host · ' + envName(envId)
+  // 完全访问越过工作区边界（Host 权限）；其余模式约束在工作区内。
+  const scope = effective.mode === 'full'
+    ? 'Host · ' + envName(envId)
+    : '工作区 · ' + envName(envId)
   return '<section class="ins-group ins-permission"><header class="ins-head">' +
     icon({ ask: 'shield-check', read: 'eye', plan: 'list-checks', full: 'shield-off' }[effective.mode] || 'shield-check') +
     '<h3>权限</h3><span class="grow"></span>' +
@@ -161,12 +166,14 @@ const branchStatusNames = { running: '运行中', queued: '排队中', waiting_a
 
 function insAgentGroup() {
   const children = s.children || []
-  const branches = s.parent ? [] : data.sessions.filter((x) => x.parent && !x.deletedAt && !x.archivedAt && rootOf(x) === s.id)
+  // 主会话看自己委派的分支；分支会话看同根的兄弟分支（不含自己）。
+  const root = s.parent ? rootOf(s) : s.id
+  const branches = data.sessions.filter((x) => x.parent && !x.deletedAt && !x.archivedAt && x.id !== s.id && rootOf(x) === root)
   const running = children.filter((c) => c.status === 'in_progress').length + branches.filter((x) => data.busy.includes(x.id)).length
   const head = (running ? '<span class="ins-count">' + running + ' 运行中</span>' : '') +
-    (s.model || !s.parent ? ib('review', 'plus', '启动子代理') : '')
+    (s.parent ? '' : ib('review', 'plus', '启动子代理'))
   if (!children.length && !branches.length)
-    return insGroup('Agent', 'bot', '<p class="ins-empty">暂无子代理或分支' + btn('review', icon('plus') + '启动', 'ins-link') + '</p>')
+    return insGroup('Agent', 'bot', '<p class="ins-empty">暂无子代理或分支' + (s.parent ? '' : btn('review', icon('plus') + '启动', 'ins-link')) + '</p>')
   const branchRows = branches.map((x) => {
     const status = data.busy.includes(x.id) ? 'running' : x.failed ? 'failed' : x.stopped ? 'cancelled' : (x.messages?.length ? 'completed' : 'created')
     const dur = insDuration(x)
@@ -199,7 +206,10 @@ function insArtifactGroup() {
 
 function insChangesGroup() {
   const key = workspaceKey(envIdOf(s), s.cwd) + '::' + (s.worktree?.baseCommit || '')
-  if (overviewSummaryKey !== key) { overviewSummaryKey = key; overviewSummary = null; void loadOverviewSummary(key) }
+  if (overviewSummaryKey !== key || overviewSummaryOwner !== id) {
+    overviewSummaryKey = key; overviewSummaryOwner = id; overviewSummary = null
+    void loadOverviewSummary(key)
+  }
   const sum = overviewSummary
   if (!sum || (!sum.files && !sum.added && !sum.removed)) return '<div class="ins-changes-slot"></div>'
   const label = sum.branch || project(s.cwd).name
@@ -213,6 +223,8 @@ function insChangesGroup() {
 
 async function loadOverviewSummary(key) {
   const owner = id
+  // 环境未连接时不自动拉起连接（离线仍可看历史）；摘要留空即隐藏。
+  if (!envReady(envIdOf(s))) return
   try {
     let sum = null
     if (s.worktree?.path === s.cwd && s.worktree?.baseCommit) {
@@ -222,7 +234,7 @@ async function loadOverviewSummary(key) {
       const r = await api('git_changes', { id: owner, scope: 'uncommitted', listOnly: true })
       sum = { files: r.total || 0, added: 0, removed: 0, branch: gitInfo.current }
     }
-    if (owner !== id || overviewSummaryKey !== key) return
+    if (owner !== id || overviewSummaryKey !== key || overviewSummaryOwner !== owner) return
     overviewSummary = sum
     const box = $('#inspector .ins-changes-slot')
     if (box) { box.outerHTML = insChangesGroup(); localIcons($('#inspector')) }
@@ -241,7 +253,13 @@ function fileIcon(name) {
   return 'file'
 }
 function fileCrumbs(dir) {
-  const parts = String(dir || '').split('/').filter(Boolean)
+  const raw = String(dir || '')
+  if (raw.startsWith('/')) {
+    // 完全访问模式可浏览工作区外的绝对路径：整条作为一个不可点的根显示。
+    return '<div class="file-crumbs ellipsis"><span class="ins-crumb active ellipsis" title="' + esc(raw) + '">' +
+      icon('folder') + esc(raw) + '</span></div>'
+  }
+  const parts = raw.split('/').filter(Boolean)
   let acc = ''
   return '<div class="file-crumbs ellipsis">' +
     btn('filecrumb', icon('folder') + '根目录', 'ins-crumb' + (parts.length ? '' : ' active'), '', '返回会话目录') +
@@ -322,7 +340,7 @@ function terminalPanelHtml(tabs, active) {
       ? '<pre class="terminal-output" data-terminal="' + esc(terminalId) + '">' + esc(terminalBuffers.get(terminalId)?.text || '') + '</pre>' +
         '<div class="terminal-keys">' +
         ['Ctrl+C', 'Ctrl+D', 'Tab', '↑', '↓'].map((key) => btn('terminalkey', key, 'outline tiny', key)).join('') +
-        ib('terminalretry', 'rotate-cw', '输出中断时重新读取', terminalId, 'tiny') +
+        ib('terminalretry', 'rotate-cw', '重新读取输出；终端已结束时新建', terminalId, 'tiny') +
         '</div>' +
         '<div class="terminal-input"><span>$</span><input id="terminalInput" autocomplete="off" spellcheck="false" placeholder="输入命令，Enter 执行"' + (offline ? ' disabled' : '') + '></div>'
       : '<p class="ins-empty">打开一个交互终端。终端由你直接控制，模型不会自动读取输出。</p>')

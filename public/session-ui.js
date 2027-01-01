@@ -245,11 +245,14 @@ function folderPicker(anchor) {
   ], anchor, 'workspace-menu')
 }
 function branchChoices(sessionId) {
+  const item = data.sessions.find((x) => x.id === sessionId)
+  const running = data.busy.includes(sessionId)
+  const shared = running ? '共享目录 · 源会话运行中，注意写入冲突' : '共享当前目录'
   return [
-    { label: '空白分支', detail: '在当前目录开始新对话', icon: 'square-pen', action: 'forksession', sessionId, value: 'blank' },
-    { label: '继承完整对话', detail: '保留当前消息和工具记录', icon: 'git-fork', action: 'forksession', sessionId, value: 'full' },
+    { label: '空白分支', detail: shared + ' · 开始新对话', icon: 'square-pen', action: 'forksession', sessionId, value: 'blank' },
+    { label: '继承完整对话', detail: shared + ' · 保留消息记录', icon: 'git-fork', action: 'forksession', sessionId, value: 'full' },
     { divider: true },
-    { label: '高级创建…', detail: '独立Worktree/未提交继承/环境/权限', icon: 'settings-2', action: 'advbranch', sessionId, value: sessionId },
+    { label: '高级创建…', detail: item?.worktree || gitInfo.current ? '独立Worktree/代码起点/环境/权限' : '目录/上下文/环境/权限', icon: 'settings-2', action: 'advbranch', sessionId, value: sessionId },
   ]
 }
 function sessionMenu(sessionId, anchor) {

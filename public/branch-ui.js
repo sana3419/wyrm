@@ -30,18 +30,18 @@ function branchAdvancedDialog(sessionId) {
     '<div class="branch-block"><h4>' + icon('folder-git-2') + '工作目录</h4>' +
     sel('workspace', [
       ['shared', '共享当前目录' + (data.busy.includes(sessionId) ? '（有 Agent 运行中）' : '')],
-      ...(isGit() ? [['worktree', '独立 Worktree（推荐）'], ...(worktrees.length ? [['existing-worktree', '使用已有 Worktree']] : [])] : []),
+      ...(isGit ? [['worktree', '独立 Worktree（推荐）'], ...(worktrees.length ? [['existing-worktree', '使用已有 Worktree']] : [])] : []),
       ['directory', '其他目录…'],
     ]) +
     '<p class="hint" data-branch-when="workspace:shared">与当前会话共用同一目录；两边同时写入可能互相覆盖。</p>' +
-    (isGit() ? '' : '<p class="hint">当前目录不是 Git 仓库，无法使用 Worktree 隔离；可用「其他目录」分开工作。</p>') +
+    (isGit ? '' : '<p class="hint">当前目录不是 Git 仓库，无法使用 Worktree 隔离；可用「其他目录」分开工作。</p>') +
     '<div data-branch-when="workspace:existing-worktree" hidden>' +
     sel('worktreePath', worktrees.map((p) => [p, p])) + '</div>' +
     '<div data-branch-when="workspace:directory" hidden>' +
     '<input name="dirPath" placeholder="目标环境中的绝对路径或 ~ 开头" value="">' +
     '<p class="hint">目录须已存在于目标运行环境。</p></div></div>'
 
-  const gitBlock = isGit()
+  const gitBlock = isGit
     ? '<div class="branch-block" data-branch-git hidden><h4>' + icon('git-branch') + '代码起点 <small>仅独立 Worktree</small></h4>' +
       sel('base', [['HEAD', '当前 HEAD'], ['dirty', 'HEAD + 未提交修改'], ['ref', '指定分支或提交…']]) +
       '<div data-branch-when="base:ref" hidden>' +

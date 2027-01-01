@@ -2815,7 +2815,13 @@ http
           (!req.headers.origin || req.headers.origin === 'http://' + host),
         '仅允许本机同源请求',
       )
-      if (req.method === 'GET' && Object.hasOwn(assets, req.url)) {
+      // 静态伺服：资产表 + 请求时动态发现 public 下新增 js/css（无需重启）。
+      const staticFile = Object.hasOwn(assets, req.url)
+        ? assets[req.url]
+        : /^\/[A-Za-z0-9_-]+\.(js|css)$/.test(req.url) && fs.existsSync(path.join(root, 'public', req.url.slice(1)))
+          ? 'public' + req.url
+          : null
+      if (req.method === 'GET' && staticFile) {
         if (req.url.endsWith('.svg')) res.setHeader('Cache-Control', 'private, max-age=3600')
         res.writeHead(200, {
           'Content-Type':
@@ -2827,7 +2833,7 @@ http
                   ? 'text/css'
                   : 'text/javascript') + '; charset=utf-8',
         })
-        return res.end(fs.readFileSync(path.join(root, assets[req.url])))
+        return res.end(fs.readFileSync(path.join(root, staticFile)))
       }
       if (req.method === 'GET' && req.url === '/events') {
         res.writeHead(200, { 'Content-Type': 'text/event-stream', Connection: 'keep-alive' })

@@ -359,11 +359,16 @@ async function loadChanges(box) {
   const params = { id: owner, scope, commit }
   const button = (key, value, label, cls = '') => '<button type="button" class="' + cls +
     '" data-change="' + key + '" data-value="' + esc(value) + '">' + label + '</button>'
-  const ranges = [['uncommitted', '未提交'], ...(base ? [['session', '本会话']] : []), ['commit', '指定提交']]
+  // 范围识别：工作区未提交 / 会话（Worktree 起点以来）/ 指定提交；顶部标明当前目录身份。
+  const ranges = [['uncommitted', '工作区'], ...(base ? [['session', s.worktree?.path === s.cwd ? 'Worktree 成果' : '本会话']] : []), ['commit', '指定提交']]
+  const scopeNote = s.worktree?.path === s.cwd
+    ? icon('git-branch') + '<span class="ellipsis">Worktree · ' + esc(s.worktree.branch || '') + '</span><small>起点 ' + esc(String(base).slice(0, 8)) + '</small>'
+    : icon('folder') + '<span class="ellipsis">' + esc(project(s.cwd).name) + '</span>' + (gitInfo.current ? '<small>' + esc(gitInfo.current) + '</small>' : '')
   box.innerHTML = '<div class="changes-tools"><div class="changes-tabs">' +
     ranges.map(([key, title]) => '<button type="button" data-change="scope" data-value="' + key +
       '" aria-pressed="' + (scope === key) + '">' + title + '</button>').join('') +
     '</div><button class="icon" data-change="refresh" type="button" title="刷新变更" aria-label="刷新变更">' + icon('refresh-cw') + '</button></div>' +
+    '<div class="changes-scope">' + scopeNote + '</div>' +
     (scope === 'commit' ? '<div class="commit-query"><input aria-label="提交哈希" placeholder="输入提交哈希" value="' +
       esc(commit) + '">' + button('commit', '', '查看') + (commit ? button('recent', '', '最近') : '') + '</div>' : '') +
     '<div class="change-results"><p class="hint">正在读取变更…</p></div>'
