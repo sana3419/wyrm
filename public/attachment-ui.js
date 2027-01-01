@@ -72,6 +72,29 @@ function attPendingIds() {
   for (const list of attPendingLists()) for (const x of list || []) if (x && x.id) ids.add(x.id)
   return [...ids]
 }
+// 除某个列表对象外，其他待发送位置仍持有的附件 id（清空会话时判断预填列表附件是否别处也在用）。
+function attPendingIdsExceptList(exceptList) {
+  const ids = new Set()
+  for (const list of attPendingLists()) {
+    if (list === exceptList) continue
+    for (const x of list || []) if (x && x.id) ids.add(x.id)
+  }
+  return ids
+}
+// 排除指定会话（如即将永久删除的会话）的待发送/编辑暂存后，其余位置仍持有的附件 id。
+function attPendingIdsExcluding(exceptSessionIds = []) {
+  const skip = new Set(exceptSessionIds)
+  const ids = new Set()
+  for (const [sid, list] of attPending) if (!skip.has(sid)) for (const x of list || []) if (x && x.id) ids.add(x.id)
+  if (Array.isArray(draft?.attachments)) for (const x of draft.attachments) if (x && x.id) ids.add(x.id)
+  try {
+    const stored = JSON.parse(localStorage.wyrmDraft || 'null')
+    if (Array.isArray(stored?.attachments)) for (const x of stored.attachments) if (x && x.id) ids.add(x.id)
+  } catch {}
+  if (typeof draftStash === 'function') for (const d of draftStash()) for (const x of d?.attachments || []) if (x && x.id) ids.add(x.id)
+  if (typeof revisions !== 'undefined') for (const [sid, edit] of revisions) if (!skip.has(sid)) for (const x of edit?.previousAttachments || []) if (x && x.id) ids.add(x.id)
+  return [...ids]
+}
 // probe：正在移除/回收的条目。除同 id 外，还要认「尚未拿到 id 的同内容上传中条目」——
 // 服务端按 hash+name+source 去重，它们可能绑定到同一个 id，保守视为仍在引用。
 function attSamePendingContent(x, probe) {

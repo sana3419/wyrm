@@ -18,3 +18,8 @@ function wyrmWithinBase(p, base, winPaths) {
 function wyrmJoinDir(base, name, winPaths) {
   return winPaths ? String(base).replace(/[\\/]+$/, '') + '\\' + name : (base === '/' ? '' : base) + '/' + name
 }
+function wyrmRelativePath(cwd, base, winPaths) {
+  // 相对基目录的子路径：只按目标平台语义剥离前导分隔符（POSIX 下反斜杠是文件名字符）。
+  const rest = String(cwd).slice(String(base).length)
+  return rest.replace(winPaths ? /^[\\/]+/ : /^\/+/, '')
+}

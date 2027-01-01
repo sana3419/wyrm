@@ -1440,7 +1440,7 @@ function releaseSessionResources(s) {
   terminals.closeSession(s.id)
   for (const a of approvals.values()) if (a.view.session === s.id) a.finish(false)
 }
-function purgeConversations(selected, handling = 'promote') {
+function purgeConversations(selected, handling = 'promote', keepIds = null) {
   check(['promote', 'delete'].includes(handling), '请选择分支处理方式')
   const targets = new Set(selected)
   const roots = new Set(selected.filter((item) => !item.parent).map((item) => item.id))
@@ -1455,13 +1455,13 @@ function purgeConversations(selected, handling = 'promote') {
   }
   for (const item of targets) {
     releaseSessionResources(item)
-    purgeSessionData(item)
+    purgeSessionData(item, keepIds)
     void runHooks(hooksConfig, 'session_end', { sessionId: item.id }).catch((e) => console.error('结束钩子失败', e.message))
   }
   changed('session_purged', selected.length === 1 ? selected[0].id : undefined)
   return { purged: targets.size, branches: branches.length, branchHandling: handling }
 }
-function purgeSessionData(s) {
+function purgeSessionData(s, keepIds = null) {
   const others = sessions.filter((x) => x.id !== s.id)
   if (s.worktree?.creatorSessionId === s.id) {
     const linked = others.filter((x) => x.worktree?.path === s.worktree.path)
@@ -1475,7 +1475,7 @@ function purgeSessionData(s) {
   releaseHistory(home, s.messages, others)
   // 删除会话时同步清掉其编辑中快照，避免残留 pendingEdits 误保引用或阻止回收。
   if (state.pendingEdits) delete state.pendingEdits[s.id]
-  releaseSessionAttachments(home, s, others, state.pendingEdits)
+  releaseSessionAttachments(home, s, others, state.pendingEdits, keepIds)
   const shared = new Set(others.flatMap((x) => [
     ...(x.runs || []).map((r) => r.id ?? r), x.lastRun?.id,
     ...(x.messages || []).map((m) => m.runId || m.artifact?.meta?.runId),
@@ -1615,7 +1615,8 @@ function restoreEdit(s, edit, reason) {
   s.messages = prefix.concat(edit.messages)
   try {
     // 前缀与恢复的原消息附件仍被 s.messages 引用，removeAttachment 会判 stillReferenced 不误删。
-    releaseMessageAttachments(home, discarded, sessions, state.pendingEdits, edit.keepAttachments ? new Set(edit.keepAttachments) : null)
+    // 本次重发尝试新上传的附件不传 keepIds：失败/中止后它们应可回收（客户端待发送列表已清）。
+    releaseMessageAttachments(home, discarded, sessions, state.pendingEdits)
   } catch (error) {
     console.error('回收重发消息附件失败:', error.message)
   }
@@ -2640,7 +2641,7 @@ async function action(p) {
       return { deleted: true, permanent: false }
     case 'delete_session':
       check(real && p.permanent === true, '请明确确认永久删除')
-      purgeConversations([real], p.branchHandling)
+      purgeConversations([real], p.branchHandling, clientKeepAttachments(p))
       return { deleted: true, permanent: true }
     case 'restore_session':
       check(real?.deletedAt, '会话不在回收站')
@@ -2650,13 +2651,13 @@ async function action(p) {
       return { restored: true }
     case 'purge_session': {
       check(real && (real.deletedAt || p.permanent === true), '请明确确认永久删除')
-      const result = purgeConversations([real], p.branchHandling)
+      const result = purgeConversations([real], p.branchHandling, clientKeepAttachments(p))
       return { ...result, purged: true }
     }
     case 'empty_trash': {
       check(p.permanent === true, '请明确确认清空回收站')
       // Never extend empty-trash to a conversation outside the trash.
-      return purgeConversations(sessions.filter((item) => item.deletedAt), 'promote')
+      return purgeConversations(sessions.filter((item) => item.deletedAt), 'promote', clientKeepAttachments(p))
     }
     case 'clear_session':
       check(real && !real.deletedAt, '会话不存在')

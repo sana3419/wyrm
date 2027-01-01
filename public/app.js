@@ -144,6 +144,7 @@ const REQUIRED_ACTIONS = [
   'attachment_add', 'attachment_list', 'attachment_read', 'attachment_remove',
 ]
 let compatWarned = false, recoveryShown = false, modelsRefreshSeq = 0, providersRefreshSeq = 0, snapshotSeq = 0, stateReloadSeq = 0
+const restoreAutoSeq = new Map() // providerId → 最近一次恢复自动识别序号
 // 已提交永久删除的会话 id：删除请求在途/刚完成时 SSE 可能先触发切走，禁止把其输入写回 drafts。
 const purgedSessions = new Set()
 function checkServerCompat(payload) {
@@ -314,6 +315,20 @@ function resetDraftFolder(cwd, envId) {
 }
 function startDraft(cwd, fresh = false, envId = null, { keepBrowse = false } = {}) {
   const preserveBrowse = keepBrowse && browsing()
+  // 新建草稿前先暂存当前草稿（含仅附件草稿）：暂存写入失败（如配额不足）时在改动任何
+  // 界面状态之前中止并保留当前草稿，避免丢失未发送内容。
+  let droppedStash = []
+  if (fresh) {
+    const prev = draft || loadDraft()
+    if (prev?.text?.trim() || prev?.attachments?.length) {
+      const stashed = stashDraft(prev)
+      if (stashed === null) {
+        toast('本地存储空间不足，未能暂存当前草稿；已保留当前草稿')
+        return false
+      }
+      droppedStash = stashed
+    }
+  }
   closeMenu()
   closeContextPopover()
   if (!draft && id) panelMemory.set(id, panelMode)
@@ -327,21 +342,7 @@ function startDraft(cwd, fresh = false, envId = null, { keepBrowse = false } = {
   saveDraft()
   // Explicit "new session" always starts blank; the previous unsent draft is
   // stashed for recovery. Startup/switch restore the saved draft instead.
-  let droppedStash = []
-  if (fresh) {
-    const prev = draft || loadDraft()
-    // 有文本或仅有附件都暂存，供「恢复未发送草稿」找回，不丢弃用户已添加的附件。
-    if (prev?.text?.trim() || prev?.attachments?.length) {
-      const stashed = stashDraft(prev)
-      if (stashed === null) {
-        // 暂存写入失败（如 localStorage 配额不足）：保留当前草稿，不新建，避免丢失未发送内容。
-        toast('本地存储空间不足，未能暂存当前草稿；已保留当前草稿')
-        return false
-      }
-      droppedStash = stashed
-    }
-    draft = newDraft()
-  } else draft = loadDraft()
+  draft = fresh ? newDraft() : loadDraft()
   input.value = draft.text || ''
   if (envId && envId !== draft.environment) {
     // 显式换环境：切到该环境的默认目录（或 home），并清掉环境相关缓存。
@@ -3387,7 +3388,9 @@ document.onclick = async (e) => {
         let keepAttachments = typeof attPendingIds === 'function' ? attPendingIds() : []
         if (clearedEdit) {
           const keepSet = new Set((clearedEdit.previousAttachments || []).map((x) => x.id).filter(Boolean))
-          const drop = new Set((attPending.get(v) || []).map((x) => x.id).filter((id) => id && !keepSet.has(id)))
+          // 仅当该 id 不在恢复列表、也不在其他待发送位置（草稿/暂存/其他会话）时才剔除。
+          const otherRefs = typeof attPendingIdsExceptList === 'function' ? attPendingIdsExceptList(attPending.get(v)) : new Set()
+          const drop = new Set((attPending.get(v) || []).map((x) => x.id).filter((id) => id && !keepSet.has(id) && !otherRefs.has(id)))
           keepAttachments = keepAttachments.filter((id) => !drop.has(id))
         }
         await api('clear_session', { id: v, keepAttachments })
@@ -3430,7 +3433,8 @@ document.onclick = async (e) => {
       show('永久清空回收站？', '<p>将永久删除回收站中的会话及独占记录。保留在外的分支将成为独立主会话。此操作无法撤销。</p>', '永久清空', async () => {
         const trashed = data.sessions.filter((x) => x.deletedAt).map((x) => x.id)
         for (const tid of trashed) purgedSessions.add(tid)
-        try { await api('empty_trash', { permanent: true }) } catch (error) {
+        const keepAttachments = typeof attPendingIdsExcluding === 'function' ? attPendingIdsExcluding(trashed) : []
+        try { await api('empty_trash', { permanent: true, keepAttachments }) } catch (error) {
           for (const tid of trashed) purgedSessions.delete(tid)
           throw error
         }
@@ -3460,7 +3464,8 @@ document.onclick = async (e) => {
         // 一并删除分支时，被连带删除的分支会话也要清理待发送/编辑暂存的附件。
         const purged = [v, ...(values.branchHandling === 'delete' ? data.sessions.filter((x) => x.id !== v && rootOf(x) === v).map((x) => x.id) : [])]
         for (const pid of purged) purgedSessions.add(pid)
-        try { await api('purge_session', { id: v, permanent: true, branchHandling: values.branchHandling || 'promote' }) } catch (error) {
+        const keepAttachments = typeof attPendingIdsExcluding === 'function' ? attPendingIdsExcluding(purged) : []
+        try { await api('purge_session', { id: v, permanent: true, branchHandling: values.branchHandling || 'promote', keepAttachments }) } catch (error) {
           for (const pid of purged) purgedSessions.delete(pid)
           throw error
         }
@@ -4287,10 +4292,12 @@ document.onclick = async (e) => {
       if (!pid || !mid) break
       // 用后端返回的最新供应商视图重填草稿：旧 data.providers 里的能力值已过期，
       // 用它重填会把刚恢复的能力又显示回错误值。
-      const pseq = ++providersRefreshSeq
+      // 按供应商串行序号：同一供应商连续恢复时只采纳最后一次发起的响应
+      // （本操作会触发整包快照，不能用 providersRefreshSeq，否则自身响应会被误判过期）。
+      const rseq = (restoreAutoSeq.get(pid) || 0) + 1
+      restoreAutoSeq.set(pid, rseq)
       const updated = await api('model_restore_auto', { providerId: pid, modelId: mid })
-      // 期间有更新的恢复/整包刷新：丢弃较旧响应，避免旧供应商快照覆盖新状态。
-      if (pseq !== providersRefreshSeq) break
+      if (restoreAutoSeq.get(pid) !== rseq) break
       const idx = (data.providers || []).findIndex((x) => x.id === pid)
       if (updated && idx >= 0) data.providers[idx] = updated
       const provider = updated || (idx >= 0 ? data.providers[idx] : null)

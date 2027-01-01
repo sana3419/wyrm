@@ -144,11 +144,12 @@ export function releaseMessageAttachments(home, messages, sessions, pendingEdits
   for (const id of ids) if (!keepIds || !keepIds.has(id)) removeAttachment(home, id, sessions, pendingEdits, keepIds)
 }
 // 会话删除时回收其独占附件对象（元数据保留与否由调用方决定）。
-export function releaseSessionAttachments(home, session, sessions, pendingEdits = null) {
+export function releaseSessionAttachments(home, session, sessions, pendingEdits = null, keepIds = null) {
   const ids = new Set([...(session.attachments || []), ...(session.messages || []).flatMap((m) => m.attachments || [])])
   for (const id of ids) {
+    if (keepIds && keepIds.has(id)) continue
     const others = attachmentRefs(sessions.filter((s) => s.id !== session.id), id, pendingEdits)
-    if (!others.length) removeAttachment(home, id, [], pendingEdits)
+    if (!others.length) removeAttachment(home, id, [], pendingEdits, keepIds)
   }
 }
 
