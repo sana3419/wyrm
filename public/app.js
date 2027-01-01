@@ -144,6 +144,8 @@ const REQUIRED_ACTIONS = [
   'attachment_add', 'attachment_list', 'attachment_read', 'attachment_remove',
 ]
 let compatWarned = false, recoveryShown = false, modelsRefreshSeq = 0, providersRefreshSeq = 0, snapshotSeq = 0, stateReloadSeq = 0
+// 已提交永久删除的会话 id：删除请求在途/刚完成时 SSE 可能先触发切走，禁止把其输入写回 drafts。
+const purgedSessions = new Set()
 function checkServerCompat(payload) {
   if (!payload) return
   if (!recoveryShown && payload.recoveryNotice) {
@@ -315,7 +317,7 @@ function startDraft(cwd, fresh = false, envId = null, { keepBrowse = false } = {
   panelMode = 'overview'
   layout.classList.remove('draftInspector')
 
-  if (!draft) drafts.set(id, input.value)
+  if (!draft && !purgedSessions.has(id)) drafts.set(id, input.value)
   saveDraft()
   // Explicit "new session" always starts blank; the previous unsent draft is
   // stashed for recovery. Startup/switch restore the saved draft instead.
@@ -375,7 +377,7 @@ function adoptSession(next, { keepBrowse = false } = {}) {
   closeMenu()
   closeContextPopover()
   if (draft) saveDraft()
-  else if (data.sessions.some((x) => x.id === id)) drafts.set(id, input.value)
+  else if (!purgedSessions.has(id)) drafts.set(id, input.value)
   draft = null
   if (drafts.size > 100) {
     // 不淘汰正在进入的目标会话或当前会话；drafts.set 不刷新旧键顺序，命中跳过时向后找次旧键。
@@ -3340,11 +3342,14 @@ document.onclick = async (e) => {
         if (id === v && clearedEdit) input.value = clearedEdit.previous
         revisions.delete(v)
         drafts.delete(v)
-        // 清空后原编辑预填列表失效：恢复进入编辑前的待发送附件，并释放预填列表。
-        const clearedPending = attPending.get(v)
-        if (clearedEdit?.previousAttachments?.length) attPending.set(v, clearedEdit.previousAttachments)
-        else attPending.delete(v)
-        if (clearedPending) attReleaseEntries(clearedPending)
+        // 仅编辑中清空才需要处理预填列表：恢复进入编辑前的待发送附件并释放预填列表。
+        // 非编辑态的输入框待发送附件（attPending）保留，清空对话不影响尚未发送的附件。
+        if (clearedEdit) {
+          const clearedPending = attPending.get(v)
+          if (clearedEdit.previousAttachments?.length) attPending.set(v, clearedEdit.previousAttachments)
+          else attPending.delete(v)
+          if (clearedPending) attReleaseEntries(clearedPending)
+        }
         closeMenu()
         render()
       })
@@ -3372,6 +3377,7 @@ document.onclick = async (e) => {
     case 'emptytrash':
       show('永久清空回收站？', '<p>将永久删除回收站中的会话及独占记录。保留在外的分支将成为独立主会话。此操作无法撤销。</p>', '永久清空', async () => {
         const trashed = data.sessions.filter((x) => x.deletedAt).map((x) => x.id)
+        for (const tid of trashed) purgedSessions.add(tid)
         await api('empty_trash', { permanent: true })
         for (const tid of trashed) {
           // 先移出编辑态再释放：revisions.previousAttachments 计入引用，留在 Map 里会互相判为仍被引用。
@@ -3382,6 +3388,7 @@ document.onclick = async (e) => {
           if (pending) attReleaseEntries(pending)
           if (edit?.previousAttachments?.length) attReleaseEntries(edit.previousAttachments)
         }
+        for (const tid of trashed) purgedSessions.delete(tid)
         toast('回收站已清空')
       })
       break
@@ -3398,6 +3405,7 @@ document.onclick = async (e) => {
           : ''), '永久删除', async (values) => {
         // 一并删除分支时，被连带删除的分支会话也要清理待发送/编辑暂存的附件。
         const purged = [v, ...(values.branchHandling === 'delete' ? data.sessions.filter((x) => x.id !== v && rootOf(x) === v).map((x) => x.id) : [])]
+        for (const pid of purged) purgedSessions.add(pid)
         await api('purge_session', { id: v, permanent: true, branchHandling: values.branchHandling || 'promote' })
         for (const pid of purged) {
           drafts.delete(pid)
@@ -3409,6 +3417,7 @@ document.onclick = async (e) => {
           if (purgedPending) attReleaseEntries(purgedPending)
           if (purgedEdit?.previousAttachments?.length) attReleaseEntries(purgedEdit.previousAttachments)
         }
+        for (const pid of purged) purgedSessions.delete(pid)
         panelMemory.delete(v)
         changeSelections.delete(v)
         panelViewMemory.delete(v)
