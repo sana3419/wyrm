@@ -193,16 +193,16 @@ export function resolveModelCapabilities(saved, gatewayMeta = {}, { modelsDev = 
   const nextSources = {}
   for (const f of CAP_FIELDS) {
     if (sources[f] === 'user') { nextSources[f] = 'user'; continue }
+    // legacy（旧配置来源不明）保留原始值，不被自动覆盖；可经恢复自动重置。
     const isLegacy = sources[f] === 'legacy' || (!saved.capabilitySources && saved[f] != null)
-    const tiers = [['gateway', gw[f]], ['catalog', catalog[f]], ['library', lib[f]], ['models.dev', dev[f]]]
+    if (isLegacy) { nextSources[f] = 'legacy'; continue }
+    const tiers = [['gateway', gw[f]], ['catalog', catalog[f]], ['models.dev', dev[f]], ['library', lib[f]]]
     let val, src
     for (const [sname, v] of tiers) if (v != null) { val = v; src = sname; break }
-    if (isLegacy && val == null) { nextSources[f] = 'legacy'; continue } // 保留旧值，标 legacy
     if (val != null) {
-      nextSources[f] = isLegacy && sources[f] === 'legacy' && gw[f] == null ? 'legacy' : src
-      if (isLegacy && sources[f] === 'legacy' && gw[f] == null) { continue } // legacy 不被自动覆盖
+      nextSources[f] = src
       if (JSON.stringify(out[f]) !== JSON.stringify(val)) { out[f] = val; changed.push(f) }
-    } else if (sources[f] && sources[f] !== 'user') {
+    } else if (sources[f]) {
       nextSources[f] = sources[f]
     }
   }

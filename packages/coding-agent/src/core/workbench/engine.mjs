@@ -273,7 +273,9 @@ export async function engine(home, workflows, registry) {
         if (entry.capabilitySources[f] === 'gateway' && entry[f] != null) declared[f] = entry[f]
       if (entry.provider) declared.provider = entry.provider
       if (entry.upstreamModel) declared.upstreamModel = entry.upstreamModel
-      models.set(modelId, resolveModelCapabilities(entry, declared).model)
+      const resolved = resolveModelCapabilities(entry, declared).model
+      resolved.declared = { ...(oldModels.get(modelId)?.declared || {}), ...declared }
+      models.set(modelId, resolved)
     }
     cfg.providers[id] = {
       ...old, name: String(input.name || '').trim() || id, baseUrl, api,
@@ -302,8 +304,14 @@ export async function engine(home, workflows, registry) {
     const dev = await loadModelsDev(home).catch(() => null)
     const mappingChanged = []
     p.models = (p.models || []).map((m) => {
-      const r = resolveModelCapabilities(m, byId.get(m.id) || {}, { modelsDev: dev })
+      const gw = byId.get(m.id) || {}
+      const r = resolveModelCapabilities(m, gw, { modelsDev: dev })
       if (r.mappingChanged) mappingChanged.push({ id: m.id, from: m.upstreamModel, to: r.model.upstreamModel })
+      const decl = {}
+      for (const f of ['name', 'contextWindow', 'maxTokens', 'reasoning', 'input', 'thinkingLevelMap']) if (gw[f] != null) decl[f] = gw[f]
+      if (gw.provider) decl.provider = gw.provider
+      if (gw.upstreamModel) decl.upstreamModel = gw.upstreamModel
+      r.model.declared = { ...(m.declared || {}), ...decl }
       return r.model
     })
     await commitProviders(previous, cfg, id)

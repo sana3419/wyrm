@@ -2274,6 +2274,12 @@ function syncLog() {
   if (child.status !== 'in_progress') modal.querySelector('[data-a=stop]')?.remove()
 }
 function patch({ type, sessionId, payload: p }) {
+  if (type === 'providers_updated' && p?.mappingChanged?.length) {
+    const lines = p.mappingChanged.map((c) => (c.id || '') + ': ' + (c.from || '?') + ' → ' + (c.to || '?')).join('\n')
+    show('模型映射已更新', '<p>以下模型的上游映射发生变化，能力已重新识别：</p><pre class="output">' + esc(lines) + '</pre>', '知道了', null)
+    fetch('/state').then((r) => r.json()).then((j) => { if (j.payload?.providers) { data.providers = j.payload.providers; data.models = j.payload.models; if (modal.open && settingsCategory === 'models') renderSettingsPanel() } })
+    return
+  }
   const target = data?.sessions.find((x) => x.id === sessionId)
   // 环境连接/部署状态增量：无 sessionId，先于会话守卫处理。
   if (type === 'environments_updated') {
@@ -4205,14 +4211,16 @@ document.onclick = async (e) => {
       break
     }
     case 'testprovider': {
-      const form = Object.fromEntries(new FormData(modal.querySelector('form')))
-      const saved = settingsEditingProvider !== '__new__' && (data.providers || []).find((p) => p.id === settingsEditingProvider)
-      const model = providerDraftModels[0]?.id || ''
+      const formEl = modal.querySelector('form')
+      const form = formEl ? Object.fromEntries(new FormData(formEl)) : {}
+      const pid = v || settingsEditingProvider
+      const saved = (data.providers || []).find((p) => p.id === pid)
+      const model = providerDraftModels[0]?.id || saved?.models?.[0]?.id || ''
       const result = await api('provider_test', {
-        ...(saved ? { id: saved.id } : { id: null }),
-        baseUrl: form.providerUrl,
-        api: form.providerApi,
-        key: form.providerKey,
+        id: saved?.id || null,
+        baseUrl: form.providerUrl || saved?.baseUrl,
+        api: form.providerApi || saved?.api,
+        key: form.providerKey || undefined,
         headers: form.providerHeaders || undefined,
         model,
       })

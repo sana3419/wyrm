@@ -192,7 +192,7 @@ function openMenu(items, anchor, kind = '') {
       rows[(next + rows.length) % rows.length]?.focus()
     }
     if (!nested) panel.onscroll = clearSub
-    document.body.append(panel)
+    ;(modal.open ? modal : document.body).append(panel)
     localIcons(panel)
     placeMenu(panel, owner, nested)
     if (panel.classList.contains('stacked')) placeMenu(panel, owner, nested)

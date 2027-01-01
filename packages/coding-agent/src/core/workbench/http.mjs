@@ -37,7 +37,7 @@ import { withFileHistory, prepareRewind, releaseHistory, restoreFiles } from '..
 import { resolveSessionOptions, validateSessionPatch, permissionModes } from './session-options.mjs'
 import { probeMcp } from './mcp-probe.mjs'
 import { TerminalManager } from './terminal.mjs'
-import { deriveWorktree, branchOutcome, checkApplyConflicts, applyOutcome, clampPermission, withRepoLock } from './branches.mjs'
+import { deriveWorktree, branchOutcome, checkApplyConflicts, applyOutcome, clampPermission, withRepoLock, snapshotTree } from './branches.mjs'
 import { addAttachment, listAttachments, getAttachment, readAttachment, removeAttachment, materializeAttachment, releaseSessionAttachments, buildAttachmentContent } from './attachments.mjs'
 import { EnvironmentManager } from '../env/bridge-manager.mjs'
 import { readEnvironments, getEnvironment, addEnvironment, updateEnvironment, removeEnvironment, touchEnvironment, LOCAL_ENV_ID } from '../env/environments.mjs'
@@ -649,7 +649,8 @@ async function setupWorktree(s, requestedBranch) {
     throw Error('创建 worktree 失败：' + String(e.stderr || e.message).slice(0, 500))
   }
   s.cwd = dir
-  s.worktree = { root, path: dir, branch, baseCommit, creatorSessionId: s.id, createdAt: Date.now(), environmentId: envIdOf(s) }
+  const baseTree = await snapshotTree(provider, dir).catch(() => null)
+  s.worktree = { root, path: dir, branch, baseCommit, baseTree, creatorSessionId: s.id, createdAt: Date.now(), environmentId: envIdOf(s) }
   if (!projects.some((p) => p.cwd === dir && envIdOf(p) === envIdOf(s))) projects.push({ name: paths.basename(dir), cwd: dir, environmentId: envIdOf(s), parentRoot: root, worktree: true })
   ensureWorkspace(home, envIdOf(s), dir, paths.basename(dir))
   return s.worktree
@@ -931,7 +932,7 @@ async function createSessionBranchUnified(source, opts = {}) {
     wsPrep = { cwd: path, worktree: undefined }
   }
   const branch = createConversationBranch(source, mode, opts.title)
-  branch.task = { status: opts.start && opts.task ? 'running' : 'created', createdAt: Date.now() }
+  branch.task = { status: opts.start && opts.task ? 'running' : 'created', task: opts.task || null, createdAt: Date.now() }
   branch.environmentId = envId
   branch.preferences = { ...branch.preferences, permissionMode: perm }
   if (opts.model && opts.model !== 'inherit') branch.model = opts.model
@@ -1357,7 +1358,7 @@ const GLOBAL_ACTIONS = new Set([
   'transfer_file',
   'attachment_add', 'attachment_list', 'attachment_read', 'attachment_remove', 'attachment_materialize',
   'list_branches', 'inspect_branch', 'wait_branch', 'stop_branch',
-  'settings_get', 'workspace_settings_get', 'session_settings_get',
+  'settings_get', 'workspace_settings_get', 'session_settings_get', 'model_restore_auto',
 ])
 // The capability contract the frontend checks against. Every name here must
 // have a case in action(); unknown names are rejected before any state change.
@@ -1369,7 +1370,7 @@ const SERVER_ACTIONS = new Set([
   'session_settings', 'pin', 'archive', 'delete_session', 'trash_session', 'restore_session', 'purge_session', 'clear_session',
   'move_session', 'history', 'start_child', 'prompt', 'plan', 'rename', 'fork', 'edit_message', 'fork_at', 'model', 'run', 'resume',
   'session_environment',
-  'download_file', 'upload_file', 'transfer_file',
+  'download_file', 'upload_file', 'transfer_file', 'model_restore_auto',
   'create_branch_advanced', 'branch_diff', 'check_conflicts', 'apply_branch',
   'attachment_add', 'attachment_list', 'attachment_read', 'attachment_remove', 'attachment_materialize',
   'settings_get',
@@ -1855,6 +1856,7 @@ async function action(p) {
       check(target?.worktree, '该会话没有独立工作目录')
       const provider = await providerFor(target)
       const dest = sessions.find((x) => x.id === (p.targetSessionId || s.id))
+      check(envIdOf(target) === envIdOf(dest), '跨环境成果整合暂未支持：来源与目标须在同一运行环境（避免操作错误机器）。')
       return await checkApplyConflicts(provider, target.worktree, dest.cwd, gitRaw)
     }
     case 'apply_branch': {
@@ -1862,7 +1864,9 @@ async function action(p) {
       check(target?.worktree, '该会话没有独立工作目录')
       const provider = await providerFor(target)
       const dest = sessions.find((x) => x.id === (p.targetSessionId || s.id))
-      check(!jobs.has(dest.id) && !runQueue.get(dest.id)?.length, '目标会话正在运行，不能整合成果')
+      check(envIdOf(target) === envIdOf(dest), '跨环境成果整合暂未支持：来源与目标须在同一运行环境（避免操作错误机器）。')
+      const callerId = p.id || s.id
+      check((!jobs.has(dest.id) && !runQueue.get(dest.id)?.length) || dest.id === callerId, '目标会话正在运行，不能整合成果')
       return await applyOutcome(provider, target.worktree, dest.cwd, gitRaw, { overwrite: p.overwrite === true })
     }
     case 'create_worktree':

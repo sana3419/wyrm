@@ -166,11 +166,12 @@ function settingsCategoryContent() {
       settingsRow('默认推理力度', settingsSelect('defaultThinking', st.defaultThinking || 'medium', defaultThinkingOptions(), 'autosave')) +
       '<div class="row prov-head"><span class="grow">供应商</span>' + btn('addprovider', icon('plus') + '添加', 'outline tiny') + '</div>' +
       (data.providers || []).map((p) => {
-        const identified = p.models.every((m) => m.contextWindow != null)
+        const identified = p.models.every((m) => m.contextWindow != null && m.maxTokens != null && Array.isArray(m.input))
+        const changed = p.models.some((m) => m.mappingChanged)
         return '<details class="provider-block"' + (providerExpanded === p.id ? ' open' : '') + ' data-provider="' + esc(p.id) + '"><summary><span class="grow"><b>' + esc(p.name) + '</b><small>' + esc(p.api) + ' · ' + p.models.length + ' 个模型</small></span>' +
           ib('providermore', 'ellipsis', '更多操作', p.id) + '</summary>' +
           '<div class="prov-models">' + p.models.map((m) => '<div class="prov-model-row" data-a="editmodel" data-v="' + esc(m.id) + '" data-provider="' + esc(p.id) + '"><b>' + esc(m.id) + '</b><span class="grow ellipsis">' + esc(m.name && m.name !== m.id ? m.name : '') + '</span><small>' + (m.contextWindow ? Math.round(m.contextWindow / 1000) + 'K' : '○') + '</small>' + (Array.isArray(m.input) && m.input.includes('image') ? icon('image', 'mini-ico') : '') + (m.reasoning ? icon('brain', 'mini-ico') : '') + '</div>').join('') +
-          '<p class="hint">' + (identified ? '✓ 模型能力已自动识别' : '◐ 部分模型待识别') + '</p></div></details>'
+          '<p class="hint">' + (changed ? '⚠ 模型映射已变化，能力已重新识别' : identified ? '✓ 模型能力已自动识别' : '◐ 部分模型待识别') + '</p></div></details>'
       }).join('') +
       (!data.providers?.length ? '<p class="hint">尚未配置供应商。添加后可选择多个模型。</p>' : '')
   }

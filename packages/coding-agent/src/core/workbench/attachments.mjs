@@ -121,8 +121,10 @@ export function buildAttachmentContent(home, ids, { maxTextBytes = 64 * 1024, mo
     if (!meta) continue
     if (isImage(meta.mimeType)) {
       if (modelSupportsImage) {
-        const { data } = readAttachment(home, id, { maxBytes: 8 * 1024 * 1024 })
-        images.push({ type: 'image', data, mimeType: meta.mimeType })
+        // 读取完整对象（不截断二进制），交由模型侧按限制缩放/重编码；超限无法处理时明确提示。
+        const { data, truncated } = readAttachment(home, id, { maxBytes: meta.size })
+        if (truncated) notes.push(`[附件 ${meta.name} 过大，未注入图像内容]`)
+        else images.push({ type: 'image', data, mimeType: meta.mimeType })
       } else notes.push(`[附件 ${meta.name} 为图片，当前模型不支持视觉，未注入图像内容]`)
     } else if (isTextual(meta.mimeType, meta.name)) {
       const { data, truncated } = readAttachment(home, id, { maxBytes: maxTextBytes })

@@ -112,13 +112,19 @@ function parseDiffStats(ns, names) {
     if (st === 'R' || st === 'C') { files.push(parts[i + 2]); i += 2 }
     else { files.push(parts[i + 1]); i += 1 }
   }
-  return { files: files.filter(Boolean), added, removed }
+  const deleted = []
+  const pp = names.split('\0').filter(Boolean)
+  for (let i = 0; i < pp.length; i++) { const st = pp[i][0]; if (st === 'D') deleted.push(pp[i + 1]); if (st === 'R' || st === 'C') i += 2; else i += 1 }
+  return { files: files.filter(Boolean), added, removed, deleted: deleted.filter(Boolean) }
 }
 // 成果 patch = C(当前快照) − B(初始基线)，含未跟踪/删除/重命名/二进制。
 async function outcomePatch(provider, worktree, git) {
+  const exists = await provider.fs.stat(worktree.path).then(() => true, () => false)
+  if (!exists) { const e = Error('分支工作目录不存在或已移走，无法计算成果。'); e.code = 'WORKTREE_MISSING'; throw e }
   if (isTree(worktree.baseTree)) {
     const cur = await snapshotTree(provider, worktree.path)
-    if (!cur || cur === worktree.baseTree) return { patch: '', files: [], added: 0, removed: 0 }
+    if (!cur) { const e = Error('Git 快照失败，无法确认成果（不视为无修改）。'); e.code = 'SNAPSHOT_FAILED'; throw e }
+    if (cur === worktree.baseTree) return { patch: '', files: [], added: 0, removed: 0, deleted: [] }
     const patch = await git(provider, worktree.path, ['diff', worktree.baseTree, cur, '--binary'])
     const ns = await git(provider, worktree.path, ['diff', worktree.baseTree, cur, '--numstat'])
     const names = await git(provider, worktree.path, ['diff', worktree.baseTree, cur, '--name-status', '-z'])
@@ -131,7 +137,7 @@ async function outcomePatch(provider, worktree, git) {
   const files = status.split('\0').filter(Boolean).map((r) => r.slice(3)).filter(Boolean)
   let added = 0, removed = 0
   for (const line of ns.split('\n').filter(Boolean)) { const [a, d] = line.split('\t'); added += parseInt(a) || 0; removed += parseInt(d) || 0 }
-  return { patch, files, added, removed }
+  return { patch, files, added, removed, deleted: [] }
 }
 
 export async function branchOutcome(provider, worktree, git) {
@@ -163,10 +169,11 @@ export async function applyOutcome(provider, worktree, targetCwd, git, { overwri
   try {
     await git(provider, targetCwd, ['apply', '--binary', '--whitespace=nowarn', ...(overwrite ? ['--3way'] : []), tmp])
   } finally { await provider.fs.remove(tmp, { recursive: false }).catch(() => {}) }
+  const deletedSet = new Set(outcome.deleted || [])
   const verified = []
   for (const f of outcome.files) {
     const st = await provider.fs.stat(provider.paths.join(targetCwd, f)).catch(() => null)
-    if (st) verified.push(f)
+    if (deletedSet.has(f) ? !st : st) verified.push(f)
   }
   return { applied: true, files: verified, expected: outcome.files }
 }
