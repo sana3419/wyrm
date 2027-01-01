@@ -47,14 +47,20 @@ export async function runCode(provider, opts, ctx = {}) {
   if (checked.language === 'python') {
     if (checked.scriptPath) return exec(provider, checked.interpreter, [checked.scriptPath], workdir, stdin, opts.timeoutMs, ctx, null)
     file = paths.join(tmpDir, tmpName + '.py')
-    await provider.fs.write(file, pyWrapper(opts.code || ''), { mode: 'create', mkdirp: true })
     cleanup = file
+    await provider.fs.write(file, pyWrapper(opts.code || ''), { mode: 'create', mkdirp: true }).catch(async (error) => {
+      await provider.fs.remove(file, { recursive: false }).catch(() => {})
+      throw error
+    })
     args = [file]
   } else if (checked.language === 'javascript') {
     if (checked.scriptPath) return exec(provider, checked.interpreter, [checked.scriptPath], workdir, stdin, opts.timeoutMs, ctx, null)
     file = paths.join(tmpDir, tmpName + '.mjs')
-    await provider.fs.write(file, jsWrapper(opts.code || ''), { mode: 'create', mkdirp: true })
     cleanup = file
+    await provider.fs.write(file, jsWrapper(opts.code || ''), { mode: 'create', mkdirp: true }).catch(async (error) => {
+      await provider.fs.remove(file, { recursive: false }).catch(() => {})
+      throw error
+    })
     args = [file]
   } else if (checked.language === 'shell') {
     // 结构化 argv；用户输入经 stdin，不拼接进命令。
@@ -64,8 +70,11 @@ export async function runCode(provider, opts, ctx = {}) {
       return exec(provider, argvFile, argvArgs, workdir, stdin, opts.timeoutMs, ctx, null)
     }
     file = paths.join(tmpDir, tmpName + '.sh')
-    await provider.fs.write(file, opts.code || '', { mode: 'create', mkdirp: true })
     cleanup = file
+    await provider.fs.write(file, opts.code || '', { mode: 'create', mkdirp: true }).catch(async (error) => {
+      await provider.fs.remove(file, { recursive: false }).catch(() => {})
+      throw error
+    })
     args = [file]
   } else {
     throw envError('EINVAL', '不支持的语言: ' + checked.language)

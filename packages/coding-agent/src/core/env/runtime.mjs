@@ -251,7 +251,7 @@ async function findMissingDependencies(provider, { language, cwd, interpreter, e
     }
     return missing
   }
-  if (language !== 'python' || !manifestFile) return []
+  if (language !== 'python' || !manifestFile || !/requirements(?:\.lock|\.txt)$/.test(manifestFile)) return []
   const text = (await provider.fs.readText(manifestFile)).text
   const names = requirementNames(text)
   if (!names.length || !interpreter) return names
@@ -356,12 +356,14 @@ export function createRuntimeManager({ home, environments }) {
     if (spec.lockHash && spec.lockHash !== lockHash) throw envError('EHASH', 'lockHash 与声明文件不一致')
     const current = await readCurrent(provider, spec.envKey)
     const entry = current ? state.entries[current] : null
-    const environmentDir = entry?.environmentId === spec.environmentId && entry?.envKey === spec.envKey ? entry.environmentDir : null
+    const activeEntry = entry?.environmentId === spec.environmentId && entry?.envKey === spec.envKey && entry?.language === spec.language ? entry : null
+    const environmentDir = activeEntry?.environmentDir || null
     const missingDependencies = detected.available
-      ? await findMissingDependencies(provider, { language: spec.language, cwd, interpreter: detected.interpreter, environmentDir, manifestFile, lockFile })
+      ? await findMissingDependencies(provider, { language: spec.language, cwd, interpreter: activeEntry?.interpreter || detected.interpreter, environmentDir, manifestFile, lockFile })
       : []
     return {
       ...spec, interpreter: detected.interpreter || spec.interpreter, requestedInterpreter: detected.requestedInterpreter,
+      activeInterpreter: activeEntry?.interpreter || null,
       manifestHash, lockHash, available: detected.available, version: detected.version,
       missingDependencies, environmentDir, projectRoot: cwd, manifestFile, lockFile,
       readOnly: true, installPolicy: spec.installPolicy,
@@ -387,20 +389,18 @@ export function createRuntimeManager({ home, environments }) {
         save()
         return publicEntry(existing)
       }
+      const orphan = await provider.fs.stat(finalDir).catch(() => null)
+      if (orphan) {
+        await assertOwned(provider, finalDir, { cacheKey: key, envKey: spec.envKey })
+        await provider.fs.remove(finalDir, { recursive: true })
+      }
       const staging = provider.paths.join(paths.envRoot, '.tmp-' + key + '-' + crypto.randomBytes(4).toString('hex'))
       await provider.fs.mkdir(staging, { recursive: true })
       await provider.fs.write(provider.paths.join(staging, MARKER), markerText(key), { mode: 'create' })
       let managedInterpreter = discovered.interpreter
-      let pythonEnvironment = false
+      let renamed = false
       try {
-        if (spec.language === 'python') {
-          const r = await runCaptured(provider, {
-            argv: { file: discovered.interpreter, args: ['-m', 'venv', staging] }, cwd: discovered.projectRoot,
-            timeoutMs: 120000, env: executionEnv(provider), envMode: 'replace',
-          })
-          if (r.code !== 0) throw envError('EINTERNAL', '创建 Python venv 失败: ' + clean(r.stderr).slice(-2000))
-          pythonEnvironment = true
-        } else if (spec.language === 'javascript') {
+        if (spec.language === 'javascript') {
           await provider.fs.mkdir(provider.paths.join(staging, 'node_modules'), { recursive: true })
           if (discovered.manifestFile) {
             const text = (await provider.fs.readText(discovered.manifestFile)).text
@@ -412,11 +412,22 @@ export function createRuntimeManager({ home, environments }) {
           }
         }
         await provider.fs.rename(staging, finalDir)
-        if (pythonEnvironment) {
+        renamed = true
+        if (spec.language === 'python') {
+          const r = await runCaptured(provider, {
+            argv: { file: discovered.interpreter, args: ['-m', 'venv', finalDir] }, cwd: discovered.projectRoot,
+            timeoutMs: 120000, env: executionEnv(provider), envMode: 'replace',
+          })
+          if (r.code !== 0) throw envError('EINTERNAL', '创建 Python venv 失败: ' + clean(r.stderr).slice(-2000))
           managedInterpreter = provider.paths.join(finalDir, provider.info.os === 'windows' ? 'Scripts' : 'bin', provider.info.os === 'windows' ? 'python.exe' : 'python')
         }
       } catch (error) {
-        await provider.fs.remove(staging, { recursive: true }).catch(() => {})
+        if (renamed) {
+          await assertOwned(provider, finalDir, { cacheKey: key, envKey: spec.envKey }).catch(() => {})
+          await provider.fs.remove(finalDir, { recursive: true }).catch(() => {})
+        } else {
+          await provider.fs.remove(staging, { recursive: true }).catch(() => {})
+        }
         throw error
       }
       const entry = {
@@ -520,7 +531,8 @@ export function createRuntimeManager({ home, environments }) {
     const environmentId = clean(options.environmentId) || 'local'
     const envKey = safeEnvKey(options.envKey)
     const provider = await providerFor(environmentId)
-    const ttlMs = Math.max(0, Number(options.ttlMs) || DEFAULT_TTL)
+    const ttlValue = Number(options.ttlMs)
+    const ttlMs = Number.isFinite(ttlValue) ? Math.max(0, ttlValue) : DEFAULT_TTL
     const now = Date.now(), removed = [], skipped = []
     for (const entry of Object.values(state.entries)) {
       if (entry.environmentId !== environmentId || entry.envKey !== envKey) continue
