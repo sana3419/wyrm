@@ -143,7 +143,7 @@ const REQUIRED_ACTIONS = [
   'mark_read', 'cancel_queued', 'export_session', 'search_sessions', 'terminal_open', 'git_changes',
   'attachment_add', 'attachment_list', 'attachment_read', 'attachment_remove',
 ]
-let compatWarned = false, recoveryShown = false, modelsRefreshSeq = 0, providersRefreshSeq = 0, snapshotSeq = 0
+let compatWarned = false, recoveryShown = false, modelsRefreshSeq = 0, providersRefreshSeq = 0, snapshotSeq = 0, stateReloadSeq = 0
 function checkServerCompat(payload) {
   if (!payload) return
   if (!recoveryShown && payload.recoveryNotice) {
@@ -182,22 +182,24 @@ async function api(action, extra = {}, sessionId = id) {
   }
   return obj.payload
 }
-// 全量状态重载：带序号，较旧的 /state 响应不得覆盖较新的快照/重载；
-// 若期间到达了快照（snapshotSeq 变化），重取确认，避免旧快照覆盖刚保存的设置。
+// 全量状态重载：独立序号 stateReloadSeq（快照/mapping 刷新不影响它），较旧的 /state
+// 响应不得覆盖较新的重载；若期间到达了快照（snapshotSeq 变化），重取确认，避免旧快照
+// 覆盖刚保存的设置（如不广播快照的 preset_save）。
 async function reloadState() {
-  const seq = ++modelsRefreshSeq
+  const seq = ++stateReloadSeq
   ++providersRefreshSeq
+  ++modelsRefreshSeq
   let fresh = null
   for (let attempt = 0; attempt < 3; attempt++) {
     const snap = snapshotSeq
     fresh = (await (await fetch('/state')).json()).payload
-    if (seq !== modelsRefreshSeq) return fresh
+    if (seq !== stateReloadSeq) return fresh
     if (snap === snapshotSeq) {
       data = fresh
       return fresh
     }
   }
-  if (seq === modelsRefreshSeq) data = fresh
+  if (seq === stateReloadSeq) data = fresh
   return fresh
 }
 function draw() {
@@ -317,8 +319,12 @@ function startDraft(cwd, fresh = false, envId = null, { keepBrowse = false } = {
   saveDraft()
   // Explicit "new session" always starts blank; the previous unsent draft is
   // stashed for recovery. Startup/switch restore the saved draft instead.
-  if (fresh) { stashDraft(draft || loadDraft()); draft = newDraft() }
-  else draft = loadDraft()
+  if (fresh) {
+    const prev = draft || loadDraft()
+    if (prev?.text?.trim()) stashDraft(prev)
+    else if (prev?.attachments?.length && typeof attReleaseEntries === 'function') attReleaseEntries(prev.attachments)
+    draft = newDraft()
+  } else draft = loadDraft()
   input.value = draft.text || ''
   if (envId && envId !== draft.environment) {
     // 显式换环境：切到该环境的默认目录（或 home），并清掉环境相关缓存。
@@ -694,14 +700,13 @@ function beginRevision(message) {
   const previous = revisions.get(id)
   if (previous) return toast('请先取消当前编辑')
   // 附件随编辑一起管理：原消息附件预填为待发送芯片，可增删后重发。
-  const previousAttachments = attPending.get(id)
+  // 进入编辑前未发送的附件保留在 revisions 里，取消编辑时原样恢复（不丢附件）。
+  const previousAttachments = attPending.get(id) || []
   attPending.set(id, (message.attachments || []).map((aid) => {
     const meta = attMetaCache.get(aid) || {}
     return { uid: crypto.randomUUID(), id: aid, name: meta.name || '附件', mimeType: meta.mimeType || '', size: meta.size || 0, source: meta.source || 'local', status: 'ready' }
   }))
-  // 替换前列表里尚未发送的已上传附件：不在新列表中则回收，避免孤儿。
-  if (previousAttachments) attReleaseEntries(previousAttachments)
-  revisions.set(id, { messageId: message.id, previous: input.value })
+  revisions.set(id, { messageId: message.id, previous: input.value, previousAttachments })
   input.value = message.text
   render()
   input.oninput()
@@ -712,12 +717,16 @@ function cancelRevision() {
   const edit = editingTurn()
   if (!edit || edit.sending) return
   revisions.delete(id)
-  const previousAttachments = attPending.get(id)
-  attPending.delete(id)
-  // 取消编辑：回收编辑期间新加但未发送的附件；原消息预填附件仍被历史消息引用，跳过。
-  if (previousAttachments) {
+  const currentList = attPending.get(id)
+  // 取消编辑：恢复进入编辑前的待发送附件；编辑期间新加的未发送附件回收（原消息预填附件仍被
+  // 历史消息引用，跳过）。
+  const keep = edit.previousAttachments || []
+  if (keep.length) attPending.set(id, keep)
+  else attPending.delete(id)
+  if (currentList) {
+    const keepUids = new Set(keep.map((x) => x.uid))
     const original = new Set(s.messages.find((m) => m.id === edit.messageId)?.attachments || [])
-    attReleaseEntries(previousAttachments, original)
+    attReleaseEntries(currentList.filter((x) => !keepUids.has(x.uid)), original)
   }
   input.value = edit.previous
   render()
@@ -2730,8 +2739,11 @@ async function send(text, action = 'prompt') {
     edit.sending = true
     try {
       await api('edit_message', { messageId: edit.messageId, text, attachments })
+      const prevAtts = edit.previousAttachments
       revisions.delete(source)
       attClearSent(source)
+      // 编辑已发送：进入编辑前的未发送附件不再保留，释放其存储引用。
+      if (prevAtts?.length) attReleaseEntries(prevAtts)
       if (id !== source) {
         if (drafts.get(source) === text) drafts.set(source, edit.previous)
         return
@@ -3307,6 +3319,10 @@ document.onclick = async (e) => {
         if (id === v && revisions.has(v)) input.value = revisions.get(v).previous
         revisions.delete(v)
         drafts.delete(v)
+        // 清空后原待发送/编辑预填列表失效：释放其中未发送的已上传附件。
+        const clearedPending = attPending.get(v)
+        attPending.delete(v)
+        if (clearedPending) attReleaseEntries(clearedPending)
         closeMenu()
         render()
       })
@@ -3350,7 +3366,11 @@ document.onclick = async (e) => {
           : ''), '永久删除', async (values) => {
         await api('purge_session', { id: v, permanent: true, branchHandling: values.branchHandling || 'promote' })
         drafts.delete(v)
+        const purgedPending = attPending.get(v)
         attPending.delete(v)
+        if (purgedPending) attReleaseEntries(purgedPending)
+        const purgedEdit = revisions.get(v)
+        if (purgedEdit?.previousAttachments?.length) attReleaseEntries(purgedEdit.previousAttachments)
         revisions.delete(v)
         panelMemory.delete(v)
         changeSelections.delete(v)

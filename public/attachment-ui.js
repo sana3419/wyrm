@@ -306,9 +306,12 @@ async function attAddArtifact(art) {
   } catch (error) {
     entry.status = 'error'
     entry.error = error.message || '添加产物失败'
-    // 产物重试会随草稿写入 localStorage：内容过大时不保留重试信息，避免超配额。
-    let retryable = false
-    try { retryable = JSON.stringify(art).length <= 200 * 1024 } catch {}
+    // 草稿产物重试会随草稿写入 localStorage：内容过大时不保留重试信息，避免超配额；
+    // 会话待发送列表只在内存，无需限制。
+    let retryable = true
+    if (fromDraft) {
+      try { retryable = JSON.stringify(art).length <= 200 * 1024 } catch { retryable = false }
+    }
     if (retryable) entry.retry = { kind: 'artifact', art }
     else entry.error += '（内容过大，重试信息未保留，请移除后重新添加）'
     if (attTargetDetached(target, fromDraft, ownerSession) || !target.includes(entry)) { if (attPatchStoredDraft(entry.uid, { status: 'error', error: entry.error })) attRefresh() }
