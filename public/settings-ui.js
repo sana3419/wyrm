@@ -449,6 +449,27 @@ function renderProviderModelEditor(editor) {
 }
 // 模型区域（列表+编辑器）统一重绘：若编辑器里有未保存输入则按控件名保留并在重绘后恢复，
 // 同时为新编辑器重新绑定脏标记监听。
+// 后台映射刷新合并草稿后：只更新编辑器中「用户尚未改动」的自动字段控件，
+// 避免保存模型详情时把旧的自动值当作用户改动写回并标成手动覆盖。
+function syncProviderModelEditorAutoFields(oldModel, newModel) {
+  const editor = modal.querySelector('#providerModelEditor')
+  if (!editor || !oldModel || !newModel) return
+  const setInput = (name, oldVal, newVal, isCheckbox = false) => {
+    const el = editor.querySelector('[name="' + name + '"]')
+    if (!el) return
+    const cur = isCheckbox ? el.checked : el.value
+    if (String(cur) !== String(oldVal)) return
+    if (isCheckbox) el.checked = !!newVal
+    else el.value = newVal ?? ''
+  }
+  setInput('modelName', oldModel.name || '', newModel.name || '')
+  setInput('modelContext', oldModel.contextWindow ?? '', newModel.contextWindow ?? '')
+  setInput('modelMaxOutput', oldModel.maxTokens ?? '', newModel.maxTokens ?? '')
+  setInput('modelReasoning', !!oldModel.reasoning, !!newModel.reasoning, true)
+  const oldIn = oldModel.input || ['text'], newIn = newModel.input || ['text']
+  setInput('modelInputText', oldIn.includes('text'), newIn.includes('text'), true)
+  setInput('modelInputImage', oldIn.includes('image'), newIn.includes('image'), true)
+}
 function renderProviderModelArea() {
   const area = modal.querySelector('#providerModelArea')
   if (!area) return

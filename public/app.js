@@ -208,24 +208,31 @@ async function reloadState() {
 // 把服务端最新模型自动字段并入供应商草稿：以草稿为底保留手动字段/samplingParams/清空字段，
 // 只覆盖非手动字段的来源与值（保存失败回读与后台映射刷新共用）。
 function mergeServerModelsIntoDraft(serverModels) {
+  const CAPS = ['name', 'contextWindow', 'maxTokens', 'reasoning', 'input', 'thinkingLevelMap']
   const serverById = new Map((serverModels || []).map((m) => [m.id, m]))
   providerDraftModels = providerDraftModels.map((m) => {
     const sm = serverById.get(m.id)
     if (!sm) return m
     const manual = new Set(m.manualFields || [])
     const merged = { ...m }
+    // 非手动能力字段完全以服务端为准：服务端刷新后裁掉的字段也从草稿删除。
+    for (const k of CAPS) {
+      if (manual.has(k)) continue
+      if (sm[k] != null) merged[k] = sm[k]
+      else delete merged[k]
+    }
     for (const [k, v] of Object.entries(sm)) {
-      if (k === 'manualFields' || k === 'samplingParams') continue
-      if (!manual.has(k)) merged[k] = v
+      if (k === 'manualFields' || k === 'samplingParams' || CAPS.includes(k) || manual.has(k)) continue
+      if (v != null) merged[k] = v
+      else delete merged[k]
     }
-    if (sm.capabilitySources || manual.size) {
-      const src = { ...(sm.capabilitySources || {}) }
-      for (const k of manual) {
-        if (merged[k] != null && merged[k] !== '') src[k] = 'user'
-        else delete src[k]
-      }
-      merged.capabilitySources = src
+    const src = { ...(sm.capabilitySources || {}) }
+    for (const k of manual) {
+      if (merged[k] != null && merged[k] !== '') src[k] = 'user'
+      else delete src[k]
     }
+    if (Object.keys(src).length) merged.capabilitySources = src
+    else delete merged.capabilitySources
     if (m.manualFields !== undefined) merged.manualFields = m.manualFields
     if (m.samplingParams !== undefined) merged.samplingParams = m.samplingParams
     return merged
@@ -2410,9 +2417,16 @@ function patch({ type, sessionId, payload: p }) {
           // 避免稍后保存供应商时用草稿里的旧 upstreamModel/来源回退刚刷新的结果。
           const sp = (data.providers || []).find((x) => x.id === settingsEditingProvider)
           if (sp) {
+            const editingMid = providerEditingModel
+            const oldMid = editingMid ? { ...(providerDraftModels.find((m) => m.id === editingMid) || {}) } : null
             mergeServerModelsIntoDraft(sp.models || [])
-            if (providerEditingModel === null) renderProviderModelArea()
+            if (editingMid === null) renderProviderModelArea()
             else if (!providerModelEditorDirty) renderProviderModelEditor(modal.querySelector('#providerModelEditor'))
+            else {
+              // 用户正在输入：保留输入，但把未被改动的自动字段控件同步为服务端新值。
+              const newMid = providerDraftModels.find((m) => m.id === editingMid)
+              if (typeof syncProviderModelEditorAutoFields === 'function') syncProviderModelEditorAutoFields(oldMid, newMid)
+            }
           }
         }
       }
