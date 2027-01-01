@@ -42,4 +42,4 @@ npm run dist:win
 
 ## 许可
 
-许可证信息见仓库根目录。
+许可证见 [LICENSE](LICENSE)。
