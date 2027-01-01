@@ -4267,7 +4267,18 @@ document.onclick = async (e) => {
       const provId = b.dataset.provider
       if (provId && !settingsEditingProvider) {
         const p = (data.providers || []).find((x) => x.id === provId)
-        if (p) { settingsEditingProvider = provId; providerDraftModels = p.models.map((m) => ({ ...m })); providerEditingModel = v; renderSettingsPanel() }
+        if (p) {
+          settingsEditingProvider = provId
+          providerDraftModels = p.models.map((m) => ({ ...m }))
+          renderSettingsPanel()
+          // providerEditForm 会重置 providerEditingModel，渲染后重新打开该模型编辑器。
+          providerEditingModel = v
+          const editor = modal.querySelector('#providerModelEditor')
+          if (editor) {
+            editor.innerHTML = providerModelEditor()
+            editor.scrollIntoView({ block: 'nearest' })
+          }
+        }
         break
       }
       providerEditingModel = v
@@ -4332,6 +4343,11 @@ document.onclick = async (e) => {
       break
     }
     case 'cancelmodel':
+      // 取消编辑后，此前在途的恢复自动识别响应不得再重绘/清掉稍后重新打开的新输入。
+      if (settingsEditingProvider && providerEditingModel) {
+        const rk = settingsEditingProvider + '/' + providerEditingModel
+        restoreAutoSeq.set(rk, (restoreAutoSeq.get(rk) || 0) + 1)
+      }
       providerEditingModel = null
       modal.querySelector('#providerModelEditor').innerHTML = ''
       // 行列表按草稿重绘，带回编辑期间合并进来的恢复结果。
@@ -4404,6 +4420,9 @@ document.onclick = async (e) => {
       }
       const form = Object.fromEntries(new FormData(modal.querySelector('form')))
       const id = form.providerId || ('wyrm-' + Date.now())
+      // 保存请求发出前就让在途的恢复自动识别响应失效：否则响应可能在保存等待期内合并草稿/弹提示，
+      // 但保存载荷是恢复前快照，随后服务端旧能力会覆盖恢复结果。
+      for (const m of providerDraftModels) restoreAutoSeq.set(id + '/' + m.id, (restoreAutoSeq.get(id + '/' + m.id) || 0) + 1)
       await api('provider_save', {
         id,
         create: settingsEditingProvider === '__new__',
@@ -4415,8 +4434,6 @@ document.onclick = async (e) => {
         headers: form.providerHeaders || undefined,
         models: providerDraftModels.map((m) => ({ ...m, selected: undefined })),
       })
-      // 供应商已保存：此前发起的恢复自动识别响应即使迟到也不得覆盖新状态。
-      for (const m of providerDraftModels) restoreAutoSeq.set(id + '/' + m.id, (restoreAutoSeq.get(id + '/' + m.id) || 0) + 1)
       await reloadState()
       settingsEditingProvider = null
       renderSettingsPanel()
