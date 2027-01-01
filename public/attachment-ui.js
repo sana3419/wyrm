@@ -51,10 +51,26 @@ function attDecodeText(b64) {
   return new TextDecoder('utf-8').decode(bytes)
 }
 // ── 添加 ──────────────────────────────────────────────────────────────────
+// 同一附件 id 可能在多处仍被待发送引用（重复添加去重后同 id 多个 chip、其他会话的
+// 待发送列表、当前草稿与已暂存草稿）。只有确认别处没有引用才请求后端解除存储引用。
+function attPendingLists() {
+  const lists = [...attPending.values()]
+  if (Array.isArray(draft?.attachments)) lists.push(draft.attachments)
+  if (typeof draftStash === 'function') for (const d of draftStash()) if (Array.isArray(d?.attachments)) lists.push(d.attachments)
+  return lists
+}
+function attReferencedElsewhere(aid, exceptUid) {
+  return attPendingLists().some((list) => list.some((x) => x && x.id === aid && x.uid !== exceptUid))
+}
+// 上传途中用户已移除条目：服务端刚落盘的对象没有引用，主动解除，避免孤儿存储。
+function attDropOrphan(aid, uid) {
+  if (aid && !attReferencedElsewhere(aid, uid)) api('attachment_remove', { id: aid }).catch(() => {})
+}
 async function attAddFiles(files, source = 'local') {
   const list = [...(files || [])].filter((f) => f && (f.size || f.name))
   if (!list.length || !s) return
   const target = attList()
+  const envId = draft ? draft.environment || 'local' : envIdOf(s)
   for (const file of list) {
     if (file.size > ATT_MAX_BYTES) {
       toast('「' + file.name + '」超过 50MB 上限，已跳过')
@@ -91,10 +107,10 @@ async function attAddFiles(files, source = 'local') {
         mimeType: entry.mimeType,
         data,
         source,
-        environmentId: draft ? draft.environment || 'local' : envIdOf(s),
+        environmentId: envId,
       })
-      // 用户可能在上传期间已点 × 移除：不再复活。
-      if (!target.includes(entry)) continue
+      // 用户可能在上传期间已点 × 移除：不再复活，并回收刚写入的存储。
+      if (!target.includes(entry)) { attDropOrphan(meta.id, entry.uid); continue }
       Object.assign(entry, {
         id: meta.id,
         name: meta.name,
@@ -139,7 +155,7 @@ async function attAddWorkspaceFile(path, filePreviewHint = null) {
       originalPath: path,
       environmentId: envIdOf(s),
     })
-    if (!target.includes(entry)) return
+    if (!target.includes(entry)) { attDropOrphan(meta.id, entry.uid); return }
     Object.assign(entry, { id: meta.id, name: meta.name, mimeType: meta.mimeType, size: meta.size, status: 'ready' })
     if (attIsImage(entry)) {
       const uri = filePreviewHint?.image || 'data:' + meta.mimeType + ';base64,' + file.data
@@ -176,7 +192,7 @@ async function attAddArtifact(art) {
       data = btoa(bin)
     }
     const meta = await api('attachment_add', { name, mimeType: mime, data, source: 'artifact', environmentId: envIdOf(s) })
-    if (!target.includes(entry)) return
+    if (!target.includes(entry)) { attDropOrphan(meta.id, entry.uid); return }
     Object.assign(entry, { id: meta.id, name: meta.name, mimeType: meta.mimeType, size: meta.size, status: 'ready' })
     if (attIsImage(entry)) attThumbCache.set(meta.id, 'data:' + meta.mimeType + ';base64,' + data)
   } catch (error) {
@@ -205,7 +221,8 @@ function attRemove(uid) {
   attRefresh()
   // 未发送的附件解除存储引用；后端仍被历史消息引用时只删元数据关系。
   // 编辑重发预填的原消息附件例外：取消编辑不应删掉历史附件。
-  if (entry.id && entry.status === 'ready' && !editingTurn())
+  // 同一 id 仍被其他待发送条目（去重副本/其他会话/草稿）引用时不请求删除。
+  if (entry.id && entry.status === 'ready' && !editingTurn() && !attReferencedElsewhere(entry.id, entry.uid))
     api('attachment_remove', { id: entry.id }).catch(() => {})
 }
 // 发送前收集就绪附件 id；有未就绪项时阻止发送并提示。

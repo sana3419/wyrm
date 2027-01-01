@@ -41,7 +41,7 @@ import { deriveWorktree, branchOutcome, checkApplyConflicts, applyOutcome, clamp
 import { createFlowService, MODEL_PURPOSES } from './flow-service.mjs'
 import { createRuntimeManager } from '../env/runtime.mjs'
 import { pluginManager } from '../flow/plugin.mjs'
-import { addAttachment, listAttachments, getAttachment, readAttachment, removeAttachment, materializeAttachment, releaseSessionAttachments, buildAttachmentContent } from './attachments.mjs'
+import { addAttachment, listAttachments, getAttachment, readAttachment, removeAttachment, sweepAttachments, materializeAttachment, releaseSessionAttachments, buildAttachmentContent } from './attachments.mjs'
 import { EnvironmentManager } from '../env/bridge-manager.mjs'
 import { readEnvironments, getEnvironment, addEnvironment, updateEnvironment, removeEnvironment, touchEnvironment, LOCAL_ENV_ID } from '../env/environments.mjs'
 import { ensureWorkspace, recentWorkspaces, migrateLegacyProjects, workspaceKey, readWorkspaces, renameWorkspace, removeWorkspaceByPath } from '../env/workspaces.mjs'
@@ -284,6 +284,7 @@ function pruneRuns() {
 // Never prune history when starting empty from corrupted state: session
 // references are gone, so retention would mistake every old run for unreferenced.
 if (!recoveryNotice) pruneRuns()
+sweepAttachments(home, sessions)
 // A persisted in_progress run with no live job is an interrupted run, never an
 // automatic replay. Keep its snapshot intact so the user can inspect/resume.
 function recoverInterrupted() {
@@ -1956,7 +1957,15 @@ async function action(p) {
       check((await provider.fs.stat(cwd)).type === 'dir', '请输入该运行环境中存在的目录')
       if (!projects.some((x) => x.cwd === cwd && envIdOf(x) === envId)) projects.push({ name: provider.paths.basename(cwd) || cwd, cwd, environmentId: envId })
       ensureWorkspace(home, envId, cwd)
-      if (p.setDefault) state.settings.defaultCwd = cwd
+      if (p.setDefault) {
+        // 默认工作目录按环境存：本机走全局 settings.defaultCwd，远程环境存进环境配置，
+        // 避免远程路径被本机草稿继承成错误的本地目录。
+        if (envId === LOCAL_ENV_ID) state.settings.defaultCwd = cwd
+        else {
+          updateEnvironment(home, envId, { defaultCwd: cwd })
+          emit('environments_updated', null, { environments: environments.views() })
+        }
+      }
       changed('projects_updated')
       return { cwd, environmentId: envId }
     }
@@ -2309,6 +2318,7 @@ async function action(p) {
     }
     case 'attachment_add': {
       const meta = addAttachment(home, { name: p.name, mimeType: p.mimeType, data: p.data, source: p.source, originalPath: p.originalPath, environmentId: p.environmentId })
+      sweepAttachments(home, sessions)
       changed('attachments_updated')
       return meta
     }

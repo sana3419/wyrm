@@ -101,6 +101,8 @@ let data,
   filePath = '',
   filePreview = null,
   fileItems = null,
+  fileMoreBusy = false,
+  searchMoreBusy = false,
   panelArtifacts = [],
   changeSelections = new Map(),
   terminalId = '',
@@ -161,11 +163,13 @@ function checkServerCompat(payload) {
       '。请在仓库执行 npm run build 并重启 Wyrm，否则部分按钮不可用。', 15000)
   }
 }
-async function api(action, extra = {}) {
+// sessionId 显式指定目标会话：长任务（上传循环等）必须捕获发起时的会话，
+// 不能在中途读全局 id——用户可能已切走。
+async function api(action, extra = {}, sessionId = id) {
   const res = await fetch('/api', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ id, action, ...extra }),
+    body: JSON.stringify({ id: sessionId, action, ...extra }),
   })
   const obj = await res.json()
   if (!res.ok) {
@@ -220,13 +224,17 @@ const draftEnvId = () => (draft ? draft.environment : envIdOf(s)) || 'local'
 function newDraft() {
   // 继承当前会话/草稿的运行环境，避免「远程会话新建草稿」落回本机却带远程目录。
   const inhEnv = (s ? (s.environmentId || s.environment) : null) || 'local'
+  const env = inhEnv !== 'local' ? envOf(inhEnv) : null
+  const cwd = inhEnv !== 'local'
+    ? (s?.cwd || env?.defaultCwd || env?.info?.home || '~')
+    : (data.settings?.defaultCwd || s?.cwd || data.projects[0]?.cwd || '')
   return {
     draftId: crypto.randomUUID(),
     environment: inhEnv,
-    cwd: inhEnv !== 'local' ? (s?.cwd || '~') : (data.settings?.defaultCwd || s?.cwd || data.projects[0]?.cwd || ''),
+    cwd,
     model: data.settings?.defaultModel || data.models[0]?.key || '',
     branch: '',
-    independent: (data.settings?.defaultCwd || s?.cwd || data.projects[0]?.cwd) !== data.scratchCwd && Boolean(data.settings?.defaultWorktree),
+    independent: cwd !== data.scratchCwd && Boolean(data.settings?.defaultWorktree),
     text: '',
     attachments: [],
     messages: [],
@@ -324,9 +332,9 @@ function current() {
 function closePanels() {
   layout.classList.remove('showLeft', 'showRight')
 }
-async function switchTo(next) {
-  if (next === 'draft' || !next) return startDraft()
-  if (!data.sessions.some((x) => x.id === next)) data = (await (await fetch('/state')).json()).payload
+// 会话状态切换的唯一同步实现：输入草稿、面板/文件/终端/搜索缓存与 id 全部在此
+// 一起换。switchTo 以及「归档后自动落到下一会话」都必须经它，禁止各处直接改 id/s。
+function adoptSession(next) {
   closeMenu()
   closeContextPopover()
   if (draft) saveDraft()
@@ -339,7 +347,7 @@ async function switchTo(next) {
   }
   panelMemory.set(id, panelMode)
   capturePanelScroll()
-  if (!draft && panelMode === 'files') stashFileView(id)
+  if (panelMode === 'files') stashFileView(id)
   panelMode = panelMemory.get(next) || 'overview'
   const selected = data.sessions.find((item) => item.id === next)
   if (selected?.parent) {
@@ -367,11 +375,16 @@ async function switchTo(next) {
   restoreFileView(next)
   if (panelMode !== 'terminal' && terminalMax) { terminalMax = false; applyTerminalMax() }
   panelArtifacts = []
-  history = null
   sticky = true
   input.value = drafts.get(id) || ''
   input.style.height = ''
   suggest()
+  s = data.sessions.find((item) => item.id === id) || s
+}
+async function switchTo(next) {
+  if (next === 'draft' || !next) return startDraft()
+  if (!data.sessions.some((x) => x.id === next)) data = (await (await fetch('/state')).json()).payload
+  adoptSession(next)
   modal.close()
   closePanels()
   render()
@@ -1164,7 +1177,7 @@ const confirmOverwrite = (path) =>
     // 取消 / 关闭对话框都视为不覆盖（modal.onsubmit 成功路径会先 resolve(true)）。
     modal.addEventListener('close', () => resolve(false), { once: true })
   })
-async function uploadOne(file, dir) {
+async function uploadOne(file, dir, owner) {
   if (file.size > MAX_UPLOAD_BYTES) {
     toast('「' + file.name + '」超过 50MB 上限，已跳过')
     return false
@@ -1172,27 +1185,29 @@ async function uploadOne(file, dir) {
   const relativePath = dir ? dir.replace(/\/+$/, '') + '/' + file.name : file.name
   const data = await readBase64(file)
   try {
-    await api('upload_file', { relativePath, data })
+    await api('upload_file', { relativePath, data }, owner)
   } catch (error) {
     if (error.code !== 'EEXIST') throw error
     if (!(await confirmOverwrite(relativePath))) {
       toast('已跳过「' + file.name + '」')
       return false
     }
-    await api('upload_file', { relativePath, data, overwrite: true })
+    await api('upload_file', { relativePath, data, overwrite: true }, owner)
   }
   return true
 }
 async function uploadFiles(list) {
   const files = [...(list || [])]
   if (!files.length || !s) return
+  // 捕获发起时的会话与目录：上传期间切换会话不得把文件写进别人的工作区。
+  const owner = id
   const dir = fileItems?.directory ?? filePath ?? ''
   const scope = fileScope()
   let done = 0
   for (const file of files) {
     toast('正在上传「' + file.name + '」…', 60000)
     try {
-      if (await uploadOne(file, dir)) done++
+      if (await uploadOne(file, dir, owner)) done++
     } catch (error) {
       toast('上传「' + file.name + '」失败：' + error.message)
     }
@@ -1978,10 +1993,8 @@ function render() {
   }
   if (!draft && s.archivedAt && !showArchived) {
     const next = sidebarSorted(data.sessions.filter((x) => !x.archivedAt && !x.deletedAt))[0]
-    if (next) {
-      id = localStorage.wyrmId = next.id
-      s = next
-    } else {
+    if (next) adoptSession(next.id)
+    else {
       startDraft()
       return
     }
@@ -2395,10 +2408,7 @@ function patch({ type, sessionId, payload: p }) {
       if (Object.keys(p).every((key) => ['readRevision','pinnedAt','pinOrder','sectionId'].includes(key))) { sidebar(); return }
       if (target.archivedAt && !showArchived) {
         const next = sidebarSorted(data.sessions.filter((x) => !x.archivedAt && !x.deletedAt))[0]
-        if (next) {
-          id = localStorage.wyrmId = next.id
-          s = next
-        }
+        if (next) adoptSession(next.id)
       }
       render()
     } else sidebar()
@@ -2965,11 +2975,18 @@ document.onclick = async (e) => {
       await loadInspectorPanel()
       break
     case 'filemore': {
+      // 防抖锁：连点「加载更多」只发一次；按名称去重，游标漂移也不重复列出。
+      if (fileMoreBusy) break
       const scope = fileScope(), targetPath = filePath
-      const result = await api('list_files', { relativePath: filePath, cursor: v })
-      if (scope !== fileScope() || targetPath !== filePath) return
-      fileItems = { ...result, items: [...(fileItems?.items || []), ...result.items] }
-      await loadInspectorPanel()
+      fileMoreBusy = true
+      try {
+        const result = await api('list_files', { relativePath: filePath, cursor: v })
+        if (scope !== fileScope() || targetPath !== filePath) break
+        const prev = fileItems?.items || []
+        const seen = new Set(prev.map((x) => x.name))
+        fileItems = { ...result, items: [...prev, ...(result.items || []).filter((x) => !seen.has(x.name))] }
+        await loadInspectorPanel()
+      } finally { fileMoreBusy = false }
       break
     }
     case 'downloadfile': {
@@ -3520,13 +3537,18 @@ document.onclick = async (e) => {
       break
     }
     case 'moresearch': {
-      const seq = searchSeq, q = query
-      const result = await api('search_sessions', { query, cursor: searchCursor, includeArchived: showArchived })
-      if (seq !== searchSeq || q !== query || mode !== 'search') return
-      searchHits.push(...result.items)
-      searchCursor = result.nextCursor
-      $('#matches').innerHTML = directoryRows()
-      draw()
+      if (searchMoreBusy) break
+      const seq = searchSeq, q = query, cursor = searchCursor
+      searchMoreBusy = true
+      try {
+        const result = await api('search_sessions', { query: q, cursor, includeArchived: showArchived })
+        if (seq !== searchSeq || q !== query || mode !== 'search') break
+        const seen = new Set(searchHits.map((x) => x.sessionId + ':' + x.messageId))
+        searchHits.push(...(result.items || []).filter((x) => !seen.has(x.sessionId + ':' + x.messageId)))
+        searchCursor = result.nextCursor
+        $('#matches').innerHTML = directoryRows()
+        draw()
+      } finally { searchMoreBusy = false }
       break
     }
     case 'export':
@@ -4073,9 +4095,17 @@ document.onclick = async (e) => {
       const pid = b.dataset.provider || settingsEditingProvider
       const mid = providerEditingModel
       if (!pid || !mid) break
-      await api('model_restore_auto', { providerId: pid, modelId: mid })
-      const p = (data.providers || []).find((x) => x.id === pid)
-      if (p) providerDraftModels = p.models.map((m) => ({ ...m }))
+      // 用后端返回的最新供应商视图重填草稿：旧 data.providers 里的能力值已过期，
+      // 用它重填会把刚恢复的能力又显示回错误值。
+      const updated = await api('model_restore_auto', { providerId: pid, modelId: mid })
+      const idx = (data.providers || []).findIndex((x) => x.id === pid)
+      if (updated && idx >= 0) data.providers[idx] = updated
+      const provider = updated || (idx >= 0 ? data.providers[idx] : null)
+      if (provider) providerDraftModels = (provider.models || []).map((m) => ({ ...m }))
+      // 扁平模型列表（模型选择器用的能力字段）同步刷新，但不重绘设置面板以免关掉编辑区。
+      fetch('/state').then((r) => r.json()).then((j) => {
+        if (j.payload?.models) { data.models = j.payload.models; refreshModelControl() }
+      }).catch(() => {})
       modal.querySelector('#providerModelEditor').innerHTML = providerModelEditor()
       toast('已恢复自动识别')
       break

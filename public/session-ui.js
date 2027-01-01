@@ -506,6 +506,16 @@ function openLocalFolder(initial, intent = 'switch', query = '') {
   const joinDir = (base, name) => winPaths
     ? base.replace(/[\\/]+$/, '') + sep + name
     : (base === '/' ? '' : base) + '/' + name
+  // 目录包含判断按目标环境路径语义归一：Windows 下 '\' 与 '/' 等价、盘符大小写不敏感。
+  const normPath = (p) => {
+    const v = String(p || '').replace(/\\/g, '/').replace(/\/+$/, '')
+    return (winPaths ? v.toLowerCase() : v) || '/'
+  }
+  const withinBase = (p) => {
+    if (!base) return true
+    const b = normPath(base), c = normPath(p)
+    return c === b || c.startsWith(b === '/' ? '/' : b + '/')
+  }
   if (home) homeLabel.textContent = 'home：' + home
   const base = intent === 'worktree' ? initial : null
   hidden.checked = !!base
@@ -521,7 +531,7 @@ function openLocalFolder(initial, intent = 'switch', query = '') {
       const result = await api('folder_list', { path: directory, hidden: hidden.checked, query: filter, environmentId: envId })
       if (serial !== request || !dialog.open) return
       if (result.home && result.home !== home) { home = result.home; homeLabel.textContent = 'home：' + home }
-      if (base && result.cwd !== base && !result.cwd.startsWith(base === '/' ? '/' : base + '/')) {
+      if (base && !withinBase(result.cwd)) {
         list.textContent = '请选择仓库内部的文件夹，点击主页图标可返回仓库根目录。'
         return
       }
@@ -548,12 +558,20 @@ function openLocalFolder(initial, intent = 'switch', query = '') {
     select.disabled = true
     try {
       if (intent === 'worktree') {
-        if (!cwd.startsWith(base === '/' ? '/' : base + '/')) throw Error('请选择仓库内部的文件夹')
-        modal.querySelector('[name=worktreeRoot]').value = cwd.slice(base.length).replace(/^\//, '')
+        if (!withinBase(cwd)) throw Error('请选择仓库内部的文件夹')
+        modal.querySelector('[name=worktreeRoot]').value = cwd.slice(base.length).replace(/^[\\/]+/, '')
       } else if (intent === 'default') {
         const result = await api('project', { path: cwd, setDefault: true, environmentId: envId })
-        data.settings.defaultCwd = result.cwd
-        modal.querySelector('[data-a=settingsdefaultcwd]').textContent = result.cwd
+        if (envId === 'local') {
+          data.settings.defaultCwd = result.cwd
+          const row = modal.querySelector('[data-a=settingsdefaultcwd]')
+          if (row) row.textContent = result.cwd
+        } else {
+          // 远程环境的默认目录存在环境配置里，不能覆盖本机全局 defaultCwd。
+          const env = envOf(envId)
+          if (env) env.defaultCwd = result.cwd
+          toast('已设为「' + envLabel + '」的默认目录：' + result.cwd)
+        }
       } else if (intent === 'project') {
         const result = await api('project', { path: cwd, environmentId: envId })
         startDraft(result.cwd, false, envId)

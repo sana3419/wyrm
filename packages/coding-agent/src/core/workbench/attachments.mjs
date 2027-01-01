@@ -6,6 +6,9 @@ import path from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
 
 const MAX_ATTACHMENT = 50 * 1024 * 1024
+// 删除先打墓碑（removedAt），宽限期内仍可读/可被去重复活，超期且无引用才物理回收。
+// 前端待发送附件（草稿/会话输入框）不在 sessions 引用里，靠宽限期兜住。
+export const ATTACHMENT_REMOVAL_GRACE_MS = 24 * 60 * 60 * 1000
 function dirs(home) {
   const base = path.join(home, 'attachments')
   return { base, objects: path.join(base, 'objects'), index: path.join(base, 'index.json') }
@@ -31,8 +34,12 @@ export function addAttachment(home, input) {
   const obj = path.join(d.objects, hash)
   if (!fs.existsSync(obj)) fs.writeFileSync(obj, data, { mode: 0o600 })
   const list = readIndex(home)
-  // 同内容+同名+同源去重，复用对象与元数据
+  // 同内容+同名+同源去重，复用对象与元数据；已被删除（墓碑）的同内容附件再次添加时复活。
   let meta = list.find((m) => m.objectId === hash && m.name === input.name && m.source === (input.source || 'local'))
+  if (meta?.removedAt) {
+    delete meta.removedAt
+    writeIndex(home, list)
+  }
   if (!meta) {
     meta = {
       id: 'att-' + randomUUID(), name: String(input.name || 'attachment'), mimeType: String(input.mimeType || 'application/octet-stream'),
@@ -90,12 +97,34 @@ export function removeAttachment(home, id, sessions) {
   const refs = attachmentRefs(sessions, id).filter((r) => r !== undefined)
   // 仍有引用（历史消息/分支/其他会话）时只解除本次引用，不删除元数据与对象。
   if (refs.length > 0) return { removed: false, stillReferenced: true, refs }
-  const next = list.filter((m) => m.id !== id)
-  writeIndex(home, next)
-  if (!next.some((m) => m.objectId === meta.objectId)) {
-    try { fs.rmSync(path.join(dirs(home).objects, meta.objectId), { force: true }) } catch {}
+  // 无引用也不立即物理删除：打墓碑，宽限期后由 sweepAttachments 回收。
+  if (!meta.removedAt) {
+    meta.removedAt = Date.now()
+    writeIndex(home, list)
   }
-  return { removed: true, stillReferenced: false }
+  return { removed: true, stillReferenced: false, deferred: true }
+}
+// 物理回收：墓碑超期且没有任何会话引用的元数据与对象；供启动与 attachment_add 调用。
+export function sweepAttachments(home, sessions, now = Date.now(), graceMs = ATTACHMENT_REMOVAL_GRACE_MS) {
+  const list = readIndex(home)
+  const kept = []
+  const droppedObjects = new Set()
+  let removed = 0
+  for (const meta of list) {
+    const expired = meta.removedAt && now - meta.removedAt >= graceMs
+    if (expired && attachmentRefs(sessions, meta.id).length === 0) {
+      droppedObjects.add(meta.objectId)
+      removed++
+    } else kept.push(meta)
+  }
+  if (!removed) return { removed: 0 }
+  writeIndex(home, kept)
+  const stillUsed = new Set(kept.map((m) => m.objectId))
+  for (const objectId of droppedObjects) {
+    if (stillUsed.has(objectId)) continue
+    try { fs.rmSync(path.join(dirs(home).objects, objectId), { force: true }) } catch {}
+  }
+  return { removed }
 }
 // 会话删除时回收其独占附件对象（元数据保留与否由调用方决定）。
 export function releaseSessionAttachments(home, session, sessions) {
@@ -118,7 +147,7 @@ export function buildAttachmentContent(home, ids, { maxTextBytes = 64 * 1024, mo
   const images = [], textBlocks = [], notes = []
   for (const id of ids || []) {
     const meta = getAttachment(home, id)
-    if (!meta) continue
+    if (!meta) { notes.push(`[附件 ${id} 已失效，内容不可用]`); continue }
     if (isImage(meta.mimeType)) {
       if (modelSupportsImage) {
         // 读取完整对象（不截断二进制），交由模型侧按限制缩放/重编码；超限无法处理时明确提示。

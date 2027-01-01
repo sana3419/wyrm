@@ -488,21 +488,26 @@ function providerEditForm(id) {
 async function reloadSettingsData() {
   data = (await (await fetch('/state')).json()).payload
 }
+const modelDefaultSeq = new Map() // purpose → 最近一次提交序号，丢弃乱序返回
 document.addEventListener('change', async (event) => {
   const select = event.target.closest('select[data-model-purpose]')
   if (!select || !modal.open || settingsCategory !== 'models') return
   event.preventDefault()
   event.stopImmediatePropagation()
-  const previous = select.value, purpose = select.dataset.modelPurpose
-  const modelDefaults = { ...(data.settings?.modelDefaults || {}) }
-  modelDefaults[purpose] = select.value
+  const purpose = select.dataset.modelPurpose, value = select.value
+  const seq = (modelDefaultSeq.get(purpose) || 0) + 1
+  modelDefaultSeq.set(purpose, seq)
+  // 只提交本次改动的单个 purpose：后端 normalizeModelDefaults 按 key 合并，
+  // 避免把旧快照整包提交覆盖其他用途的并发修改。
   try {
-    const saved = await api('settings_update', { modelDefaults })
+    const saved = await api('settings_update', { modelDefaults: { [purpose]: value } })
+    if (seq !== modelDefaultSeq.get(purpose)) return
     if (saved?.modelDefaults) data.settings.modelDefaults = saved.modelDefaults
-    if (purpose === 'chat') data.settings.defaultModel = select.value
+    if (purpose === 'chat') data.settings.defaultModel = saved?.modelDefaults?.chat ?? value
     settingsInitial = JSON.stringify(settingsFields())
   } catch (error) {
-    select.value = previous
+    if (seq !== modelDefaultSeq.get(purpose)) return
+    select.value = data.settings?.modelDefaults?.[purpose] || ''
     toast('用途默认模型保存失败：' + error.message)
   }
 }, true)
