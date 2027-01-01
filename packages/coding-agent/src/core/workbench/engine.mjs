@@ -198,6 +198,7 @@ export async function engine(home, workflows, registry) {
         input: m.input,
         thinkingLevelMap: m.thinkingLevelMap,
         capabilitySources: m.capabilitySources || null,
+        manualFields: Array.isArray(m.manualFields) ? m.manualFields : [],
         upstreamModel: m.upstreamModel || null,
         provider: m.provider || null,
         hasSamplingParams: !!m.samplingParams && Object.keys(m.samplingParams).length > 0,
@@ -253,7 +254,7 @@ export async function engine(home, workflows, registry) {
       // 用户手动清空的字段（manualFields 中值为 null 或未提供）：删除旧值与旧来源，回到自动识别。
       // （null 不能直接写入 models.json：模型 schema 只接受数字，会令整份配置校验失败。）
       const manual = Array.isArray(m.manualFields) ? m.manualFields : []
-      for (const f of manual) if (fields[f] == null) delete entry[f]
+      for (const f of manual) if (fields[f] == null || fields[f] === '') delete entry[f]
       if (!manual.includes('contextWindow') && entry.contextWindow == null && contextLength != null) entry.contextWindow = contextLength
       if (!manual.includes('maxTokens') && entry.maxTokens == null && maxOutputTokens != null) entry.maxTokens = maxOutputTokens
       if (samplingParams != null) {
@@ -279,10 +280,13 @@ export async function engine(home, workflows, registry) {
         if (entry.capabilitySources[f] === 'gateway' && entry[f] != null) declared[f] = entry[f]
       if (entry.provider) declared.provider = entry.provider
       if (entry.upstreamModel) declared.upstreamModel = entry.upstreamModel
-      const resolved = resolveModelCapabilities(entry, declared).model
+      // 并入旧 declared：清空手动字段后回到自动识别时仍以原网关声明为第一层输入，
+      // 与「恢复自动识别」使用 mm.declared 的行为一致（不被目录/库值临时覆盖）。
+      const mergedDeclared = { ...(oldModels.get(modelId)?.declared || {}), ...declared }
+      const resolved = resolveModelCapabilities(entry, mergedDeclared).model
       // 已清空的手动字段不再保留手动标记（否则界面仍显示手动覆盖）。
       resolved.manualFields = manual.filter((f) => resolved.capabilitySources?.[f] === 'user')
-      resolved.declared = { ...(oldModels.get(modelId)?.declared || {}), ...declared }
+      resolved.declared = mergedDeclared
       models.set(modelId, resolved)
     }
     cfg.providers[id] = {
