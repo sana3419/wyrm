@@ -374,19 +374,22 @@ function adoptSession(next, { keepBrowse = false } = {}) {
   draft = null
   if (drafts.size > 100) {
     const oldest = drafts.keys().next().value
-    drafts.delete(oldest)
-    const evictedEdit = revisions.get(oldest)
-    if (evictedEdit) {
-      // 被淘汰的会话若在编辑中：恢复进入编辑前的待发送列表并释放编辑预填列表。
-      const cur = attPending.get(oldest)
-      if (evictedEdit.previousAttachments?.length) attPending.set(oldest, evictedEdit.previousAttachments)
-      else attPending.delete(oldest)
-      if (cur) {
-        const keep = new Set((evictedEdit.previousAttachments || []).map((x) => x.uid))
-        const original = new Set(data.sessions.find((x) => x.id === oldest)?.messages?.find((m) => m.id === evictedEdit.messageId)?.attachments || [])
-        if (typeof attReleaseEntries === 'function') attReleaseEntries(cur.filter((x) => !keep.has(x.uid)), original)
+    // 不淘汰正在进入的目标会话或当前会话（drafts.set 不刷新旧键顺序，长期使用后 oldest 可能就是 next）。
+    if (oldest !== next && oldest !== id) {
+      drafts.delete(oldest)
+      const evictedEdit = revisions.get(oldest)
+      if (evictedEdit) {
+        // 被淘汰的会话若在编辑中：先移出编辑态，再恢复进入编辑前的待发送列表并释放预填列表。
+        revisions.delete(oldest)
+        const cur = attPending.get(oldest)
+        if (evictedEdit.previousAttachments?.length) attPending.set(oldest, evictedEdit.previousAttachments)
+        else attPending.delete(oldest)
+        if (cur) {
+          const keep = new Set((evictedEdit.previousAttachments || []).map((x) => x.uid))
+          const original = new Set(data.sessions.find((x) => x.id === oldest)?.messages?.find((m) => m.id === evictedEdit.messageId)?.attachments || [])
+          if (typeof attReleaseEntries === 'function') attReleaseEntries(cur.filter((x) => !keep.has(x.uid)), original)
+        }
       }
-      revisions.delete(oldest)
     }
   }
   panelMemory.set(id, panelMode)
@@ -3366,12 +3369,13 @@ document.onclick = async (e) => {
         const trashed = data.sessions.filter((x) => x.deletedAt).map((x) => x.id)
         await api('empty_trash', { permanent: true })
         for (const tid of trashed) {
+          // 先移出编辑态再释放：revisions.previousAttachments 计入引用，留在 Map 里会互相判为仍被引用。
+          const edit = revisions.get(tid)
+          revisions.delete(tid)
           const pending = attPending.get(tid)
           attPending.delete(tid)
           if (pending) attReleaseEntries(pending)
-          const edit = revisions.get(tid)
           if (edit?.previousAttachments?.length) attReleaseEntries(edit.previousAttachments)
-          revisions.delete(tid)
         }
         toast('回收站已清空')
       })
@@ -3392,12 +3396,13 @@ document.onclick = async (e) => {
         await api('purge_session', { id: v, permanent: true, branchHandling: values.branchHandling || 'promote' })
         for (const pid of purged) {
           drafts.delete(pid)
+          // 先移出编辑态再释放，避免 revisions 列表内的同 id 芯片互相判为仍被引用。
+          const purgedEdit = revisions.get(pid)
+          revisions.delete(pid)
           const purgedPending = attPending.get(pid)
           attPending.delete(pid)
           if (purgedPending) attReleaseEntries(purgedPending)
-          const purgedEdit = revisions.get(pid)
           if (purgedEdit?.previousAttachments?.length) attReleaseEntries(purgedEdit.previousAttachments)
-          revisions.delete(pid)
         }
         panelMemory.delete(v)
         changeSelections.delete(v)
