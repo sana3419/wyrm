@@ -1934,6 +1934,7 @@ function localIcons(box) {
     if (!spec) continue
     const svg = lucide.createElement(spec)
     svg.setAttribute('class', i.className)
+    svg.classList.add('lucide-' + i.dataset.lucide)
     i.replaceWith(svg)
   }
 }
