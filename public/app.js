@@ -205,6 +205,32 @@ async function reloadState() {
   // 3 次重取期间仍持续有快照到达：保留已到达的快照数据，不用可能较旧的 /state 覆盖。
   return fresh
 }
+// 把服务端最新模型自动字段并入供应商草稿：以草稿为底保留手动字段/samplingParams/清空字段，
+// 只覆盖非手动字段的来源与值（保存失败回读与后台映射刷新共用）。
+function mergeServerModelsIntoDraft(serverModels) {
+  const serverById = new Map((serverModels || []).map((m) => [m.id, m]))
+  providerDraftModels = providerDraftModels.map((m) => {
+    const sm = serverById.get(m.id)
+    if (!sm) return m
+    const manual = new Set(m.manualFields || [])
+    const merged = { ...m }
+    for (const [k, v] of Object.entries(sm)) {
+      if (k === 'manualFields' || k === 'samplingParams') continue
+      if (!manual.has(k)) merged[k] = v
+    }
+    if (sm.capabilitySources || manual.size) {
+      const src = { ...(sm.capabilitySources || {}) }
+      for (const k of manual) {
+        if (merged[k] != null && merged[k] !== '') src[k] = 'user'
+        else delete src[k]
+      }
+      merged.capabilitySources = src
+    }
+    if (m.manualFields !== undefined) merged.manualFields = m.manualFields
+    if (m.samplingParams !== undefined) merged.samplingParams = m.samplingParams
+    return merged
+  })
+}
 function draw() {
   localIcons(document)
 }
@@ -2377,7 +2403,19 @@ function patch({ type, sessionId, payload: p }) {
       if (pseq !== providersRefreshSeq || !j.payload?.providers) return
       data.providers = j.payload.providers
       if (mseq === modelsRefreshSeq) data.models = j.payload.models
-      if (modal.open && modal.classList.contains('settings-modal') && settingsCategory === 'models' && settingsEditingProvider === null && !providerEditingModel) renderSettingsPanel()
+      if (modal.open && modal.classList.contains('settings-modal') && settingsCategory === 'models') {
+        if (settingsEditingProvider === null && !providerEditingModel) renderSettingsPanel()
+        else {
+          // 正在编辑供应商：不整表单重绘，但把服务端新映射/自动能力并入草稿，
+          // 避免稍后保存供应商时用草稿里的旧 upstreamModel/来源回退刚刷新的结果。
+          const sp = (data.providers || []).find((x) => x.id === settingsEditingProvider)
+          if (sp) {
+            mergeServerModelsIntoDraft(sp.models || [])
+            if (providerEditingModel === null) renderProviderModelArea()
+            else if (!providerModelEditorDirty) renderProviderModelEditor(modal.querySelector('#providerModelEditor'))
+          }
+        }
+      }
     }).catch(() => {})
     return
   }
@@ -4187,6 +4225,8 @@ document.onclick = async (e) => {
       captureSettingsForm()
       settingsCategory = v
       settingsEditingProvider = null
+      providerEditingModel = null
+      providerModelEditorDirty = false
       envEditing = null
       if (v === 'environments') void refreshEnvironments().then(() => {
         if (modal.open && settingsCategory === 'environments' && !envEditing) renderSettingsPanel()
@@ -4211,6 +4251,8 @@ document.onclick = async (e) => {
       break
     case 'settingsback':
       settingsEditingProvider = null
+      providerEditingModel = null
+      providerModelEditorDirty = false
       envEditing = null
       renderSettingsPanel()
       break
@@ -4463,32 +4505,7 @@ document.onclick = async (e) => {
               // 保留用户未保存的表单/草稿输入：只把服务端最新「自动识别字段」并入草稿，
               // 用户手动改过的字段（manualFields）与手动新增/移除的模型保持不动，
               // 避免保存失败后陈旧草稿在下一次重试时覆盖服务端已恢复的能力。
-              const serverById = new Map((sp.models || []).map((m) => [m.id, m]))
-              providerDraftModels = providerDraftModels.map((m) => {
-                const sm = serverById.get(m.id)
-                if (!sm) return m
-                // 以草稿为底保留用户内容（manualFields、samplingParams、用户清空的字段等）；
-                // 仅对非手动字段用服务端最新自动识别值覆盖，并把手动字段的来源标记为 user。
-                const manual = new Set(m.manualFields || [])
-                const merged = { ...m }
-                for (const [k, v] of Object.entries(sm)) {
-                  if (k === 'manualFields' || k === 'samplingParams') continue
-                  if (!manual.has(k)) merged[k] = v
-                }
-                if (sm.capabilitySources || manual.size) {
-                  const src = { ...(sm.capabilitySources || {}) }
-                  // 手动字段即使服务端来源表里没有该键（未知模型 src={}）也标记为 user；
-                  // 已被清空（草稿值 null）的手动字段不标 user，避免列表误显「含手动覆盖」。
-                  for (const k of manual) {
-                    if (merged[k] != null && merged[k] !== '') src[k] = 'user'
-                    else delete src[k]
-                  }
-                  merged.capabilitySources = src
-                }
-                if (m.manualFields !== undefined) merged.manualFields = m.manualFields
-                if (m.samplingParams !== undefined) merged.samplingParams = m.samplingParams
-                return merged
-              })
+              mergeServerModelsIntoDraft(sp.models || [])
               renderProviderModelArea()
             }
           } else if (settingsEditingProvider === null && modal.open && modal.classList.contains('settings-modal') && settingsCategory === 'models' && !envEditing) {

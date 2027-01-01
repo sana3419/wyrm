@@ -83,6 +83,8 @@ function applyAppearance() {
 function openSettingsPanel(category = 'general') {
   settingsCategory = category
   settingsEditingProvider = null
+  providerEditingModel = null
+  providerModelEditorDirty = false
   envEditing = null
   if (category === 'environments' && typeof refreshEnvironments === 'function')
     void refreshEnvironments().then(() => {
