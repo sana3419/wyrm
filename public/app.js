@@ -248,7 +248,7 @@ function mergeServerModelsIntoDraft(serverModels) {
 }
 // 外部变化（映射刷新/另一窗口/删除）后按当前 data.providers 同步供应商草稿与界面：
 // 外部删除的模型从草稿移除（正在编辑则关闭编辑器），供应商被删则返回列表；其余模型合并最新自动字段。
-function syncProviderDraftAfterExternalChange(pid, mid = null) {
+function syncProviderDraftAfterExternalChange(pid, mid = null, { authoritative = false } = {}) {
   if (!(modal.open && modal.classList.contains('settings-modal') && settingsCategory === 'models')) return
   if (settingsEditingProvider === pid) {
     const sp = (data.providers || []).find((x) => x.id === pid)
@@ -262,6 +262,15 @@ function syncProviderDraftAfterExternalChange(pid, mid = null) {
         }
       }
       mergeServerModelsIntoDraft(sp.models || [])
+      if (authoritative && mid) {
+        // 恢复自动识别已清服务端手动覆盖：被恢复模型以服务端条目为准（保留草稿未提交的 samplingParams）。
+        const sm = (sp.models || []).find((m) => m.id === mid)
+        const di = providerDraftModels.findIndex((m) => m.id === mid)
+        if (sm && di >= 0) {
+          const prev = providerDraftModels[di]
+          providerDraftModels[di] = { ...sm, ...(prev.samplingParams !== undefined ? { samplingParams: prev.samplingParams } : {}) }
+        }
+      }
       renderProviderModelArea(providerModelEditorDirty ? providerModelEditorBaseline : null)
     } else {
       settingsEditingProvider = null
@@ -4413,7 +4422,9 @@ document.onclick = async (e) => {
       try {
         updated = await api('model_restore_auto', { providerId: pid, modelId: mid })
       } catch (error) {
-        // 供应商/模型可能已被外部删除：重读权威状态并清理草稿/界面，避免把已删模型保存复活。
+        // 已有更新的同模型恢复请求：旧请求的失败/清理不得干扰新请求。
+        if (restoreAutoSeq.get(restoreKey) !== rseq) break
+        // 供应商/模型可能已被外部删除，或服务端已生效但响应丢失：重读权威状态并清理草稿/界面。
         let applied = false
         for (let i = 0; i < 3 && !applied; i++) {
           const res = await reloadState().catch(() => null)
@@ -4421,7 +4432,7 @@ document.onclick = async (e) => {
           applied = res.applied
         }
         refreshModelControl()
-        if (applied) syncProviderDraftAfterExternalChange(pid, mid)
+        if (applied) syncProviderDraftAfterExternalChange(pid, mid, { authoritative: true })
         toast('恢复自动识别失败：' + (error.message || error))
         break
       }
@@ -4442,7 +4453,7 @@ document.onclick = async (e) => {
           applied = res.applied
         }
         refreshModelControl()
-        if (applied) syncProviderDraftAfterExternalChange(pid, mid)
+        if (applied) syncProviderDraftAfterExternalChange(pid, mid, { authoritative: externalChanged && restoreAutoSeq.get(restoreKey) === rseq })
         break
       }
       const idx = (data.providers || []).findIndex((x) => x.id === pid)
