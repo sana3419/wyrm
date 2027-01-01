@@ -60,7 +60,8 @@
   let errs = [], runInfo = null, runError = '', runErrNode = '', running = false
   let logs = [], activeTab = 'rec', bottomOpen = false
   let pluginCaps = [], flowIds = []
-  let humanReq = null, es = null
+  let humanReq = null, humanBusy = false, es = null
+  const approvalQueue = new FlowApprovalQueue()
   let lastRunParams = '{}', debugTarget = null
   let edgeFrame = 0, toastTimer = 0
   const viewCache = new Map()   // wfId -> {view, sel}
@@ -585,6 +586,22 @@
     markDirty()
   }
 
+  // —— 审批队列 ——
+  function setApprovalItems(items, runId) {
+    approvalQueue.replace(items, runId)
+    humanReq = approvalQueue.current
+  }
+  function clearApprovals() { humanBusy = false; setApprovalItems([]) }
+  async function syncApprovalQueue(runId) {
+    if (!runId) return
+    try {
+      const run = await api('flow_run_get', { runId })
+      if (!run) return
+      const items = run.waitingAll?.length ? run.waitingAll : run.waiting ? [run.waiting] : []
+      setApprovalItems(items, runId)
+    } catch {}
+  }
+
   // —— 底部面板 ——
   const TABS = [['rec', '执行记录'], ['io', '输入输出'], ['log', '日志'], ['err', '错误'], ['art', '产物']]
   function renderBottom() {
@@ -599,9 +616,10 @@
     if (bottomOpen && activeTab === 'log') { const l = q('.fx-loglist'); if (l) l.scrollTop = l.scrollHeight }
   }
   function humanHtml() {
-    return `<div class="fx-human">${icon('shield-alert')}<div class="grow"><b>需要人工确认</b><p>${esc(humanReq.prompt || '请确认是否继续')}（节点 ${esc(humanReq.nodeId)}）</p></div>
-      <button type="button" class="primary" data-a="fc-human-ok">${icon('check')}批准</button>
-      <button type="button" class="outline" data-a="fc-human-no">${icon('x')}拒绝</button></div>`
+    const total = approvalQueue.length
+    return `<div class="fx-human">${icon('shield-alert')}<div class="grow"><b>需要人工确认${total > 1 ? ` · 待审批 ${total} 项` : ''}</b><p>${esc(humanReq.prompt || '请确认是否继续')}（节点 ${esc(humanReq.nodeId)}）</p></div>
+      <button type="button" class="primary" data-a="fc-human-ok" ${humanBusy ? 'disabled' : ''}>${icon('check')}批准</button>
+      <button type="button" class="outline" data-a="fc-human-no" ${humanBusy ? 'disabled' : ''}>${icon('x')}拒绝</button></div>`
   }
   function bottomContent() {
     if (activeTab === 'rec') return recordsHtml()
@@ -745,7 +763,7 @@
     q('.fx-runpop').hidden = true
     lastRunParams = raw || '{}'
     running = true
-    runError = ''; runErrNode = ''; humanReq = null
+    runError = ''; runErrNode = ''; clearApprovals()
     const debugId = debugTarget
     runInfo = null
     bottomOpen = true; activeTab = 'rec'
@@ -769,22 +787,31 @@
       else if (typeof toast === 'function') toast('工作流运行失败：' + cut(e.message, 80), 12000)
     } finally {
       running = false
-      humanReq = null
+      clearApprovals()
       if (!dlg.open && es) { es.close(); es = null }
       if (dlg.open) { renderTop(); renderBottom(); renderStatusBadges() }
     }
   }
   async function resolveHuman(approved) {
-    if (!humanReq) return
-    const { runId, nodeId, nodePath } = humanReq
+    if (!humanReq || humanBusy) return
+    const request = humanReq
+    const { runId, nodeId, nodePath } = request
+    humanBusy = true
+    renderBottom()
     try {
       const r = await api('flow_human_resolve', { runId, nodeId, nodePath, approved })
-      if (!r.resolved) notify('该等待已失效（可能已处理或服务重启）')
-      log('人工' + (approved ? '批准' : '拒绝') + ' · ' + nodeId)
+      if (r.resolved) {
+        approvalQueue.remove(request)
+        humanReq = approvalQueue.current
+        log('人工' + (approved ? '批准' : '拒绝') + ' · ' + (request.prompt || nodeId))
+      } else notify('该等待已失效（可能已处理或服务重启）')
     } catch (e) { notify('提交失败：' + e.message) }
-    humanReq = null
-    renderBottom()
-    renderStatusBadges()
+    finally {
+      humanBusy = false
+      await syncApprovalQueue(runId)
+      renderBottom()
+      renderStatusBadges()
+    }
   }
   async function openVersions() {
     const pop = q('.fx-verpop')
@@ -875,7 +902,7 @@
       if (!prior) throw Error('运行记录不存在')
       q('.fx-recoverpop').hidden = true
       running = true
-      runError = ''; runErrNode = ''; humanReq = null; runInfo = null; debugTarget = null
+      runError = ''; runErrNode = ''; clearApprovals(); runInfo = null; debugTarget = null
       lastRunParams = JSON.stringify(prior.params || {})
       bottomOpen = true; activeTab = 'rec'
       renderTop(); renderBottom(); renderStatusBadges()
@@ -892,7 +919,7 @@
       notify('恢复失败：' + e.message)
     } finally {
       running = false
-      humanReq = null
+      clearApprovals()
       if (dlg.open) { renderTop(); renderBottom(); renderStatusBadges() }
     }
   }
@@ -1347,8 +1374,10 @@
       let msg
       try { msg = JSON.parse(ev.data) } catch { return }
       if (msg.type !== 'flow_human_waiting' || !running) return
-      humanReq = msg.payload || {}
-      log('等待人工确认 · ' + (humanReq.nodeId || ''))
+      const payload = msg.payload || {}
+      approvalQueue.add(payload)
+      humanReq = approvalQueue.current
+      log('等待人工确认 · ' + (humanReq?.prompt || humanReq?.nodeId || ''))
       if (dlg.open) { bottomOpen = true; renderBottom(); renderStatusBadges(); notify('需要人工确认') }
       else if (typeof toast === 'function') toast('工作流等待人工确认，请重新打开画布处理', 15000)
     }
@@ -1388,7 +1417,7 @@
     savedAt = found ? Date.now() : 0
     undoStack = []; redoStack = []
     errs = []; runError = ''; runErrNode = ''
-    if (!running) { runInfo = null; humanReq = null; logs = [] }
+    if (!running) { runInfo = null; clearApprovals(); logs = [] }
     const cached = viewCache.get(wf.id)
     sel = cached?.sel && nodeById(cached.sel) ? cached.sel : null
     view = cached?.view ? { ...cached.view } : { x: 60, y: 60, z: 1 }
