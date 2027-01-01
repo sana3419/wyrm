@@ -6,6 +6,7 @@ let providerDraftModels = []
 let providerModelQuery = ''
 let providerEditingModel = null
 let providerModelEditorDirty = false
+let providerModelEditorBaseline = null // 编辑器最近一次渲染时的模型快照（判断用户改动基线）
 let providerDraftId = ''
 let providerClearKey = false
 let providerFetchSeq = 0
@@ -441,10 +442,20 @@ function providerModelList() {
   return rows || '<p class="hint">没有匹配的模型</p>'
 }
 // 统一渲染模型详情编辑器：重置未保存输入标记，输入即标脏（恢复自动识别不覆盖用户正在输入的内容）。
+function snapshotEditorBaseline() {
+  const m = providerDraftModels.find((x) => x.id === providerEditingModel)
+  if (!m) return null
+  return {
+    name: m.name || '', contextWindow: m.contextWindow, maxTokens: m.maxTokens, reasoning: !!m.reasoning,
+    input: Array.isArray(m.input) ? [...m.input] : ['text'],
+    thinkingLevelMap: m.thinkingLevelMap ? { ...m.thinkingLevelMap } : undefined,
+  }
+}
 function renderProviderModelEditor(editor) {
   if (!editor) return
   editor.innerHTML = providerModelEditor()
   providerModelEditorDirty = false
+  providerModelEditorBaseline = snapshotEditorBaseline()
   editor.oninput = () => { providerModelEditorDirty = true }
 }
 // 模型区域（列表+编辑器）统一重绘：若编辑器里有未保存输入则按控件名保留并在重绘后恢复，
@@ -455,13 +466,15 @@ function editorControlBaseline(baseline, el) {
   const map = baseline.thinkingLevelMap || {}
   const effSupported = (level) => (map[level] === undefined ? !['xhigh', 'max'].includes(level) : map[level] !== null)
   const effVal = (level) => (typeof map[level] === 'string' ? map[level] : '')
+  const inp = Array.isArray(baseline.input) ? baseline.input : ['text']
   switch (el.name) {
     case 'modelName': return baseline.name || ''
-    case 'modelContext': return String(baseline.contextWindow ?? '')
-    case 'modelMaxOutput': return String(baseline.maxTokens ?? '')
+    case 'modelContext': return String(baseline.contextWindow || '')
+    case 'modelMaxOutput': return String(baseline.maxTokens || '')
     case 'modelReasoning': return !!baseline.reasoning
-    case 'modelInputText': return (baseline.input || ['text']).includes('text')
-    case 'modelInputImage': return (baseline.input || ['text']).includes('image')
+    case 'modelInputText': return inp.includes('text')
+    case 'modelInputImage': return inp.includes('image')
+    case 'modelSampling': return ''
   }
   if (el.name.startsWith('effort_')) return effSupported(el.name.slice(7))
   if (el.name.startsWith('effortmap_')) return effVal(el.name.slice(10))
@@ -478,6 +491,12 @@ function renderProviderModelArea(baseline = null) {
   const openDetails = [...area.querySelectorAll('details')].map((d) => d.open)
   let preserved = null
   let focusInfo = null
+  if (oldEditor && providerEditingModel) {
+    const active = document.activeElement
+    if (active && oldEditor.contains(active) && active.name) {
+      focusInfo = { name: active.name, selStart: active.selectionStart, selEnd: active.selectionEnd }
+    }
+  }
   if (oldEditor && providerEditingModel && providerModelEditorDirty) {
     preserved = new Map()
     for (const el of oldEditor.querySelectorAll('input[name],select[name],textarea[name]')) {
@@ -488,10 +507,6 @@ function renderProviderModelArea(baseline = null) {
         if (base !== undefined && String(cur) === String(base)) continue // 未改动：让合并后的新值显示
       }
       preserved.set(el.name, saved)
-    }
-    const active = document.activeElement
-    if (active && oldEditor.contains(active) && active.name) {
-      focusInfo = { name: active.name, selStart: active.selectionStart, selEnd: active.selectionEnd }
     }
   }
   area.innerHTML = providerModelRows()
@@ -507,6 +522,7 @@ function renderProviderModelArea(baseline = null) {
     }
   }
   providerModelEditorDirty = !!preserved && preserved.size > 0
+  providerModelEditorBaseline = snapshotEditorBaseline()
   editor.oninput = () => { providerModelEditorDirty = true }
   if (focusInfo) {
     const el = editor.querySelector('[name="' + focusInfo.name + '"]')

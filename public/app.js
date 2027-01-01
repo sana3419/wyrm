@@ -2424,14 +2424,12 @@ function patch({ type, sessionId, payload: p }) {
           const sp = (data.providers || []).find((x) => x.id === settingsEditingProvider)
           if (sp) {
             const editingMid = providerEditingModel
-            const oldMid = editingMid ? { ...(providerDraftModels.find((m) => m.id === editingMid) || {}) } : null
+            // 基线取编辑器最近一次渲染时的快照（而非可能已被恢复自动识别合并过的草稿）。
+            const baseline = providerModelEditorBaseline
             mergeServerModelsIntoDraft(sp.models || [])
-            if (editingMid === null) renderProviderModelArea()
-            else if (providerModelEditorDirty) {
-              // 用户正在输入：整体重绘模型区域（列表行与提示同步刷新），
-              // 传入旧基线后只保留用户已改动的控件，未改动的自动字段采用服务端新值。
-              renderProviderModelArea(oldMid)
-            } else renderProviderModelEditor(modal.querySelector('#providerModelEditor'))
+            // 统一走区域重绘：列表行/提示/编辑器同步刷新，保留 details 展开与焦点；
+            // 用户正在输入时按基线只保留已改动控件，未改动的自动字段采用服务端新值。
+            renderProviderModelArea(editingMid !== null && providerModelEditorDirty ? baseline : null)
           }
         }
       }
