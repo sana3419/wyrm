@@ -156,6 +156,23 @@ export function order(w) {
   }
   return out
 }
+export const FLOW_WORKFLOW_SCHEMA = 'wyrm-flow-v1'
+export function isFlowWorkflow(w) {
+  return !!w && (w.schema === FLOW_WORKFLOW_SCHEMA || (Array.isArray(w.nodes) && w.nodes.some((n) => n && (Object.hasOwn(n, 'params') || n.body || n.branches))))
+}
+function workflowId(id) {
+  check(typeof id === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(id) && !id.includes('..'), '工作流 ID 无效')
+  return id
+}
+function comparableWorkflow(w) {
+  const { version, updatedAt, restoredFrom, id, ...rest } = w || {}
+  const sort = (value) => {
+    if (Array.isArray(value)) return value.map(sort)
+    if (value && typeof value === 'object') return Object.fromEntries(Object.keys(value).sort().map((key) => [key, sort(value[key])]))
+    return value
+  }
+  return JSON.stringify(sort(rest))
+}
 export function workflowStore(home, registry = { nodes: new Map() }) {
   fs.mkdirSync(home, { recursive: true, mode: 0o700 })
   // Workspace-level retry default; an explicit node.retry always wins. The
@@ -169,7 +186,12 @@ export function workflowStore(home, registry = { nodes: new Map() }) {
 
   const insert = db.prepare('INSERT OR REPLACE INTO templates VALUES (?,?,?)')
   const put = (w) => {
-    order(w)
+    if (isFlowWorkflow(w)) {
+      check(
+        w.name?.trim() && Array.isArray(w.nodes) && w.nodes.length > 0 && w.nodes.length <= 200 && Array.isArray(w.edges),
+        '请提供工作流名称和有效的节点/连线',
+      )
+    } else order(w)
     insert.run(
       w.id,
       [w.name, w.description, ...(w.tags || []), ...w.nodes.flatMap((n) => [n.kind, n.title])].join(' '),
@@ -229,7 +251,7 @@ export function workflowStore(home, registry = { nodes: new Map() }) {
     throw error
   }
   function create(data) {
-    const w = { ...data, id: uid() }
+    const w = { ...data, id: uid(), version: Number.isInteger(data.version) && data.version > 0 ? data.version : 1 }
     db.exec('BEGIN IMMEDIATE')
     try {
       put(w)
@@ -241,6 +263,68 @@ export function workflowStore(home, registry = { nodes: new Map() }) {
       db.exec('ROLLBACK')
       throw error
     }
+  }
+  const versionDir = (id) => path.join(dir, workflowId(id), 'versions')
+  function upsert(data) {
+    const id = workflowId(data?.id)
+    const file = path.join(dir, id, 'workflow.json')
+    const exists = fs.existsSync(file)
+    const previous = exists ? load(file, null) : null
+    check(!exists || previous, '工作流文件损坏，已停止覆盖：' + id)
+    const next = { ...data, id }
+    if (isFlowWorkflow(next)) next.schema = FLOW_WORKFLOW_SCHEMA
+    const currentVersion = previous ? (Number.isInteger(previous.version) && previous.version > 0 ? previous.version : 1) : 0
+    if (previous && comparableWorkflow(previous) === comparableWorkflow(next)) {
+      next.version = currentVersion
+      next.updatedAt = previous.updatedAt
+    } else if (previous) {
+      const archive = path.join(versionDir(id), String(currentVersion) + '.json')
+      if (!fs.existsSync(archive)) save(archive, { ...previous, id, version: currentVersion })
+      next.version = currentVersion + 1
+      next.updatedAt = Date.now()
+    } else {
+      next.version = Number.isInteger(next.version) && next.version > 0 ? next.version : 1
+      next.updatedAt = Date.now()
+    }
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      put(next)
+      save(file, next)
+      db.prepare('DELETE FROM meta WHERE key=?').run('fingerprint')
+      db.exec('COMMIT')
+      return next
+    } catch (error) {
+      db.exec('ROLLBACK')
+      throw error
+    }
+  }
+  function versions(id) {
+    const folder = versionDir(id)
+    if (!fs.existsSync(folder)) return []
+    return fs.readdirSync(folder)
+      .filter((name) => /^\d+\.json$/.test(name))
+      .map((name) => {
+        const version = Number(name.slice(0, -5))
+        const w = load(path.join(folder, name), null)
+        return w ? { version, savedAt: w.updatedAt || fs.statSync(path.join(folder, name)).mtimeMs, name: w.name, nodeCount: w.nodes.length } : null
+      })
+      .filter(Boolean)
+      .sort((a, b) => b.version - a.version)
+  }
+  function getVersion(id, version) {
+    const num = Number(version)
+    check(Number.isInteger(num) && num > 0, '版本号无效')
+    const w = load(path.join(versionDir(id), String(num) + '.json'), null)
+    check(w, '版本不存在')
+    return w
+  }
+  function restoreVersion(id, version) {
+    const w = getVersion(id, version)
+    return upsert({ ...w, id, restoredFrom: Number(version) })
+  }
+  function validate(w) {
+    if (!isFlowWorkflow(w)) order(w)
+    return w
   }
   const get = (id) => {
     const row = db.prepare('SELECT body FROM templates WHERE id=?').get(id)
@@ -273,6 +357,7 @@ export function workflowStore(home, registry = { nodes: new Map() }) {
   function begin(id, cwd, params, approvedTemplate) {
     const w = approvedTemplate ?? get(id)
     check(w, '工作流不存在')
+    check(!isFlowWorkflow(w), '该工作流需在 Flow 画布中运行')
     const run = {
       id: uid(),
       workflowId: id,
@@ -645,5 +730,5 @@ export function workflowStore(home, registry = { nodes: new Map() }) {
     ;(run.params.steering ??= []).push(String(text))
     return true
   }
-  return { search, refresh, create, get, begin, history, execute, resume, steer, setDefaultRetry, close: () => db.close() }
+  return { search, refresh, create, upsert, get, versions, getVersion, restoreVersion, validate, begin, history, execute, resume, steer, setDefaultRetry, close: () => db.close() }
 }

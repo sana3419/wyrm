@@ -63,7 +63,6 @@
   let lastRunParams = '{}', debugTarget = null
   let edgeFrame = 0, toastTimer = 0
   const viewCache = new Map()   // wfId -> {view, sel}
-  const snapshots = new Map()   // wfId -> [{t, version, json}]
   const resCache = new Map()    // resId -> {data, truncated, mime}
   let seq = 0
 
@@ -703,14 +702,14 @@
   }
   async function save() {
     try {
-      await api('flow_save', { workflow: clone(wf) })
+      const saved = await api('flow_save', { workflow: clone(wf) })
+      wf = clone(saved)
+      if (!flowIds.includes(wf.id)) flowIds.push(wf.id)
       savedJson = JSON.stringify(wf)
       savedAt = Date.now()
-      const list = snapshots.get(wf.id) || []
-      list.push({ t: savedAt, version: wf.version || 1, json: savedJson })
-      if (list.length > 20) list.shift()
-      snapshots.set(wf.id, list)
       renderSaved()
+      renderAll()
+      if (!q('.fx-verpop').hidden) openVersions()
       notify('已保存 ' + (wf.name || wf.id))
       log('已保存 v' + (wf.version || 1))
     } catch (e) {
@@ -730,6 +729,7 @@
     q('[data-runenv]').innerHTML = `<option value="local">本机</option>` + envs.filter((e) => e.id !== 'local' && e.type !== 'local').map((e) => `<option value="${esc(e.id)}">${esc(e.name)}${e.connection && e.connection !== 'connected' ? '（' + esc(e.connection) + '）' : ''}</option>`).join('')
     pop.hidden = false
     q('.fx-verpop').hidden = true
+    q('.fx-recoverpop').hidden = true
     icons(pop)
     q('[data-runparams]').focus()
   }
@@ -784,18 +784,114 @@
     renderBottom()
     renderStatusBadges()
   }
-  function openVersions() {
+  async function openVersions() {
     const pop = q('.fx-verpop')
-    const list = snapshots.get(wf.id) || []
-    q('.fx-verlist').innerHTML =
-      `<p class="hint">当前 v${esc(wf.version || 1)} · ${wf.nodes.length} 节点。后端保存最新版本；以下为本次会话的保存快照，可恢复后再保存。</p>` +
-      (list.length
-        ? list.map((sn, i) => `<div class="fx-verrow"><span class="grow">${hhmm(sn.t)} · v${esc(sn.version)} · ${JSON.parse(sn.json).nodes.length} 节点</span><button type="button" class="outline" data-a="fc-snap-restore" data-v="${i}">${icon('history')}恢复</button></div>`).join('')
-        : '<p class="hint">本次会话还没有保存过快照。</p>')
-    q('[data-vernum]').value = wf.version || 1
+    const id = wf.id
+    q('.fx-verlist').innerHTML = '<p class="hint">正在读取服务端版本…</p>'
     pop.hidden = false
     q('.fx-runpop').hidden = true
+    q('.fx-recoverpop').hidden = true
     icons(pop)
+    let list = []
+    try { list = (await api('flow_versions', { id })) || [] } catch (e) { notify('读取版本失败：' + e.message) }
+    if (!dlg.open || !wf || wf.id !== id) return
+    q('.fx-verlist').innerHTML =
+      `<p class="hint">当前 v${esc(wf.version || 1)} · ${wf.nodes.length} 节点。保存时服务端自动递增版本；恢复历史版本会生成一个新的当前版本。</p>` +
+      (list.length
+        ? list.map((item) => `<div class="fx-verrow"><span class="grow">${hhmm(item.savedAt)} · v${esc(item.version)} · ${esc(item.name || wf.name)} · ${item.nodeCount} 节点</span><button type="button" class="outline" data-a="fc-ver-restore" data-v="${item.version}">${icon('history')}恢复</button></div>`).join('')
+        : '<p class="hint">还没有历史版本；首次内容变更保存后会自动归档。</p>')
+    icons(pop)
+  }
+  async function restoreVersion(version) {
+    if (!Number.isInteger(version) || version < 1) return
+    if (!window.confirm('恢复 v' + version + ' 会生成一个新的当前版本；未保存修改可通过撤销找回。继续？')) return
+    try {
+      const restored = await api('flow_restore', { id: wf.id, version })
+      pushUndo()
+      applySnapshot(JSON.stringify(restored))
+      savedJson = JSON.stringify(wf)
+      savedAt = Date.now()
+      q('.fx-verpop').hidden = true
+      renderSaved()
+      notify('已恢复 v' + version + '，当前为 v' + wf.version)
+      log('恢复版本 v' + version + ' → v' + wf.version)
+    } catch (e) { notify('恢复失败：' + e.message) }
+  }
+  function exportFlow() {
+    const blob = new Blob([JSON.stringify(wf, null, 2)], { type: 'application/json' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = (wf.id || 'workflow') + '.json'
+    a.click()
+    setTimeout(() => URL.revokeObjectURL(url), 0)
+    notify('已导出工作流 JSON')
+  }
+  async function importFlow(file) {
+    try {
+      if (file.size > 2 * 1024 * 1024) throw Error('工作流 JSON 不能超过 2MB')
+      const data = JSON.parse(await file.text())
+      if (!data || typeof data !== 'object' || Array.isArray(data) || !Array.isArray(data.nodes) || !Array.isArray(data.edges)) throw Error('工作流需要 nodes/edges 数组')
+      let id = String(data.id || ('import-' + Date.now().toString(36))).replace(/[^A-Za-z0-9._-]/g, '-').replace(/^[.-]+/, '') || ('import-' + Date.now().toString(36))
+      if (flowIds.includes(id)) id += '-' + Date.now().toString(36)
+      pushUndo()
+      wf = { ...data, id, name: String(data.name || '导入工作流'), version: 1 }
+      delete wf.updatedAt
+      delete wf.restoredFrom
+      wf.ui ??= { pos: {} }
+      ensurePositions()
+      savedJson = ''
+      savedAt = 0
+      sel = null
+      errs = []
+      renderAll()
+      q('.fx-verpop').hidden = true
+      notify('已导入，请验证并保存')
+      log('导入工作流 ' + id)
+    } catch (e) { notify('导入失败：' + e.message) }
+  }
+  async function openRecovery() {
+    const pop = q('.fx-recoverpop'), listBox = q('[data-recoverlist]')
+    listBox.innerHTML = '<p class="hint">正在读取运行记录…</p>'
+    pop.hidden = false
+    q('.fx-verpop').hidden = true
+    q('.fx-runpop').hidden = true
+    icons(pop)
+    let runs = []
+    try { runs = (await api('flow_run_list')) || [] } catch (e) { notify('读取运行记录失败：' + e.message) }
+    const labels = { waiting: '等待人工', ready: '待恢复', interrupted: '已中断', failed: '失败' }
+    const items = runs.filter((r) => r.workflow?.id === wf.id && labels[r.status])
+    listBox.innerHTML = items.length
+      ? items.map((r) => `<div class="fx-verrow"><span class="grow">${hhmm(r.updatedAt || r.createdAt)} · ${esc(labels[r.status])} · ${esc(r.waiting?.nodeId || r.runId)}</span><button type="button" class="outline" data-a="fc-recover-run" data-v="${esc(r.runId)}">${icon('play')}继续</button></div>`).join('')
+      : '<p class="hint">当前工作流没有可恢复的运行。</p>'
+    icons(pop)
+  }
+  async function resumeRun(runId) {
+    if (running) return notify('正在运行中，请等待完成')
+    try {
+      const prior = await api('flow_run_get', { runId })
+      if (!prior) throw Error('运行记录不存在')
+      q('.fx-recoverpop').hidden = true
+      running = true
+      runError = ''; runErrNode = ''; humanReq = null; runInfo = null; debugTarget = null
+      lastRunParams = JSON.stringify(prior.params || {})
+      bottomOpen = true; activeTab = 'rec'
+      renderTop(); renderBottom(); renderStatusBadges()
+      log('恢复运行 ' + runId + ' · ' + envLabel(prior.environmentId || 'local'))
+      const t0 = performance.now()
+      const r = await api('flow_resume', { id: wf.id, runId, params: prior.params || {}, environmentId: prior.environmentId, cwd: prior.cwd })
+      runInfo = { ...r, runId, ms: Math.round(performance.now() - t0), params: prior.params || {}, env: prior.environmentId || 'local', at: Date.now(), resumed: true }
+      log('恢复运行完成 · ' + runInfo.ms + ' ms')
+      notify('恢复运行完成')
+    } catch (e) {
+      runError = e.message
+      log('恢复失败：' + e.message, 'err')
+      notify('恢复失败：' + e.message)
+    } finally {
+      running = false
+      humanReq = null
+      if (dlg.open) { renderTop(); renderBottom(); renderStatusBadges() }
+    }
   }
 
   // —— 连线交互 ——
@@ -859,8 +955,12 @@
           ${btn('fc-debug', icon('bug') + '调试', 'outline', '', '选中节点后单节点试运行')}
           ${btn('fc-run', icon('play') + '运行', 'primary')}
           ${btn('fc-save', icon('save') + '保存', 'outline')}
-          ${ib('fc-versions', 'history', '版本与保存快照')}
+          ${ib('fc-import', 'upload', '导入工作流 JSON')}
+          ${ib('fc-export', 'download', '导出工作流 JSON')}
+          ${ib('fc-versions', 'history', '版本历史')}
+          ${ib('fc-recover', 'rotate-ccw', '恢复中断/等待运行')}
         </header>
+        <input type="file" accept="application/json,.json" data-flowfile hidden>
         <div class="fx-main">
           <aside class="fx-lib">
             <div class="fx-libhead"><input type="search" class="fx-libsearch" placeholder="搜索节点…" aria-label="搜索节点"></div>
@@ -900,11 +1000,14 @@
         <div class="row fx-popbtns">${btn('fc-runclose', '取消', 'outline')}${btn('fc-runstart', icon('play') + '开始运行', 'primary')}</div>
       </div>
       <div class="fx-pop fx-verpop" hidden>
-        <h4>${icon('history')}版本</h4>
+        <h4>${icon('history')}版本历史</h4>
         <div class="fx-verlist"></div>
-        <label>版本号<small>version</small></label>
-        <div class="row"><input type="number" min="1" data-vernum>${btn('fc-ver-set', '应用', 'outline')}</div>
         <div class="row fx-popbtns">${btn('fc-verclose', '关闭', 'outline')}</div>
+      </div>
+      <div class="fx-pop fx-recoverpop" hidden>
+        <h4>${icon('rotate-ccw')}恢复运行</h4>
+        <div class="fx-verlist" data-recoverlist></div>
+        <div class="row fx-popbtns">${btn('fc-recover-close', '关闭', 'outline')}</div>
       </div>
       <div class="fx-pop fx-closepop" hidden>
         <h4>${icon('circle-alert')}有未保存更改</h4>
@@ -958,6 +1061,12 @@
     })
     dlg.addEventListener('change', (e) => {
       const t = e.target
+      if (t.matches('[data-flowfile]')) {
+        const file = t.files?.[0]
+        if (file) importFlow(file)
+        t.value = ''
+        return
+      }
       if (t.classList.contains('fx-name')) { pushUndo(); wf.name = t.value; markDirty(); return }
       const n = sel ? nodeById(sel) : null
       if (!n) return
@@ -997,6 +1106,7 @@
       if (pending) return clearPending()
       if (!q('.fx-runpop').hidden) { q('.fx-runpop').hidden = true; return }
       if (!q('.fx-verpop').hidden) { q('.fx-verpop').hidden = true; return }
+      if (!q('.fx-recoverpop').hidden) { q('.fx-recoverpop').hidden = true; return }
       if (!q('.fx-closepop').hidden) { q('.fx-closepop').hidden = true; return }
       closeCanvas()
     })
@@ -1116,26 +1226,12 @@
       case 'fc-human-ok': resolveHuman(true); break
       case 'fc-human-no': resolveHuman(false); break
       case 'fc-verclose': q('.fx-verpop').hidden = true; break
-      case 'fc-ver-set': {
-        const num = Math.floor(Number(q('[data-vernum]').value))
-        if (!Number.isFinite(num) || num < 1) { notify('版本号需为正整数'); break }
-        pushUndo()
-        wf.version = num
-        markDirty()
-        openVersions()
-        notify('版本号已设为 v' + num + '（保存后生效）')
-        break
-      }
-      case 'fc-snap-restore': {
-        const sn = (snapshots.get(wf.id) || [])[Number(v)]
-        if (!sn) break
-        pushUndo()
-        applySnapshot(sn.json)
-        q('.fx-verpop').hidden = true
-        notify('已恢复 ' + hhmm(sn.t) + ' 的快照（未保存）')
-        log('恢复快照 v' + sn.version)
-        break
-      }
+      case 'fc-ver-restore': restoreVersion(Number(v)); break
+      case 'fc-recover': openRecovery(); break
+      case 'fc-recover-close': q('.fx-recoverpop').hidden = true; break
+      case 'fc-recover-run': resumeRun(v); break
+      case 'fc-export': exportFlow(); break
+      case 'fc-import': q('[data-flowfile]').click(); break
       case 'fc-applyjson': {
         const n = sel && nodeById(sel)
         if (!n) break
@@ -1281,7 +1377,7 @@
       .then((caps) => { pluginCaps = (caps || []).filter((c) => c.kind === 'node'); if (dlg.open) renderLibrary() })
       .catch(() => { pluginCaps = [] })
     const found = workflowId ? flows.find((w) => w.id === workflowId) : null
-    if (workflowId && !found) notify('工作流 ' + workflowId + ' 不存在，已新建空白工作流')
+    if (workflowId && !found) { notify('工作流 ' + workflowId + ' 不存在，未创建空白工作流'); return }
     wf = found ? clone(found) : blankFlow()
     wf.ui ??= { pos: {} }
     ensurePositions()
@@ -1298,6 +1394,7 @@
     activeTab = 'rec'
     q('.fx-runpop').hidden = true
     q('.fx-verpop').hidden = true
+    q('.fx-recoverpop').hidden = true
     q('.fx-closepop').hidden = true
     renderAll()
     if (!dlg.open) dlg.showModal()

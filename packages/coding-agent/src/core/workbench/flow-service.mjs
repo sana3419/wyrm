@@ -1,6 +1,7 @@
 // Flow 工作台服务：组合 能力注册/Flow引擎/资源/任务/媒体，供 UI 与 Agent 共用。
 import { createCapabilityRegistry } from '../flow/capability.mjs'
 import { FLOW_LIMITS, runFlow, validateFlow } from '../flow/flow-engine.mjs'
+import { FLOW_WORKFLOW_SCHEMA, isFlowWorkflow } from '@wyrm/agent-core/runtime'
 import * as resources from '../flow/resources.mjs'
 import * as tasks from '../flow/tasks.mjs'
 import * as media from '../flow/media.mjs'
@@ -17,27 +18,40 @@ function safeId(value, label) {
 function writeJson(file, value) {
   fs.mkdirSync(path.dirname(file), { recursive: true })
   const tmp = file + '.tmp'
-  fs.writeFileSync(tmp, JSON.stringify(value, null, 2))
+  const text = JSON.stringify(value, null, 2)
+  fs.writeFileSync(tmp, text === undefined ? 'null' : text)
   fs.renameSync(tmp, file)
 }
 
 export function createFlowService({ home, registry, environments, backend, store, onHumanWaiting }) {
   const capability = createCapabilityRegistry({ home, registry, environments })
   const presets = media.presetStore(home)
-  const flowDir = path.join(home, 'flows')
+  const legacyFlowDir = path.join(home, 'flows')
   const runRoot = path.join(home, 'flow-runs')
-  fs.mkdirSync(flowDir, { recursive: true })
   fs.mkdirSync(runRoot, { recursive: true })
-  const loadFlow = (id) => {
-    try { return JSON.parse(fs.readFileSync(path.join(flowDir, safeId(id, '工作流'), 'workflow.json'), 'utf8')) } catch { return null }
+  // flows/ 是专项 1 的临时新存储；仅回填缺失 ID，绝不覆盖既有 workflows/。
+  if (fs.existsSync(legacyFlowDir)) {
+    for (const entry of fs.readdirSync(legacyFlowDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue
+      try {
+        const wf = JSON.parse(fs.readFileSync(path.join(legacyFlowDir, entry.name, 'workflow.json'), 'utf8'))
+        const id = safeId(wf.id || entry.name, '工作流')
+        if (!store.get(id)) store.upsert({ ...wf, id, schema: FLOW_WORKFLOW_SCHEMA })
+      } catch (error) { console.warn('迁移 Flow 工作流失败:', entry.name, error.message) }
+    }
   }
-  const validate = (wf) => validateFlow(wf, FLOW_LIMITS, (kind) => capability.has(kind))
+  const loadFlow = (id) => store.get(safeId(id, '工作流')) || null
+  const validate = (wf) => {
+    if (!isFlowWorkflow(wf)) {
+      try { store.validate(wf); return [] } catch (error) { return [{ node: null, message: error.message }] }
+    }
+    return validateFlow(wf, FLOW_LIMITS, (kind) => capability.has(kind))
+  }
   const saveFlow = (wf) => {
     const errs = validate(wf)
     if (errs.length) { const e = Error('校验失败'); e.errors = errs; throw e }
     safeId(wf.id, '工作流')
-    writeJson(path.join(flowDir, wf.id, 'workflow.json'), wf)
-    return wf
+    return store.upsert(isFlowWorkflow(wf) ? { ...wf, schema: FLOW_WORKFLOW_SCHEMA } : wf)
   }
   const runDir = (runId) => path.join(runRoot, safeId(runId, '运行'))
   const runFile = (runId) => path.join(runDir(runId), 'run.json')
@@ -59,9 +73,16 @@ export function createFlowService({ home, registry, environments, backend, store
     const run = readRun(ctx.runId)
     if (run?.resolutions && Object.hasOwn(run.resolutions, n.id)) return run.resolutions[n.id]
     const key = humanKey(ctx.runId, n.id)
-    if (humanWaiters.has(key)) return humanWaiters.get(key)
+    if (humanWaiters.has(key)) {
+      const prompt = p.prompt || p.title || '需要人工确认'
+      writeRun(ctx.runId, { status: 'waiting', waiting: { nodeId: n.id, prompt }, resolutions: run?.resolutions || {} })
+      onHumanWaiting?.({ runId: ctx.runId, nodeId: n.id, prompt })
+      return humanWaiters.get(key).promise
+    }
     const prompt = p.prompt || p.title || '需要人工确认'
-    const promise = new Promise((resolve) => humanWaiters.set(key, resolve))
+    let resolveWaiter
+    const promise = new Promise((resolve) => { resolveWaiter = resolve })
+    humanWaiters.set(key, { promise, resolve: resolveWaiter })
     writeRun(ctx.runId, { status: 'waiting', waiting: { nodeId: n.id, prompt }, resolutions: run?.resolutions || {} })
     onHumanWaiting?.({ runId: ctx.runId, nodeId: n.id, prompt })
     return promise
@@ -74,7 +95,7 @@ export function createFlowService({ home, registry, environments, backend, store
     if (waiter) {
       humanWaiters.delete(key)
       writeRun(runId, { status: 'running', waiting: null, resolutions: { ...(run?.resolutions || {}), [nodeId]: value } })
-      waiter(value)
+      waiter.resolve(value)
       return true
     }
     if (run?.status === 'waiting' && run.waiting?.nodeId === nodeId) {
@@ -90,6 +111,7 @@ export function createFlowService({ home, registry, environments, backend, store
     if (prior && !resumeValues) throw Object.assign(Error('运行 ID 已存在，请使用 flow_resume 恢复或新建 runId'), { code: 'EEXIST' })
     wf = wf || prior?.workflow || null
     if (!wf) throw Object.assign(Error('工作流不存在'), { code: 'ENOENT' })
+    if (!isFlowWorkflow(wf)) throw Object.assign(Error('旧版工作流请从工作流目录运行；Flow 画布支持查看、编辑与保存'), { code: 'EINVAL' })
     const provider = await environments.getProvider(environmentId || prior?.environmentId || 'local')
     const effectiveModel = defaultModel || prior?.model || null
     const effectiveParams = params ?? prior?.params ?? {}
@@ -138,6 +160,7 @@ export function createFlowService({ home, registry, environments, backend, store
       writeRun(rid, { status: 'completed', waiting: null, result: result.outputs ?? null, logs: result.state.logs })
       return { runId: rid, ...result }
     } catch (error) {
+      console.error('Flow 运行失败:', error.stack || error.message)
       writeRun(rid, { status: 'failed', waiting: null, error: error.message })
       throw error
     }
@@ -151,7 +174,10 @@ export function createFlowService({ home, registry, environments, backend, store
   return {
     capability, resources, tasks, media, presets,
     validate, saveFlow, loadFlow,
-    listFlows: () => fs.readdirSync(flowDir).map((id) => loadFlow(id)).filter(Boolean),
+    listFlows: () => store.search(''),
+    listVersions: (id) => store.versions(safeId(id, '工作流')),
+    getVersion: (id, version) => store.getVersion(safeId(id, '工作流'), version),
+    restoreVersion: (id, version) => store.restoreVersion(safeId(id, '工作流'), version),
     listRuns: () => fs.readdirSync(runRoot).map((id) => readRun(id)).filter(Boolean).sort((a, b) => b.updatedAt - a.updatedAt),
     getRun: (rid) => { const run = readRun(rid); return run ? { ...run, state: readState(rid) } : null },
     run, resume, resolveHuman,

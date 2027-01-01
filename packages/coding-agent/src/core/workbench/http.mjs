@@ -420,7 +420,9 @@ function envelope(type, sessionId, payload = snapshot()) {
 }
 function emit(type = 'state_updated', sessionId, payload) {
   const body = 'data: ' + JSON.stringify(envelope(type, sessionId, payload)) + '\n\n'
-  for (const res of clients) res.write(body)
+  for (const res of clients) {
+    try { res.write(body) } catch { clients.delete(res) }
+  }
 }
 // State writes are debounced: lifecycle events no longer rewrite the whole
 // workspace.json synchronously. A previous generation is kept so a torn write
@@ -1370,7 +1372,7 @@ const GLOBAL_ACTIONS = new Set([
   'attachment_add', 'attachment_list', 'attachment_read', 'attachment_remove', 'attachment_materialize',
   'list_branches', 'inspect_branch', 'wait_branch', 'stop_branch',
   'settings_get', 'workspace_settings_get', 'session_settings_get', 'model_restore_auto',
-  'capability_search', 'capability_describe', 'capability_invoke', 'flow_list', 'flow_run_list', 'flow_run_get', 'flow_save', 'flow_validate', 'flow_run', 'flow_resume', 'flow_debug', 'flow_human_resolve', 'flow_publish', 'resource_list', 'resource_read', 'resource_transfer', 'resource_release', 'task_list', 'task_cancel', 'media_image', 'media_tts', 'preset_save', 'preset_list', 'plugin_list', 'plugin_inspect', 'plugin_install', 'plugin_enable', 'plugin_disable', 'plugin_rollback', 'plugin_uninstall', 'plugin_index', 'runtime_discover',
+  'capability_search', 'capability_describe', 'capability_invoke', 'flow_list', 'flow_run_list', 'flow_run_get', 'flow_versions', 'flow_version_get', 'flow_restore', 'flow_save', 'flow_validate', 'flow_run', 'flow_resume', 'flow_debug', 'flow_human_resolve', 'flow_publish', 'resource_list', 'resource_read', 'resource_transfer', 'resource_release', 'task_list', 'task_cancel', 'media_image', 'media_tts', 'preset_save', 'preset_list', 'plugin_list', 'plugin_inspect', 'plugin_install', 'plugin_enable', 'plugin_disable', 'plugin_rollback', 'plugin_uninstall', 'plugin_index', 'runtime_discover',
 ])
 // The capability contract the frontend checks against. Every name here must
 // have a case in action(); unknown names are rejected before any state change.
@@ -1383,7 +1385,7 @@ const SERVER_ACTIONS = new Set([
   'move_session', 'history', 'start_child', 'prompt', 'plan', 'rename', 'fork', 'edit_message', 'fork_at', 'model', 'run', 'resume',
   'session_environment',
   'download_file', 'upload_file', 'transfer_file', 'model_restore_auto',
-  'capability_search', 'capability_describe', 'capability_invoke', 'flow_list', 'flow_run_list', 'flow_run_get', 'flow_save', 'flow_validate', 'flow_run', 'flow_resume', 'flow_debug', 'flow_human_resolve', 'resource_list', 'resource_read', 'resource_transfer', 'resource_release', 'task_list', 'task_cancel', 'media_image', 'media_tts', 'preset_save', 'preset_list',
+  'capability_search', 'capability_describe', 'capability_invoke', 'flow_list', 'flow_run_list', 'flow_run_get', 'flow_versions', 'flow_version_get', 'flow_restore', 'flow_save', 'flow_validate', 'flow_run', 'flow_resume', 'flow_debug', 'flow_human_resolve', 'resource_list', 'resource_read', 'resource_transfer', 'resource_release', 'task_list', 'task_cancel', 'media_image', 'media_tts', 'preset_save', 'preset_list',
   'create_branch_advanced', 'branch_diff', 'check_conflicts', 'apply_branch',
   'attachment_add', 'attachment_list', 'attachment_read', 'attachment_remove', 'attachment_materialize',
   'settings_get',
@@ -2297,7 +2299,20 @@ async function action(p) {
     case 'flow_list': return flowService.listFlows()
     case 'flow_run_list': return flowService.listRuns()
     case 'flow_run_get': return flowService.getRun(p.runId)
-    case 'flow_save': return flowService.saveFlow(p.workflow)
+    case 'flow_versions': return flowService.listVersions(p.id)
+    case 'flow_version_get': return flowService.getVersion(p.id, p.version)
+    case 'flow_restore': {
+      const restored = flowService.restoreVersion(p.id, p.version)
+      wfCache = null
+      changed('workflows_updated')
+      return restored
+    }
+    case 'flow_save': {
+      const saved = flowService.saveFlow(p.workflow)
+      wfCache = null
+      changed('workflows_updated')
+      return saved
+    }
     case 'flow_validate': return { errors: flowService.validate(p.workflow) }
     case 'flow_run': return flowService.run(p.workflow || flowService.loadFlow(p.id), p.params, { runId: p.runId, environmentId: p.environmentId || envIdOf(real), cwd: p.cwd, owner: (real || s).id, model: p.model || real?.model || s.model || undefined })
     case 'flow_resume': return flowService.resume(p.workflow || flowService.loadFlow(p.id), p.params, { runId: p.runId, environmentId: p.environmentId || envIdOf(real), cwd: p.cwd, owner: (real || s).id, model: p.model || real?.model || s.model || undefined })
