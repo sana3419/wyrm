@@ -483,7 +483,7 @@ function editorControlBaseline(baseline, el) {
 // 模型区域（列表+编辑器）统一重绘：
 // - 编辑器有未保存输入时按控件名保留；传入 baseline 时只保留「相对基线已改动」的控件，
 //   未改动的自动字段采用合并后的新值（后台映射刷新用）；
-// - 保留 details 展开态与编辑器内焦点/光标位置。
+// - 保留 details 展开态与区域内的焦点/光标位置（编辑器输入框或模型搜索框等）。
 function renderProviderModelArea(baseline = null) {
   const area = modal.querySelector('#providerModelArea')
   if (!area) return

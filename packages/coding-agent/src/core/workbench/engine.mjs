@@ -447,6 +447,8 @@ export async function engine(home, workflows, registry) {
     const cfg = structuredClone(previous)
     delete cfg.providers[id]
     await commitProviders(previous, cfg)
+    // 删除后清理该供应商的未返回模型计数，避免同 ID 重建时沿用旧计数。
+    for (const k of [...missingModelCounts.keys()]) if (k.startsWith(id + '/')) missingModelCounts.delete(k)
     return { ok: true }
   }
   async function providerModels(input) {
