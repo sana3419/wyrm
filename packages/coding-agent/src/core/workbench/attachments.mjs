@@ -53,6 +53,9 @@ export function addAttachment(home, input) {
     list.push(meta)
     writeIndex(home, list)
   }
+  // 记录最近一次添加/复用时间：编辑重发完成时据此保护编辑窗口内被重新添加的附件。
+  meta.touchedAt = Date.now()
+  writeIndex(home, list)
   return meta
 }
 
