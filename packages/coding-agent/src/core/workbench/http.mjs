@@ -289,7 +289,11 @@ if (!recoveryNotice) {
   sweepAttachments(home, sessions, { pendingEdits: state.pendingEdits })
 }
 // 长期运行时墓碑也要能到期回收（启动后不再上传附件时不能只靠 attachment_add 触发）。
-setInterval(() => sweepAttachments(home, sessions, { pendingEdits: state.pendingEdits }), 60 * 60 * 1000).unref?.()
+// 索引缺失/损坏恢复期间（recoveryNotice）sessions 不完整，禁止自动回收；回调异常不得带崩服务。
+setInterval(() => {
+  if (recoveryNotice) return
+  try { sweepAttachments(home, sessions, { pendingEdits: state.pendingEdits }) } catch {}
+}, 60 * 60 * 1000).unref?.()
 // A persisted in_progress run with no live job is an interrupted run, never an
 // automatic replay. Keep its snapshot intact so the user can inspect/resume.
 function recoverInterrupted() {
@@ -1464,7 +1468,9 @@ function purgeSessionData(s) {
     }
   }
   releaseHistory(home, s.messages, others)
-  releaseSessionAttachments(home, s, others)
+  // 删除会话时同步清掉其编辑中快照，避免残留 pendingEdits 误保引用或阻止回收。
+  if (state.pendingEdits) delete state.pendingEdits[s.id]
+  releaseSessionAttachments(home, s, others, state.pendingEdits)
   const shared = new Set(others.flatMap((x) => [
     ...(x.runs || []).map((r) => r.id ?? r), x.lastRun?.id,
     ...(x.messages || []).map((m) => m.runId || m.artifact?.meta?.runId),
@@ -2323,7 +2329,7 @@ async function action(p) {
     }
     case 'attachment_add': {
       const meta = addAttachment(home, { name: p.name, mimeType: p.mimeType, data: p.data, source: p.source, originalPath: p.originalPath, environmentId: p.environmentId })
-      sweepAttachments(home, sessions, { pendingEdits: state.pendingEdits })
+      if (!recoveryNotice) sweepAttachments(home, sessions, { pendingEdits: state.pendingEdits })
       changed('attachments_updated')
       return meta
     }
@@ -3057,7 +3063,9 @@ http
       req.setEncoding('utf8')
       for await (const chunk of req) {
         data += chunk
-        check(data.length < 1000000)
+        // 附件/文件上传经 /api 以 base64 JSON 传输：50MB 原始数据约 67MB，旧 1MB 上限会让
+        // 超过约 750KB 的上传直接失败。上限放到能容纳 50MB 附件并留余量。
+        check(data.length < 72 * 1024 * 1024, '请求体过大（上限 72MB）')
       }
       const request = JSON.parse(data)
       const value = await action(request)

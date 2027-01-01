@@ -65,15 +65,62 @@ function attPendingLists() {
   return lists
 }
 // probe：正在移除/回收的条目。除同 id 外，还要认「尚未拿到 id 的同内容上传中条目」——
-// 服务端按内容去重，它们很可能绑定到同一个 id，保守视为仍在引用。
+// 服务端按 hash+name+source 去重，它们可能绑定到同一个 id，保守视为仍在引用。
 function attSamePendingContent(x, probe) {
   if (!probe || x.id || !['reading', 'uploading'].includes(x.status)) return false
-  if (probe.source === 'workspace') return x.source === 'workspace' && !!probe.originalPath && x.originalPath === probe.originalPath
-  if (probe.source !== 'local' && probe.source !== 'clipboard') return false
-  return x.source === probe.source && x.name === probe.name && x.size === probe.size && x.mimeType === probe.mimeType
+  if (x.source !== probe.source) return false
+  if (probe.source === 'local' || probe.source === 'clipboard')
+    return x.name === probe.name && x.size === probe.size && x.mimeType === probe.mimeType
+  // workspace / artifact 条目在上传完成前没有真实内容可比较，按同名同源保守匹配。
+  return x.name === probe.name
 }
 function attReferencedElsewhere(aid, exceptUid, probe = null) {
   return attPendingLists().some((list) => list.some((x) => x && x.uid !== exceptUid && (x.id === aid || attSamePendingContent(x, probe))))
+}
+// 上传途中草稿被切换/提交/暂存：条目只留在持久化快照（localStorage.wyrmDraft / 草稿暂存）里。
+// 把最终状态写回快照，避免草稿恢复后条目永远停在「准备中」；找不到快照返回 false。
+function attPatchStoredDraft(uid, patch) {
+  const apply = (list) => {
+    const entry = Array.isArray(list) ? list.find((x) => x && x.uid === uid) : null
+    if (!entry) return false
+    Object.assign(entry, patch)
+    delete entry.progress
+    return true
+  }
+  let patched = false
+  try {
+    const stored = JSON.parse(localStorage.wyrmDraft || 'null')
+    if (stored && apply(stored.attachments)) {
+      localStorage.wyrmDraft = JSON.stringify(stored)
+      patched = true
+    }
+  } catch {}
+  if (typeof draftStash === 'function') {
+    const stash = draftStash()
+    let dirty = false
+    for (const d of stash) if (apply(d?.attachments)) dirty = true
+    if (dirty) {
+      try { localStorage.wyrmDraftStash = JSON.stringify(stash); patched = true } catch {}
+    }
+  }
+  return patched
+}
+// 页面刷新会中断进行中的读取/上传：持久化草稿里遗留的 reading/uploading 条目改为可移除的
+// 失败态，否则草稿恢复后永远停在「准备中」且阻止发送。
+function attSanitizeDraft(list) {
+  if (!Array.isArray(list)) return list
+  for (const a of list) if (a && (a.status === 'reading' || a.status === 'uploading')) {
+    a.status = 'error'
+    a.error = '上传已中断，请移除后重新添加'
+    delete a.progress
+  }
+  return list
+}
+// target 是否仍是当前活跃的待发送列表（切会话/切草稿后旧数组引用仍在，但已不是活跃列表）。
+function attListIsActive(target) {
+  if (!target) return false
+  if (draft) return target === draft.attachments
+  return !!id && id !== 'draft' && attPending.get(id) === target
 }
 // 上传途中用户已移除条目：服务端刚落盘的对象没有引用，主动解除，避免孤儿存储。
 function attDropOrphan(aid, entry) {
@@ -122,22 +169,20 @@ async function attAddFiles(files, source = 'local') {
         source,
         environmentId: envId,
       })
-      // 用户可能在上传期间已点 × 移除：不再复活，并回收刚写入的存储。
-      if (!target.includes(entry)) { attDropOrphan(meta.id, entry); continue }
-      Object.assign(entry, {
-        id: meta.id,
-        name: meta.name,
-        mimeType: meta.mimeType,
-        size: meta.size,
-        source: meta.source,
-        status: 'ready',
-      })
+      // 用户可能在上传期间已点 × 移除（回收孤儿）或切走草稿（写回持久化快照）。
+      const patch = { id: meta.id, name: meta.name, mimeType: meta.mimeType, size: meta.size, source: meta.source, status: 'ready' }
+      if (!attListIsActive(target) || !target.includes(entry)) {
+        if (!attPatchStoredDraft(entry.uid, patch)) attDropOrphan(meta.id, entry)
+        continue
+      }
+      Object.assign(entry, patch)
       delete entry.progress
       if (attIsImage(entry)) attThumbCache.set(meta.id, 'data:' + meta.mimeType + ';base64,' + data)
     } catch (error) {
       entry.status = 'error'
       entry.error = error.message || '添加失败'
       entry.retry = { kind: 'file', file }
+      if (!attListIsActive(target) || !target.includes(entry)) attPatchStoredDraft(entry.uid, { status: 'error', error: entry.error })
     }
     attRefresh()
   }
@@ -146,6 +191,7 @@ async function attAddFiles(files, source = 'local') {
 async function attAddWorkspaceFile(path, filePreviewHint = null) {
   if (!s || !path) return
   const target = attList()
+  const envId = envIdOf(s)
   const entry = {
     uid: crypto.randomUUID(),
     name: String(path).split(/[\\/]/).filter(Boolean).pop() || path,
@@ -159,17 +205,20 @@ async function attAddWorkspaceFile(path, filePreviewHint = null) {
   attRefresh()
   try {
     const file = await api('download_file', { relativePath: path })
-    if (!target.includes(entry)) return
     const meta = await api('attachment_add', {
       name: file.name,
       mimeType: file.mime,
       data: file.data,
       source: 'workspace',
       originalPath: path,
-      environmentId: envIdOf(s),
+      environmentId: envId,
     })
-    if (!target.includes(entry)) { attDropOrphan(meta.id, entry); return }
-    Object.assign(entry, { id: meta.id, name: meta.name, mimeType: meta.mimeType, size: meta.size, status: 'ready' })
+    const patch = { id: meta.id, name: meta.name, mimeType: meta.mimeType, size: meta.size, status: 'ready' }
+    if (!attListIsActive(target) || !target.includes(entry)) {
+      if (!attPatchStoredDraft(entry.uid, patch)) attDropOrphan(meta.id, entry)
+      return
+    }
+    Object.assign(entry, patch)
     if (attIsImage(entry)) {
       const uri = filePreviewHint?.image || 'data:' + meta.mimeType + ';base64,' + file.data
       attThumbCache.set(meta.id, uri)
@@ -178,6 +227,7 @@ async function attAddWorkspaceFile(path, filePreviewHint = null) {
     entry.status = 'error'
     entry.error = error.message || '读取工作区文件失败'
     entry.retry = { kind: 'workspace', path }
+    if (!attListIsActive(target) || !target.includes(entry)) attPatchStoredDraft(entry.uid, { status: 'error', error: entry.error })
   }
   attRefresh()
 }
@@ -185,6 +235,7 @@ async function attAddWorkspaceFile(path, filePreviewHint = null) {
 async function attAddArtifact(art) {
   if (!art) return toast('产物不可用')
   const target = attList()
+  const envId = envIdOf(s)
   const name = art.meta?.name || (typeof artifactName === 'function' ? artifactName(art) : art.type) || '产物'
   const entry = { uid: crypto.randomUUID(), name, mimeType: 'application/octet-stream', size: 0, source: 'artifact', status: 'uploading' }
   target.push(entry)
@@ -204,14 +255,19 @@ async function attAddArtifact(art) {
       for (let i = 0; i < bytes.length; i += 8192) bin += String.fromCharCode(...bytes.subarray(i, i + 8192))
       data = btoa(bin)
     }
-    const meta = await api('attachment_add', { name, mimeType: mime, data, source: 'artifact', environmentId: envIdOf(s) })
-    if (!target.includes(entry)) { attDropOrphan(meta.id, entry); return }
-    Object.assign(entry, { id: meta.id, name: meta.name, mimeType: meta.mimeType, size: meta.size, status: 'ready' })
+    const meta = await api('attachment_add', { name, mimeType: mime, data, source: 'artifact', environmentId: envId })
+    const patch = { id: meta.id, name: meta.name, mimeType: meta.mimeType, size: meta.size, status: 'ready' }
+    if (!attListIsActive(target) || !target.includes(entry)) {
+      if (!attPatchStoredDraft(entry.uid, patch)) attDropOrphan(meta.id, entry)
+      return
+    }
+    Object.assign(entry, patch)
     if (attIsImage(entry)) attThumbCache.set(meta.id, 'data:' + meta.mimeType + ';base64,' + data)
   } catch (error) {
     entry.status = 'error'
     entry.error = error.message || '添加产物失败'
     entry.retry = { kind: 'artifact', art }
+    if (!attListIsActive(target) || !target.includes(entry)) attPatchStoredDraft(entry.uid, { status: 'error', error: entry.error })
   }
   attRefresh()
 }

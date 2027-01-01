@@ -248,7 +248,11 @@ function newDraft() {
 function loadDraft() {
   try {
     const value = JSON.parse(localStorage.wyrmDraft || 'null')
-    if (value?.draftId) return { ...newDraft(), ...value, messages: [], plan: [], children: [], runs: [] }
+    if (value?.draftId) {
+      const d = { ...newDraft(), ...value, messages: [], plan: [], children: [], runs: [] }
+      if (typeof attSanitizeDraft === 'function') attSanitizeDraft(d.attachments)
+      return d
+    }
   } catch {}
   return newDraft()
 }
@@ -283,7 +287,8 @@ function resetDraftFolder(cwd, envId) {
   gitInfo = { current: '', local: [] }
   saveDraft()
 }
-function startDraft(cwd, fresh = false, envId = null) {
+function startDraft(cwd, fresh = false, envId = null, { keepBrowse = false } = {}) {
+  const preserveBrowse = keepBrowse && browsing()
   closeMenu()
   closeContextPopover()
   if (!draft && id) panelMemory.set(id, panelMode)
@@ -312,9 +317,11 @@ function startDraft(cwd, fresh = false, envId = null) {
   id = 'draft'
   gitCwd = ''
   gitInfo = { current: '', local: [] }
-  mode = 'chat'
-  flowSession = false
-  history = null
+  if (!preserveBrowse) {
+    mode = 'chat'
+    flowSession = false
+    history = null
+  }
   terminalId = ''
   filePath = ''
   filePreview = null
@@ -385,8 +392,8 @@ function adoptSession(next, { keepBrowse = false } = {}) {
   suggest()
 }
 async function switchTo(next, options) {
-  if (next === 'draft' || !next) return startDraft()
-  if (!data.sessions.some((x) => x.id === next)) data = (await (await fetch('/state')).json()).payload
+  if (next === 'draft' || !next) return startDraft(undefined, false, null, options)
+  if (!data.sessions.some((x) => x.id === next)) { modelsRefreshSeq++; data = (await (await fetch('/state')).json()).payload }
   adoptSession(next, options)
   modal.close()
   closePanels()
@@ -982,7 +989,8 @@ function fileScope() {
   return JSON.stringify([id, envIdOf(s), s?.cwd, s && sessionConfig().mode === 'full'])
 }
 function refreshFileScope() {
-  const key = fileScope()
+  // 归属键不含会话 id：同工作区会话切换时保留各自恢复的文件视图（与 stash/restore 一致）。
+  const key = fileViewScope()
   if (key === inspectedScope) return false
   inspectedScope = key
   fileItems = filePreview = null
@@ -2003,7 +2011,7 @@ function render() {
     const next = sidebarSorted(data.sessions.filter((x) => !x.archivedAt && !x.deletedAt))[0]
     if (next) adoptSession(next.id, { keepBrowse: true })
     else {
-      startDraft()
+      startDraft(undefined, false, null, { keepBrowse: true })
       return
     }
   }
@@ -2284,7 +2292,7 @@ function patch({ type, sessionId, payload: p }) {
   if (type === 'providers_updated' && p?.mappingChanged?.length) {
     const lines = p.mappingChanged.map((c) => (c.id || '') + ': ' + (c.from || '?') + ' → ' + (c.to || '?')).join('\n')
     show('模型映射已更新', '<p>以下模型的上游映射发生变化，能力已重新识别：</p><pre class="output">' + esc(lines) + '</pre>', '知道了', null)
-    fetch('/state').then((r) => r.json()).then((j) => { if (j.payload?.providers) { data.providers = j.payload.providers; data.models = j.payload.models; if (modal.open && settingsCategory === 'models') renderSettingsPanel() } })
+    modelsRefreshSeq++; fetch('/state').then((r) => r.json()).then((j) => { if (j.payload?.providers) { data.providers = j.payload.providers; data.models = j.payload.models; if (modal.open && settingsCategory === 'models') renderSettingsPanel() } })
     return
   }
   const target = data?.sessions.find((x) => x.id === sessionId)
@@ -2711,17 +2719,19 @@ async function send(text, action = 'prompt') {
       const stored = localStorage.wyrmDraft
       if (stored && JSON.parse(stored).draftId === submitted.draftId) localStorage.removeItem('wyrmDraft')
       if (draft !== submitted) return
-      if (!data.sessions.some((x) => x.id === result.id)) data = (await (await fetch('/state')).json()).payload
+      if (!data.sessions.some((x) => x.id === result.id)) { modelsRefreshSeq++; data = (await (await fetch('/state')).json()).payload }
       if (draft !== submitted) return
       // 草稿已提交为会话：清空 draft 后经统一 adoptSession 切到新会话，
       // 面板/文件/终端缓存与 id 一起换，不再手改 id。
+      const typedNow = input.value
       draft = null
       adoptSession(result.id)
       drafts.delete('draft')
-      if (input.value === text) {
+      // 等待期间用户可能续打了新内容：adoptSession 会按新会话草稿覆盖输入框，这里恢复。
+      if (typedNow === text) {
         input.value = ''
         input.style.height = ''
-      }
+      } else input.value = typedNow
       suggest()
       render()
       input.focus()
@@ -2907,6 +2917,7 @@ document.onclick = async (e) => {
       startDraft(undefined, true)
       draft = { ...newDraft(), branch: '', createBranch: false, independent: false, ...d,
         preferences: { ...(d.preferences || {}) }, draftId: crypto.randomUUID() }
+      if (typeof attSanitizeDraft === 'function') attSanitizeDraft(draft.attachments)
       gitCwd = ''
       input.value = d.text
       localStorage.wyrmDraftStash = JSON.stringify(draftStash().filter((x) => x.draftId !== v))
@@ -3273,7 +3284,7 @@ document.onclick = async (e) => {
       break
     case 'restoretrash':
       await api('restore_session', { id: v })
-      data = (await (await fetch('/state')).json()).payload
+      modelsRefreshSeq++; data = (await (await fetch('/state')).json()).payload
       if (modal.open && settingsCategory === 'data') renderSettingsPanel()
       toast('已恢复会话')
       break
@@ -3446,7 +3457,7 @@ document.onclick = async (e) => {
       break
     case 'restoresession':
       await api('archive', { id: v, value: false })
-      data = (await (await fetch('/state')).json()).payload
+      modelsRefreshSeq++; data = (await (await fetch('/state')).json()).payload
       renderSettingsPanel()
       render()
       break
@@ -4052,7 +4063,7 @@ document.onclick = async (e) => {
         for (const event of ['pre_tool', 'post_tool', 'session_end']) config[event] = String(form['hook_' + event] || '').split('\n').map((x) => x.trim()).filter(Boolean)
         await api('hooks', { config: JSON.stringify(config) })
       }
-      data = (await (await fetch('/state')).json()).payload
+      modelsRefreshSeq++; data = (await (await fetch('/state')).json()).payload
       delete settingsDraft[savedPage]
       if (modal.open && modal.classList.contains('settings-modal')) renderSettingsPanel()
       render()
@@ -4081,7 +4092,7 @@ document.onclick = async (e) => {
     case 'deleteprovider':
       show('删除供应商', '<p>将删除该供应商及其模型配置。历史会话仍保留，但需要重新选择模型。</p>', '删除', async () => {
         await api('provider_delete', { id: v })
-        data = (await (await fetch('/state')).json()).payload
+        modelsRefreshSeq++; data = (await (await fetch('/state')).json()).payload
         renderSettingsPanel()
       })
       break
@@ -4213,8 +4224,7 @@ document.onclick = async (e) => {
         headers: form.providerHeaders || undefined,
         models: providerDraftModels.map((m) => ({ ...m, selected: undefined })),
       })
-      modelsRefreshSeq++
-      data = (await (await fetch('/state')).json()).payload
+      modelsRefreshSeq++; data = (await (await fetch('/state')).json()).payload
       settingsEditingProvider = null
       renderSettingsPanel()
       toast('供应商已保存')
@@ -4252,7 +4262,7 @@ document.onclick = async (e) => {
     case 'refreshcaps': {
       toast('正在从上游刷新模型能力…')
       await api('provider_refresh_capabilities', { id: v })
-      data = (await (await fetch('/state')).json()).payload
+      modelsRefreshSeq++; data = (await (await fetch('/state')).json()).payload
       renderSettingsPanel()
       render()
       toast('模型能力已按上游声明更新')
@@ -4278,7 +4288,7 @@ document.onclick = async (e) => {
     case 'savesearch':
       await api('search_settings', searchFormDraft())
       searchKeyClear = { search: false, fetch: false }
-      data = (await (await fetch('/state')).json()).payload
+      modelsRefreshSeq++; data = (await (await fetch('/state')).json()).payload
       renderSettingsPanel()
       toast('搜索设置已保存')
       break

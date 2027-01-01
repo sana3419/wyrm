@@ -500,23 +500,11 @@ function openLocalFolder(initial, intent = 'switch', query = '') {
   const list = el('.folder-browser'), path = el('[name=path]'), search = el('[type=search]'), hidden = el('[type=checkbox]')
   const up = el('[data-control=up]'), select = el('[data-control=select]'), error = el('.folder-error'), homeLabel = el('.folder-home')
   let serial = 0, parent, cwd, timer, home = envOf(envId)?.info?.home || ''
-  // 目标环境是 Windows 时用 win32 路径语义拼接子目录。
+  // 目标环境是 Windows 时用 win32 路径语义拼接子目录；归一与包含判断见 path-util.js。
   const winPaths = envOf(envId)?.info?.os === 'windows' || /^[A-Za-z]:[\\/]/.test(home)
-  const sep = winPaths ? '\\' : '/'
-  const joinDir = (base, name) => winPaths
-    ? base.replace(/[\\/]+$/, '') + sep + name
-    : (base === '/' ? '' : base) + '/' + name
-  // 目录包含判断按目标环境路径语义归一：Windows 下 '\' 与 '/' 等价、盘符大小写不敏感。
-  const normPath = (p) => {
-    const v = String(p || '').replace(/\\/g, '/').replace(/\/+$/, '')
-    return (winPaths ? v.toLowerCase() : v) || '/'
-  }
-  const withinBase = (p) => {
-    if (!base) return true
-    const b = normPath(base), c = normPath(p)
-    return c === b || c.startsWith(b === '/' ? '/' : b + '/')
-  }
-  const samePath = (a, b) => normPath(a) === normPath(b)
+  const joinDir = (base, name) => wyrmJoinDir(base, name, winPaths)
+  const withinBase = (p) => wyrmWithinBase(p, base, winPaths)
+  const samePath = (a, b) => wyrmSamePath(a, b, winPaths)
   if (home) homeLabel.textContent = 'home：' + home
   const base = intent === 'worktree' ? initial : null
   hidden.checked = !!base

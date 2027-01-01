@@ -35,14 +35,14 @@ export function addAttachment(home, input) {
   if (!fs.existsSync(obj)) fs.writeFileSync(obj, data, { mode: 0o600 })
   const list = readIndex(home)
   // 同内容+同名+同源去重，复用对象与元数据；已被删除（墓碑）的同内容附件再次添加时复活，
-  // 并刷新来源环境/原始路径（同一文件从另一环境重新上传后预览应显示新来源）。
+  // 并刷新来源环境/原始路径。仅复活时刷新：普通去重命中可能来自另一环境/路径的同名同内容
+  // 文件（如两个仓库的 README.md），不能改写旧会话附件的来源。
   let meta = list.find((m) => m.objectId === hash && m.name === input.name && m.source === (input.source || 'local'))
-  if (meta) {
-    let dirty = false
-    if (meta.removedAt) { delete meta.removedAt; dirty = true }
-    if (input.environmentId != null && input.environmentId !== meta.environmentId) { meta.environmentId = input.environmentId; dirty = true }
-    if (input.originalPath && input.originalPath !== meta.originalPath) { meta.originalPath = input.originalPath; dirty = true }
-    if (dirty) writeIndex(home, list)
+  if (meta?.removedAt) {
+    delete meta.removedAt
+    if (input.environmentId != null) meta.environmentId = input.environmentId
+    if (input.originalPath) meta.originalPath = input.originalPath
+    writeIndex(home, list)
   }
   if (!meta) {
     meta = {
@@ -136,11 +136,11 @@ export function sweepAttachments(home, sessions, { now = Date.now(), graceMs = A
   return { removed }
 }
 // 会话删除时回收其独占附件对象（元数据保留与否由调用方决定）。
-export function releaseSessionAttachments(home, session, sessions) {
+export function releaseSessionAttachments(home, session, sessions, pendingEdits = null) {
   const ids = new Set([...(session.attachments || []), ...(session.messages || []).flatMap((m) => m.attachments || [])])
   for (const id of ids) {
-    const others = attachmentRefs(sessions.filter((s) => s.id !== session.id), id)
-    if (!others.length) removeAttachment(home, id, [])
+    const others = attachmentRefs(sessions.filter((s) => s.id !== session.id), id, pendingEdits)
+    if (!others.length) removeAttachment(home, id, [], pendingEdits)
   }
 }
 
