@@ -1533,7 +1533,7 @@ function closeContextPopover() {
   contextObserver?.disconnect()
   contextObserver = null
   contextAnchor()?.setAttribute('aria-expanded', 'false')
-  contextPopover.remove()
+  animateOut(contextPopover)
   contextPopover = null
 }
 function placeContextPopover() {
@@ -1795,8 +1795,8 @@ activity.append(dragon, activityLabel)
 const motionPreference = matchMedia('(prefers-reduced-motion: reduce)')
 // Keep the horns and eye rigid. The two bends and the tapered tail follow
 // the head at progressively later phases.
-const poses = Array.from({ length: 32 }, (_, frame) => {
-  const t = frame * Math.PI / 16
+const poses = Array.from({ length: 48 }, (_, frame) => {
+  const t = frame * Math.PI / 24
   return silhouette.replace(/(\d+) (\d+)/g, (_, xs, ys) => {
     const x = Number(xs), y = Number(ys)
     const head = x >= 66 && y <= 40
@@ -1808,7 +1808,7 @@ const poses = Array.from({ length: 32 }, (_, frame) => {
     return (x + dx).toFixed(1) + ' ' + (y + dy).toFixed(1)
   })
 })
-let swimFrame = 0, swimPhase = 0, swimTime = 0, lastPose = -1
+let swimFrame = 0, swimPhase = 0, swimTime = 0, lastPose = -1, swimPeriod = 1730
 function swim(now) {
   swimFrame = 0
   if (!dragon.isConnected || feed.hidden || document.hidden || motionPreference.matches ||
@@ -1818,8 +1818,11 @@ function swim(now) {
     swimTime = 0
     return
   }
-  const period = dragon.dataset.phase === 'executing' ? 1180 : 1730
-  if (swimTime) swimPhase = (swimPhase + Math.min(now - swimTime, 80) / period) % 1
+  // Ease the swim speed toward the phase target so thinking↔executing↔replying
+  // transitions glide instead of snapping.
+  const target = dragon.dataset.phase === 'executing' ? 1180 : 1730
+  swimPeriod += (target - swimPeriod) * 0.08
+  if (swimTime) swimPhase = (swimPhase + Math.min(now - swimTime, 80) / swimPeriod) % 1
   swimTime = now
   const pose = Math.floor(swimPhase * poses.length)
   if (pose !== lastPose) dragonBody.setAttribute('d', poses[pose])
@@ -1893,6 +1896,7 @@ function flushDeltas() {
         box = $('#messages').lastElementChild
       }
       localIcons(box)
+      box.classList.add('msg-enter')
     } else if (change.refresh) {
       const expanded = [...box.querySelectorAll('[open][data-detail]')].map((x) => x.dataset.detail)
       box.innerHTML = messageBody(m, i)

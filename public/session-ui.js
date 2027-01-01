@@ -1,11 +1,21 @@
 // Menus are siblings of the workbench, so scrolling panels cannot clip them.
 let activeMenu
+function motionOff() {
+  return matchMedia('(prefers-reduced-motion: reduce)').matches || document.documentElement.classList.contains('reduce-motion')
+}
+// Animate a surface out before removing it; instant when motion is reduced.
+function animateOut(el, dur = 120) {
+  if (!el) return
+  if (motionOff()) { el.remove(); return }
+  el.classList.add('closing')
+  setTimeout(() => el.remove(), dur)
+}
 function closeMenu(restoreFocus = false) {
   const previous = activeMenu
   if (!previous) return
   activeMenu = null
-  previous.root.remove()
-  previous.sub?.remove()
+  animateOut(previous.root)
+  animateOut(previous.sub)
   previous.trigger?.removeAttribute('aria-expanded')
   if (restoreFocus && previous.trigger?.isConnected) previous.trigger.focus({ preventScroll: true })
 }
