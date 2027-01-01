@@ -94,20 +94,28 @@ export function extractModelMeta(row) {
   if (name && name !== row.id) meta.name = String(name)
   if (typeof row.reasoning === 'boolean') meta.reasoning = row.reasoning
   else if (typeof row.supports_reasoning === 'boolean') meta.reasoning = row.supports_reasoning
+  const thinkingMap = row.thinkingLevelMap || row.thinking_level_map
+  if (thinkingMap && typeof thinkingMap === 'object' && !Array.isArray(thinkingMap)) {
+    const normalized = {}
+    for (const [level, value] of Object.entries(thinkingMap)) {
+      if (value === null || typeof value === 'string') normalized[level] = value
+    }
+    if (Object.keys(normalized).length) meta.thinkingLevelMap = normalized
+  }
   const modalities = row.input_modalities || row.capabilities?.input_modalities || row.modalities
   if (Array.isArray(modalities)) meta.input = modalities.includes('image') ? ['text', 'image'] : ['text']
   if (row.supports_vision === true || row.capabilities?.vision === true) meta.input = ['text', 'image']
   return meta
 }
 
-// Conservative local library for well-known families, used only when the
-// upstream is silent. Values are widely documented defaults, marked as library.
+// Conservative local library for well-known context windows, used only when the
+// upstream is silent. Reasoning support and effort mappings are never inferred.
 const CAPABILITY_LIBRARY = [
-  [/^claude-/, { contextWindow: 200000, reasoning: true }],
+  [/^claude-/, { contextWindow: 200000 }],
   [/^gpt-4o|^gpt-4\.1|^gpt-4-turbo|^chatgpt-4o/, { contextWindow: 128000 }],
-  [/^gpt-5|^o[134](?:-|$)/, { contextWindow: 400000, reasoning: true }],
+  [/^gpt-5|^o[134](?:-|$)/, { contextWindow: 400000 }],
   [/^gemini-/, { contextWindow: 1000000 }],
-  [/^deepseek-(chat|reasoner|v3|r1)/, { contextWindow: 128000, reasoning: true }],
+  [/^deepseek-(chat|reasoner|v3|r1)/, { contextWindow: 128000 }],
   [/^qwen/, { contextWindow: 128000 }],
   [/^step-/, { contextWindow: 128000 }],
   [/^glm-/, { contextWindow: 128000 }],
@@ -124,7 +132,7 @@ export function mergeModelCapabilities(saved, discovered) {
   const out = { ...saved }
   const lib = libraryCapabilities(saved.id)
   const src = { ...lib, ...discovered }
-  for (const field of ['name', 'contextWindow', 'maxTokens', 'reasoning', 'input']) {
+  for (const field of ['name', 'contextWindow', 'maxTokens', 'reasoning', 'thinkingLevelMap', 'input']) {
     if (out[field] == null && src[field] != null) out[field] = src[field]
   }
   return out

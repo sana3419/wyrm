@@ -16,6 +16,7 @@
   "scripts": {
     "start": "node server.mjs",
     "build": "node scripts/build.mjs",
+    "test": "npm run build && node --test packages/coding-agent/test/provider-catalog.test.mjs",
     "prepare": "npm run build",
     "extensions:install": "node scripts/install-extensions.mjs",
     "migrate:luma": "node scripts/migrate.mjs",
