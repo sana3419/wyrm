@@ -247,7 +247,6 @@ function attChipHtml(a) {
     inner +
     '<span class="att-info"><b class="att-name">' + esc(a.name) + '</b><small>' + status + '</small></span>' +
     (click ? '</button>' : '</span>') +
-    (failed ? ib('attretry', 'rotate-cw', '重试', a.uid, 'att-x') : '') +
     ib('attremove', 'x', '移除附件', a.uid, 'att-x') +
     '</div>'
   )

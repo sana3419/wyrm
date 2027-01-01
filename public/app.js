@@ -14,7 +14,7 @@ const brand =
   '<svg class="logo brand-wyrm" viewBox="0 0 100 100" width="35" height="35" role="img" aria-label="Wyrm"><path fill="#6951df" fill-rule="evenodd" d="' + WYRM_PATH + '"/></svg><span class="name">Wyrm</span>'
 const icon = (name, cl = '') => '<i data-lucide="' + name + '" class="' + cl + '"></i>'
 const btn = (a, txt, cl = '', v = '', title = '') =>
-  '<button type="button" class="' +
+  '<button type="button" class="btn ' +
   cl +
   '" data-a="' +
   a +
@@ -22,10 +22,12 @@ const btn = (a, txt, cl = '', v = '', title = '') =>
   esc(v) +
   '" title="' +
   esc(title) +
-  '">' +
+  '"' +
+  (title ? ' aria-label="' + esc(title) + '"' : '') +
+  '>' +
   txt +
   '</button>'
-const ib = (a, i, title, v = '', cl = '') => btn(a, icon(i), 'icon ' + cl, v, title)
+const ib = (a, i, title, v = '', cl = '') => btn(a, icon(i), 'icon-btn icon ' + cl, v, title)
 const nav = (a, i, txt, v = '', active = false) =>
   btn(a, icon(i) + esc(txt), 'nav ' + (active ? 'active' : ''), v)
 const richCache = new Map()
@@ -390,7 +392,7 @@ function sessionRow(x, family = null, nested = false) {
     x.id,
     x.title,
   )
-  const toggle = family ? '<button type="button" class="icon family-toggle" data-a="fold" data-v="branch:' +
+  const toggle = family ? '<button type="button" class="btn icon-btn icon family-toggle" data-a="fold" data-v="branch:' +
     esc(x.id) + '" aria-expanded="' + !family.closed + '" aria-label="' + (family.closed ? '展开分支' : '收起分支') + '">' +
     icon(family.closed ? 'chevron-right' : 'chevron-down') + '</button>' : ''
   return '<div class="session-row' + (family ? ' family-head' : '') + '" data-session-id="' + esc(x.id) +
@@ -1884,13 +1886,7 @@ function environmentMenuItems() {
   const local = envs.filter((e) => e.type === 'local')
   const wsl = envs.filter((e) => e.type === 'wsl')
   const ssh = envs.filter((e) => e.type === 'ssh')
-  const recent = envs.filter((e) => e.type !== 'local' && e.lastUsedAt).sort((a, b) => b.lastUsedAt - a.lastUsedAt).slice(0, 3)
-  // Claude 式：本机单列 + 「其他机器」子菜单（WSL/SSH/最近），避免本机/最近重复展示。
-  const otherChildren = [
-    ...wsl.map(item),
-    ...ssh.map(item),
-    ...(recent.length ? [{ divider: true }, ...recent.map((e) => ({ ...item(e), checked: undefined }))] : []),
-  ]
+  const otherChildren = [...wsl.map(item), ...ssh.map(item)]
   return [
     ...local.map(item),
     { label: '其他机器', icon: 'server', children: otherChildren.length ? otherChildren : [{ label: '暂无远程环境', icon: 'server', action: 'noop', idle: true }] },
@@ -4386,11 +4382,7 @@ document.onclick = async (e) => {
         { label: '添加附件…', icon: 'paperclip', action: 'attpick' },
         { label: '读取工作区文件', icon: 'file-text', action: 'insert', value: '/read ' },
         { label: '分析项目', icon: 'folder-search', action: 'insert', value: '/scan' },
-        { label: '添加文件夹…', icon: 'folder-plus', action: 'addcwd' },
         { divider: true },
-        { label: '技能', icon: 'blocks', action: 'skills' },
-        { label: 'MCP 服务器', icon: 'plug-zap', action: 'mcp' },
-        { label: '工作流', icon: 'workflow', action: 'flows' },
         { label: '快捷命令', icon: 'square-slash', action: 'commands' },
         ...(draftStash().length ? [{ divider: true }, { label: '恢复未发送草稿', icon: 'history', children: draftStash().map((d) => ({ label: d.text.replace(/\s+/g, ' ').slice(0, 40), detail: new Date(d.createdAt).toLocaleDateString(), action: 'restoredraft', value: d.draftId })) }] : []),
       ], b)

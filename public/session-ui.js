@@ -238,7 +238,6 @@ function folderPicker(anchor) {
       ...(all.length ? [{ divider: true }] : []),
       { label: '浏览「' + envName(currentEnv) + '」文件夹…', icon: 'folder-open', action: 'openlocalfolder' },
     ] },
-    { label: '更改文件夹…', icon: 'folder-search', action: 'openlocalfolder' },
     ...(!draft ? [
       { label: '复制当前路径', icon: 'copy', action: 'copycwd', idle: true },
       { label: '在终端打开', icon: 'terminal', action: 'terminalworkspace', value: s.cwd, idle: true }] : []),
