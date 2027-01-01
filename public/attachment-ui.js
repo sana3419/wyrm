@@ -10,6 +10,7 @@ const attThumbCache = new Map() // attachment id → dataURI（≤2MB 图片缩�
 const attThumbTried = new Set() // 缩略图已尝试过的 id（失败/超大不再重试）
 const attMetaFailed = new Set() // attachment_list 查不到的 id（已删除，不再查询）
 const attPending = new Map() // sessionId | draft:<draftId> → 待发送附件数组
+const attInflight = new Set() // 本页进行中的附件读取/上传条目 uid（loadDraft 清理时跳过，避免瞬时报失败）
 let attExpanded = false,
   attDragDepth = 0
 // 待发送列表：草稿直接放 draft.attachments（随 stash/恢复保留）；会话/编辑放内存 Map。
@@ -157,7 +158,7 @@ function attSanitizeDraft(list) {
   if (!Array.isArray(list)) return list
   for (const a of list) {
     if (!a) continue
-    if (a.status === 'reading' || a.status === 'uploading') {
+    if ((a.status === 'reading' || a.status === 'uploading') && !attInflight.has(a.uid)) {
       a.status = 'error'
       a.error = '上传已中断，请移除后重新添加'
       delete a.progress
@@ -225,6 +226,7 @@ async function attAddFiles(files, source = 'local') {
       progress: 0,
     }
     queue.push([entry, file])
+    attInflight.add(entry.uid)
     target.push(entry)
   }
   if (!queue.length) return
@@ -255,6 +257,7 @@ async function attAddFiles(files, source = 'local') {
       // 用户可能在上传期间已点 × 移除（回收孤儿）或切走草稿（写回持久化快照）。
       const patch = { id: meta.id, name: meta.name, mimeType: meta.mimeType, size: meta.size, source: meta.source, status: 'ready' }
       if (attTargetDetached(target, fromDraft, ownerSession) || !target.includes(entry)) {
+        attInflight.delete(entry.uid)
         if (attPatchStoredDraft(entry.uid, patch)) attRefresh()
         else attDropOrphan(meta.id, entry)
         continue
@@ -268,6 +271,7 @@ async function attAddFiles(files, source = 'local') {
       entry.retry = { kind: 'file', file }
       if (attTargetDetached(target, fromDraft, ownerSession) || !target.includes(entry)) { if (attPatchStoredDraft(entry.uid, { status: 'error', error: entry.error })) attRefresh() }
     }
+    attInflight.delete(entry.uid)
     attRefresh()
   }
 }
@@ -288,6 +292,7 @@ async function attAddWorkspaceFile(path, filePreviewHint = null) {
     status: 'uploading',
   }
   target.push(entry)
+  attInflight.add(entry.uid)
   attRefresh()
   try {
     const file = await api('download_file', { relativePath: path })
@@ -316,6 +321,7 @@ async function attAddWorkspaceFile(path, filePreviewHint = null) {
     entry.retry = { kind: 'workspace', path }
     if (attTargetDetached(target, fromDraft, ownerSession) || !target.includes(entry)) { if (attPatchStoredDraft(entry.uid, { status: 'error', error: entry.error, retry: entry.retry })) attRefresh() }
   }
+  attInflight.delete(entry.uid)
   attRefresh()
 }
 // 产物 → 附件（source:'artifact'）。文本产物直接编码；二进制 base64 产物原样入库。
@@ -328,6 +334,7 @@ async function attAddArtifact(art) {
   const name = art.meta?.name || (typeof artifactName === 'function' ? artifactName(art) : art.type) || '产物'
   const entry = { uid: crypto.randomUUID(), name, mimeType: 'application/octet-stream', size: 0, source: 'artifact', status: 'uploading' }
   target.push(entry)
+  attInflight.add(entry.uid)
   attRefresh()
   try {
     let data, mime
@@ -369,6 +376,7 @@ async function attAddArtifact(art) {
       if (attPatchStoredDraft(entry.uid, patch)) attRefresh()
     }
   }
+  attInflight.delete(entry.uid)
   attRefresh()
 }
 async function attRetry(uid) {
