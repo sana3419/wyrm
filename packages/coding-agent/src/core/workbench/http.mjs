@@ -38,6 +38,8 @@ import { resolveSessionOptions, validateSessionPatch, permissionModes } from './
 import { probeMcp } from './mcp-probe.mjs'
 import { TerminalManager } from './terminal.mjs'
 import { deriveWorktree, branchOutcome, checkApplyConflicts, applyOutcome, clampPermission, withRepoLock, snapshotTree } from './branches.mjs'
+import { createFlowService } from './flow-service.mjs'
+import { pluginManager } from '../flow/plugin.mjs'
 import { addAttachment, listAttachments, getAttachment, readAttachment, removeAttachment, materializeAttachment, releaseSessionAttachments, buildAttachmentContent } from './attachments.mjs'
 import { EnvironmentManager } from '../env/bridge-manager.mjs'
 import { readEnvironments, getEnvironment, addEnvironment, updateEnvironment, removeEnvironment, touchEnvironment, LOCAL_ENV_ID } from '../env/environments.mjs'
@@ -331,6 +333,19 @@ const envIdOf = (x) => x?.environmentId || LOCAL_ENV_ID
 async function providerFor(x) { return environments.getProvider(envIdOf(x)) }
 // 文件历史 Provider：远端按需连接（失败抛错），绝不因离线回落本机；本机缺省 undefined。
 async function historyProvider(x) { return envIdOf(x) !== LOCAL_ENV_ID ? providerFor(x) : undefined }
+// Flow 人工节点等待：持久化等待状态，Host 重启后可恢复；不允许 Agent 替用户决定。
+const flowHumanWaiters = new Map()
+const pluginsMgr = pluginManager(home, plugins)
+plugins.setFlowRunner((wfId, params, ctx) => flowService.run(flowService.loadFlow(wfId), params, ctx))
+const resources_list = (p) => flowService.resources.listResources(home, { runId: p.runId, kind: p.kind })
+const flowService = createFlowService({
+  home, registry: plugins, environments, backend, store,
+  humanInput: (n, p, ctx) => new Promise((resolve) => {
+    const key = ctx.runId + '/' + n.id
+    flowHumanWaiters.set(key, resolve)
+    emit('flow_human_waiting', null, { runId: ctx.runId, nodeId: n.id, prompt: p.prompt || p.title || '需要人工确认' })
+  }),
+})
 // 目标环境路径解析：~ 按该环境 home 展开（远端 Bridge 不展开 ~）。
 async function realEnvPath(provider, p) {
   const str = String(p ?? '')
@@ -1359,6 +1374,7 @@ const GLOBAL_ACTIONS = new Set([
   'attachment_add', 'attachment_list', 'attachment_read', 'attachment_remove', 'attachment_materialize',
   'list_branches', 'inspect_branch', 'wait_branch', 'stop_branch',
   'settings_get', 'workspace_settings_get', 'session_settings_get', 'model_restore_auto',
+  'capability_search', 'capability_describe', 'capability_invoke', 'flow_list', 'flow_save', 'flow_validate', 'flow_run', 'flow_resume', 'flow_debug', 'flow_human_resolve', 'flow_publish', 'resource_list', 'resource_read', 'resource_transfer', 'resource_release', 'task_list', 'task_cancel', 'media_image', 'media_tts', 'preset_save', 'preset_list', 'plugin_list', 'plugin_inspect', 'plugin_install', 'plugin_enable', 'plugin_disable', 'plugin_rollback', 'plugin_uninstall', 'plugin_index',
 ])
 // The capability contract the frontend checks against. Every name here must
 // have a case in action(); unknown names are rejected before any state change.
@@ -1371,10 +1387,12 @@ const SERVER_ACTIONS = new Set([
   'move_session', 'history', 'start_child', 'prompt', 'plan', 'rename', 'fork', 'edit_message', 'fork_at', 'model', 'run', 'resume',
   'session_environment',
   'download_file', 'upload_file', 'transfer_file', 'model_restore_auto',
+  'capability_search', 'capability_describe', 'capability_invoke', 'flow_list', 'flow_save', 'flow_validate', 'flow_run', 'flow_resume', 'flow_debug', 'flow_human_resolve', 'resource_list', 'resource_read', 'resource_transfer', 'resource_release', 'task_list', 'task_cancel', 'media_image', 'media_tts', 'preset_save', 'preset_list',
   'create_branch_advanced', 'branch_diff', 'check_conflicts', 'apply_branch',
   'attachment_add', 'attachment_list', 'attachment_read', 'attachment_remove', 'attachment_materialize',
   'settings_get',
   'model_restore_auto',
+  'plugin_list', 'plugin_inspect', 'plugin_install', 'plugin_enable', 'plugin_disable', 'plugin_rollback', 'plugin_uninstall', 'plugin_index', 'flow_publish',
 ])
 // 管理目录必须与动作契约一一对应：既不能收录未注册动作，也不能漏掉可对 Agent
 // 开放的动作（deny 名单是有意保留给用户的运行控制/审批动作）。启动即校验。
@@ -2275,6 +2293,49 @@ async function action(p) {
       const target = String(p.path || '')
       check(target, '请提供目标路径')
       return await materializeAttachment(home, p.id, provider, target)
+    }
+    case 'capability_search': return flowService.capability.search(p.query)
+    case 'capability_describe': return flowService.capability.describe(p.id)
+    case 'capability_invoke': return flowService.capability.invoke(p.id, p.params, { provider: await providerFor(real || s), cwd: (real || s).cwd, runId: p.runId, signal: new AbortController().signal })
+    case 'flow_list': return flowService.listFlows()
+    case 'flow_save': return flowService.saveFlow(p.workflow)
+    case 'flow_validate': return { errors: flowService.validate(p.workflow) }
+    case 'flow_run': return flowService.run(p.workflow || flowService.loadFlow(p.id), p.params, { environmentId: p.environmentId || envIdOf(real), cwd: p.cwd, owner: (real || s).id })
+    case 'flow_resume': return flowService.resume(flowService.loadFlow(p.id), p.params, { runId: p.runId, environmentId: p.environmentId })
+    case 'flow_debug': return flowService.debugNode(p.workflow || flowService.loadFlow(p.id), p.nodeId, p.params, { environmentId: p.environmentId })
+    case 'flow_human_resolve': {
+      const key = p.runId + '/' + p.nodeId
+      const r = flowHumanWaiters.get(key)
+      if (r) { r(p.value ?? { approved: p.approved !== false }); flowHumanWaiters.delete(key) }
+      return { resolved: !!r }
+    }
+    case 'resource_list': return resources_list(p)
+    case 'resource_read': return flowService.resources.readResource(home, p.id, { maxBytes: p.maxBytes })
+    case 'resource_transfer': return flowService.resources.transferResource(home, p.id, await environments.getProvider(p.environmentId || 'local'), p.path, { overwrite: p.overwrite })
+    case 'resource_release': return flowService.resources.releaseResource(home, p.id)
+    case 'task_list': return flowService.tasks.listTasks(home, { owner: p.owner, status: p.status })
+    case 'task_cancel': return flowService.tasks.cancelTask(home, p.id, { remoteCancelled: p.remoteCancelled })
+    case 'media_image': return flowService.media.generateImage(home, p.config || { mode: 'mock' }, p, {})
+    case 'media_tts': return flowService.media.synthesizeSpeech(home, p.config || { mode: 'mock' }, p, {})
+    case 'preset_save': return flowService.presets.save(p.preset)
+    case 'preset_list': return flowService.presets.list()
+    case 'plugin_list': return pluginsMgr.list()
+    case 'plugin_inspect': return pluginsMgr.inspect(p.id)
+    case 'plugin_install': return pluginsMgr.install(p.source, { approved: p.approved === true })
+    case 'plugin_enable': return pluginsMgr.setEnabled(p.id, true)
+    case 'plugin_disable': return pluginsMgr.setEnabled(p.id, false)
+    case 'plugin_rollback': return pluginsMgr.rollback(p.id)
+    case 'plugin_uninstall': return pluginsMgr.uninstall(p.id, { keepConfig: p.keepConfig !== false })
+    case 'plugin_index': return { reserved: !pluginsMgr.index.enabled, baseUrl: pluginsMgr.index.baseUrl }
+    case 'flow_publish': {
+      const wf = p.workflow || flowService.loadFlow(p.id)
+      flowService.saveFlow(wf)
+      const pubDir = home + '/extensions/wf-' + wf.id
+      fs.mkdirSync(pubDir, { recursive: true })
+      fs.writeFileSync(pubDir + '/manifest.json', JSON.stringify({ id: 'wf-' + wf.id, kind: 'tool', key: 'wf_' + wf.id, name: wf.name, description: wf.description || ('工作流 ' + wf.name), runtime: 'flow', workflow: wf.id, version: wf.version || 1 }))
+      plugins.discover()
+      changed('extensions_updated')
+      return { published: 'wf_' + wf.id }
     }
     case 'search_sessions': {
       const q = String(p.query || '').trim().toLowerCase()

@@ -87,6 +87,7 @@ export function registry(home) {
     hooks = new Map(),
     entries = [],
     servers = Object.create(null)
+  let flowRunner = null
   const researchFile = path.join(home, 'config', 'research-tools.json')
   const researchTools = () => {
     const cfg = load(researchFile, {})
@@ -185,6 +186,7 @@ export function registry(home) {
               // Subprocess adapters speak JSON over stdin/stdout; the live ctx
               // (spawn, artifacts) is only available to the JS/TS track.
               if (m.runtime === 'subprocess') return subprocess(folder, { ...m, entry: def.entry }, data, stop)
+              if (m.runtime === 'flow') { check(flowRunner, 'Flow 运行器未就绪'); return flowRunner(m.workflow, n.params || {}, { signal: stop, cwd: ctx?.cwd, runId: ctx?.runId }) }
               stop.throwIfAborted()
               let rejectAbort
               const aborted = new Promise((_, reject) => {
@@ -242,6 +244,7 @@ export function registry(home) {
     }
   }
   return {
+    setFlowRunner: (fn) => { flowRunner = fn },
     discover,
     manifestPath,
     researchTools,
