@@ -5,6 +5,7 @@ let settingsEditingProvider = null
 let providerDraftModels = []
 let providerModelQuery = ''
 let providerEditingModel = null
+let providerModelEditorDirty = false
 let providerDraftId = ''
 let providerClearKey = false
 let providerFetchSeq = 0
@@ -436,6 +437,13 @@ function providerModelList() {
       btn('editmodel', '详情', 'outline tiny', m.id) + btn('removemodel', '移除', 'outline tiny danger', m.id) + '</div>'
   }).join('')
   return rows || '<p class="hint">没有匹配的模型</p>'
+}
+// 统一渲染模型详情编辑器：重置未保存输入标记，输入即标脏（恢复自动识别不覆盖用户正在输入的内容）。
+function renderProviderModelEditor(editor) {
+  if (!editor) return
+  editor.innerHTML = providerModelEditor()
+  providerModelEditorDirty = false
+  editor.oninput = () => { providerModelEditorDirty = true }
 }
 function providerModelEditor() {
   const m = providerDraftModels.find((x) => x.id === providerEditingModel)

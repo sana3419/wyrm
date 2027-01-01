@@ -4275,14 +4275,14 @@ document.onclick = async (e) => {
           providerEditingModel = v
           const editor = modal.querySelector('#providerModelEditor')
           if (editor) {
-            editor.innerHTML = providerModelEditor()
+            renderProviderModelEditor(editor)
             editor.scrollIntoView({ block: 'nearest' })
           }
         }
         break
       }
       providerEditingModel = v
-      modal.querySelector('#providerModelEditor').innerHTML = providerModelEditor()
+      renderProviderModelEditor(modal.querySelector('#providerModelEditor'))
       modal.querySelector('#providerModelEditor').scrollIntoView({ block: 'nearest' })
       break
     }
@@ -4332,8 +4332,8 @@ document.onclick = async (e) => {
         // 其他模型的草稿编辑与编辑表单输入不受影响。
         if (freshModel && di >= 0) providerDraftModels[di] = { ...freshModel }
         if (providerEditingModel === mid) {
-          const editor = modal.querySelector('#providerModelEditor')
-          if (editor) editor.innerHTML = providerModelEditor()
+          // 用户正在该编辑器里输入未保存内容时不重绘（只合并草稿），避免清掉输入。
+          if (!providerModelEditorDirty) renderProviderModelEditor(modal.querySelector('#providerModelEditor'))
         } else if (providerEditingModel === null) {
           const area = modal.querySelector('#providerModelArea')
           if (area) area.innerHTML = providerModelRows()
@@ -4343,12 +4343,10 @@ document.onclick = async (e) => {
       break
     }
     case 'cancelmodel':
-      // 取消编辑后，此前在途的恢复自动识别响应不得再重绘/清掉稍后重新打开的新输入。
-      if (settingsEditingProvider && providerEditingModel) {
-        const rk = settingsEditingProvider + '/' + providerEditingModel
-        restoreAutoSeq.set(rk, (restoreAutoSeq.get(rk) || 0) + 1)
-      }
+      // 取消编辑不使在途恢复失效：服务端恢复已生效，响应到达后仍会合并草稿与 data.providers；
+      // 编辑器重绘由 providerModelEditorDirty 守卫，不会清掉之后重新打开的新输入。
       providerEditingModel = null
+      providerModelEditorDirty = false
       modal.querySelector('#providerModelEditor').innerHTML = ''
       // 行列表按草稿重绘，带回编辑期间合并进来的恢复结果。
       modal.querySelector('#providerModelArea').innerHTML = providerModelRows()
@@ -4356,6 +4354,11 @@ document.onclick = async (e) => {
     case 'savemodel': {
       const model = providerDraftModels.find((m) => m.id === providerEditingModel)
       if (!model) return
+      // 用户刚保存的模型详情优先于在途的恢复自动识别响应（否则响应会用旧恢复值覆盖刚保存的草稿）。
+      if (settingsEditingProvider && providerEditingModel) {
+        const rk = settingsEditingProvider + '/' + providerEditingModel
+        restoreAutoSeq.set(rk, (restoreAutoSeq.get(rk) || 0) + 1)
+      }
       const before = { ...model }
       const input = []
       if (modal.querySelector('[name=modelInputText]').checked) input.push('text')
@@ -4387,6 +4390,7 @@ document.onclick = async (e) => {
       const changedFields = capFields.filter((f) => JSON.stringify(model[f]) !== JSON.stringify(before[f]))
       model.manualFields = [...new Set([...(model.manualFields || []), ...changedFields])]
       providerEditingModel = null
+      providerModelEditorDirty = false
       modal.querySelector('#providerModelArea').innerHTML = providerModelRows()
       toast('模型详情已更新，保存供应商后生效')
       break
@@ -4422,18 +4426,31 @@ document.onclick = async (e) => {
       const id = form.providerId || ('wyrm-' + Date.now())
       // 保存请求发出前就让在途的恢复自动识别响应失效：否则响应可能在保存等待期内合并草稿/弹提示，
       // 但保存载荷是恢复前快照，随后服务端旧能力会覆盖恢复结果。
-      for (const m of providerDraftModels) restoreAutoSeq.set(id + '/' + m.id, (restoreAutoSeq.get(id + '/' + m.id) || 0) + 1)
-      await api('provider_save', {
-        id,
-        create: settingsEditingProvider === '__new__',
-        name: form.providerName || id,
-        baseUrl: form.providerUrl,
-        api: form.providerApi,
-        key: form.providerKey,
-        clearKey: providerClearKey,
-        headers: form.providerHeaders || undefined,
-        models: providerDraftModels.map((m) => ({ ...m, selected: undefined })),
-      })
+      const bumped = providerDraftModels.map((m) => [id + '/' + m.id, restoreAutoSeq.get(id + '/' + m.id) || 0])
+      for (const [k, prev] of bumped) restoreAutoSeq.set(k, prev + 1)
+      try {
+        await api('provider_save', {
+          id,
+          create: settingsEditingProvider === '__new__',
+          name: form.providerName || id,
+          baseUrl: form.providerUrl,
+          api: form.providerApi,
+          key: form.providerKey,
+          clearKey: providerClearKey,
+          headers: form.providerHeaders || undefined,
+          models: providerDraftModels.map((m) => ({ ...m, selected: undefined })),
+        })
+      } catch (error) {
+        // 保存失败：回滚序号并以服务端为准回读该供应商模型（含保存期间已完成的恢复），
+        // 避免陈旧草稿在下一次保存时覆盖服务端已恢复的能力。
+        for (const [k, prev] of bumped) if (restoreAutoSeq.get(k) === prev + 1) restoreAutoSeq.set(k, prev)
+        try {
+          const fresh = await reloadState()
+          const sp = (fresh?.providers || []).find((x) => x.id === id)
+          if (sp && settingsEditingProvider === id) providerDraftModels = sp.models.map((m) => ({ ...m }))
+        } catch {}
+        throw error
+      }
       await reloadState()
       settingsEditingProvider = null
       renderSettingsPanel()
