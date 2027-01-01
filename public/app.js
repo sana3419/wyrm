@@ -2998,13 +2998,14 @@ document.onclick = async (e) => {
     case 'restoredraft': {
       const d = draftStash().find((x) => x.draftId === v)
       if (!d) return toast('草稿已不存在')
+      // 先把目标草稿移出暂存栈，再压入当前草稿：避免栈满 20 条时把要恢复的这条挤出并被释放附件。
+      localStorage.wyrmDraftStash = JSON.stringify(draftStash().filter((x) => x.draftId !== v))
       startDraft(undefined, true)
       draft = { ...newDraft(), branch: '', createBranch: false, independent: false, ...d,
         preferences: { ...(d.preferences || {}) }, draftId: crypto.randomUUID() }
       if (typeof attSanitizeDraft === 'function') attSanitizeDraft(draft.attachments)
       gitCwd = ''
       input.value = d.text
-      localStorage.wyrmDraftStash = JSON.stringify(draftStash().filter((x) => x.draftId !== v))
       saveDraft()
       render()
       input.oninput()
