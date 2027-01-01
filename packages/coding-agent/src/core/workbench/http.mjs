@@ -2786,12 +2786,13 @@ const assets = {
       .filter((n) => n.endsWith('.svg'))
       .map((n) => ['/brand/' + n, 'public/brand/' + n]),
   ),
-  '/app.js': 'public/app.js',
-  '/views.js': 'public/views.js',
-  '/session-ui.js': 'public/session-ui.js',
-  '/sidebar-ui.js': 'public/sidebar-ui.js',
-  '/settings-ui.js': 'public/settings-ui.js',
-  '/style.css': 'public/style.css',
+  // 通用伺服 public 下的 js/css（含新增模块 attachment-ui/inspector-ui/branch-ui 等），避免遗漏。
+  ...Object.fromEntries(
+    fs
+      .readdirSync(path.join(root, 'public'))
+      .filter((n) => n.endsWith('.js') || n.endsWith('.css'))
+      .map((n) => ['/' + n, 'public/' + n]),
+  ),
   '/icons.js': 'node_modules/lucide/dist/umd/lucide.min.js',
   '/marked.js': 'node_modules/marked/marked.min.js',
   '/purify.js': 'node_modules/dompurify/dist/purify.min.js',
