@@ -491,10 +491,11 @@ function renderProviderModelArea(baseline = null) {
   const openDetails = [...area.querySelectorAll('details')].map((d) => d.open)
   let preserved = null
   let focusInfo = null
-  if (oldEditor && providerEditingModel) {
+  {
     const active = document.activeElement
-    if (active && oldEditor.contains(active) && active.name) {
-      focusInfo = { name: active.name, selStart: active.selectionStart, selEnd: active.selectionEnd }
+    // 焦点可能在任何被重建的区域控件里（编辑器输入框或模型搜索框 #providerModelSearch）。
+    if (active && area.contains(active) && (active.name || active.id)) {
+      focusInfo = { name: active.name || '', id: active.id || '', selStart: active.selectionStart, selEnd: active.selectionEnd }
     }
   }
   if (oldEditor && providerEditingModel && providerModelEditorDirty) {
@@ -525,7 +526,9 @@ function renderProviderModelArea(baseline = null) {
   providerModelEditorBaseline = snapshotEditorBaseline()
   editor.oninput = () => { providerModelEditorDirty = true }
   if (focusInfo) {
-    const el = editor.querySelector('[name="' + focusInfo.name + '"]')
+    const el = focusInfo.id
+      ? area.querySelector('#' + CSS.escape(focusInfo.id))
+      : area.querySelector('[name="' + CSS.escape(focusInfo.name) + '"]')
     if (el) {
       el.focus({ preventScroll: true })
       if (typeof el.setSelectionRange === 'function' && focusInfo.selStart != null) {
