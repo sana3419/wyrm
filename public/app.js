@@ -246,6 +246,31 @@ function mergeServerModelsIntoDraft(serverModels) {
     return merged
   })
 }
+// 外部变化（映射刷新/另一窗口/删除）后按当前 data.providers 同步供应商草稿与界面：
+// 外部删除的模型从草稿移除（正在编辑则关闭编辑器），供应商被删则返回列表；其余模型合并最新自动字段。
+function syncProviderDraftAfterExternalChange(pid, mid = null) {
+  if (!(modal.open && modal.classList.contains('settings-modal') && settingsCategory === 'models')) return
+  if (settingsEditingProvider === pid) {
+    const sp = (data.providers || []).find((x) => x.id === pid)
+    if (sp) {
+      if (mid && !(sp.models || []).some((m) => m.id === mid)) {
+        const di = providerDraftModels.findIndex((m) => m.id === mid)
+        if (di >= 0) providerDraftModels.splice(di, 1)
+        if (providerEditingModel === mid) {
+          providerEditingModel = null
+          providerModelEditorDirty = false
+        }
+      }
+      mergeServerModelsIntoDraft(sp.models || [])
+      renderProviderModelArea(providerModelEditorDirty ? providerModelEditorBaseline : null)
+    } else {
+      settingsEditingProvider = null
+      providerEditingModel = null
+      providerModelEditorDirty = false
+      renderSettingsPanel()
+    }
+  } else if (settingsEditingProvider === null && !envEditing) renderSettingsPanel()
+}
 function draw() {
   localIcons(document)
 }
@@ -4384,7 +4409,22 @@ document.onclick = async (e) => {
       const rseq = (restoreAutoSeq.get(restoreKey) || 0) + 1
       restoreAutoSeq.set(restoreKey, rseq)
       const modelAtStart = JSON.stringify((data.providers || []).find((x) => x.id === pid)?.models?.find((m) => m.id === mid) ?? null)
-      const updated = await api('model_restore_auto', { providerId: pid, modelId: mid })
+      let updated
+      try {
+        updated = await api('model_restore_auto', { providerId: pid, modelId: mid })
+      } catch (error) {
+        // 供应商/模型可能已被外部删除：重读权威状态并清理草稿/界面，避免把已删模型保存复活。
+        let applied = false
+        for (let i = 0; i < 3 && !applied; i++) {
+          const res = await reloadState().catch(() => null)
+          if (!res) break
+          applied = res.applied
+        }
+        refreshModelControl()
+        if (applied) syncProviderDraftAfterExternalChange(pid, mid)
+        toast('恢复自动识别失败：' + (error.message || error))
+        break
+      }
       const freshModel = updated?.models?.find((m) => m.id === mid)
       // 外部更新判定：当前 data.providers 中该模型既不是发起前值（否则是自身 SSE 快照尚未到达的滞后），
       // 也不是本次响应值（否则自身快照已到），说明期间发生了外部映射刷新/另一窗口更新/删除，视为过期。
@@ -4393,33 +4433,16 @@ document.onclick = async (e) => {
       const freshJson = JSON.stringify(freshModel ?? null)
       const externalChanged = curJson !== modelAtStart && curJson !== freshJson
       if (restoreAutoSeq.get(restoreKey) !== rseq || externalChanged) {
-        const res = await reloadState().catch(() => null)
-        refreshModelControl()
-        // 重读失败时不回写任何草稿/界面，避免用旧 data 覆盖；成功（或已由更新的快照/重载更新 data）时按 data 合并。
-        if (res && modal.open && modal.classList.contains('settings-modal') && settingsCategory === 'models') {
-          if (settingsEditingProvider === pid) {
-            const sp = (data.providers || []).find((x) => x.id === pid)
-            if (sp) {
-              if (!(sp.models || []).some((m) => m.id === mid)) {
-                // 模型已被外部删除：从草稿移除，正在编辑它则关闭编辑器。
-                const di = providerDraftModels.findIndex((m) => m.id === mid)
-                if (di >= 0) providerDraftModels.splice(di, 1)
-                if (providerEditingModel === mid) {
-                  providerEditingModel = null
-                  providerModelEditorDirty = false
-                }
-              }
-              mergeServerModelsIntoDraft(sp.models || [])
-              renderProviderModelArea(providerModelEditorDirty ? providerModelEditorBaseline : null)
-            } else {
-              // 供应商已被外部删除：返回供应商列表。
-              settingsEditingProvider = null
-              providerEditingModel = null
-              providerModelEditorDirty = false
-              renderSettingsPanel()
-            }
-          } else if (settingsEditingProvider === null && !envEditing) renderSettingsPanel()
+        // 只有 reloadState 真正落定（applied=true，data 已是最新权威状态）才合并草稿；
+        // 被并发重载取代时重试几次，仍不落定或网络失败则不改动草稿，避免用旧 data 覆盖。
+        let applied = false
+        for (let i = 0; i < 3 && !applied; i++) {
+          const res = await reloadState().catch(() => null)
+          if (!res) break
+          applied = res.applied
         }
+        refreshModelControl()
+        if (applied) syncProviderDraftAfterExternalChange(pid, mid)
         break
       }
       const idx = (data.providers || []).findIndex((x) => x.id === pid)
