@@ -36,10 +36,10 @@ export function createCapabilityRegistry({ home, registry, environments }) {
     description: '在指定环境运行 Python/JS/Shell 代码', input: { language: 'string', code: 'string', inputs: 'object' },
     invoke: async (p, ctx) => runCode(ctx.provider || environments.local, p, { owner: ctx.runId, cwd: ctx.cwd }),
   })
-  def('media.image', { kind: 'media', scope: 'internal', runLocation: 'host', cancelable: true, sideEffects: true, retry: 'caution', description: '图片生成/编辑', input: { prompt: 'string', n: 'number', size: 'string' }, invoke: async (p, ctx) => media.generateImage(home, p.config || { mode: 'mock' }, p, ctx) })
-  def('media.video', { kind: 'media', scope: 'internal', runLocation: 'host', cancelable: true, sideEffects: true, retry: 'caution', description: '视频生成(异步)', input: { prompt: 'string' }, invoke: async (p, ctx) => media.submitVideo(home, p.config || { mode: 'mock' }, p, ctx) })
-  def('media.tts', { kind: 'media', scope: 'internal', runLocation: 'host', cancelable: true, sideEffects: true, retry: 'safe', description: '语音合成', input: { text: 'string' }, invoke: async (p, ctx) => media.synthesizeSpeech(home, p.config || { mode: 'mock' }, p, ctx) })
-  def('media.asr', { kind: 'media', scope: 'internal', runLocation: 'host', cancelable: true, sideEffects: false, retry: 'safe', description: '语音识别', input: { audio: 'string' }, invoke: async (p, ctx) => media.transcribeAudio(home, p.config || { mode: 'mock' }, p, ctx) })
+  def('media.image', { kind: 'media', scope: 'internal', runLocation: 'host', cancelable: true, sideEffects: true, retry: 'caution', description: '图片生成/编辑', input: { prompt: 'string', n: 'number', size: 'string' }, invoke: async (p, ctx) => media.generateImage(home, p.config || {}, p, ctx) })
+  def('media.video', { kind: 'media', scope: 'internal', runLocation: 'host', cancelable: true, sideEffects: true, retry: 'caution', description: '视频生成(异步)', input: { prompt: 'string' }, invoke: async (p, ctx) => media.submitVideo(home, p.config || {}, p, ctx) })
+  def('media.tts', { kind: 'media', scope: 'internal', runLocation: 'host', cancelable: true, sideEffects: true, retry: 'safe', description: '语音合成', input: { text: 'string' }, invoke: async (p, ctx) => media.synthesizeSpeech(home, p.config || {}, p, ctx) })
+  def('media.asr', { kind: 'media', scope: 'internal', runLocation: 'host', cancelable: true, sideEffects: false, retry: 'safe', description: '语音识别', input: { audio: 'string' }, invoke: async (p, ctx) => media.transcribeAudio(home, p.config || {}, p, ctx) })
 
   // 既有扩展节点/工具动态接入同一契约（插件安装/停用后即时生效）。
   const nodeCap = (key) => ({ id: key, version: 1, kind: 'node', scope: 'workspace', runLocation: 'environment', cancelable: true, sideEffects: true, retry: 'caution', description: registry?.tools.get(key)?.description || key, input: {}, invoke: async (p, ctx) => registry.nodes.get(key)([p], { params: p }, ctx.signal || new AbortController().signal, ctx) })

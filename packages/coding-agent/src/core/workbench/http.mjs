@@ -38,7 +38,7 @@ import { resolveSessionOptions, validateSessionPatch, permissionModes } from './
 import { probeMcp } from './mcp-probe.mjs'
 import { TerminalManager } from './terminal.mjs'
 import { deriveWorktree, branchOutcome, checkApplyConflicts, applyOutcome, clampPermission, withRepoLock, snapshotTree } from './branches.mjs'
-import { createFlowService } from './flow-service.mjs'
+import { createFlowService, MODEL_PURPOSES } from './flow-service.mjs'
 import { detectRuntime } from '../flow/code-runner.mjs'
 import { pluginManager } from '../flow/plugin.mjs'
 import { addAttachment, listAttachments, getAttachment, readAttachment, removeAttachment, materializeAttachment, releaseSessionAttachments, buildAttachmentContent } from './attachments.mjs'
@@ -151,7 +151,10 @@ if (state.recoveryPending) {
 }
 state.sections ||= []
 state.ui ||= { groupBy: 'workspace', sortBy: 'activity', showTime: false, showModel: false, showBranch: false, showStatus: true, showArchived: false, showEmpty: false }
-state.settings ||= { outputStyle: '', concurrency: 0, maxDepth: 3, autoTitle: true, defaultModel: '', defaultThinking: 'medium', notifications: { completion: true, approval: true, failure: true } }
+state.settings ||= { outputStyle: '', concurrency: 0, maxDepth: 3, autoTitle: true, defaultModel: '', defaultThinking: 'medium', notifications: { completion: true, approval: true, failure: true }, modelDefaults: Object.fromEntries(MODEL_PURPOSES.map((purpose) => [purpose, ''])) }
+state.settings.modelDefaults ||= Object.fromEntries(MODEL_PURPOSES.map((purpose) => [purpose, '']))
+for (const purpose of MODEL_PURPOSES) if (!Object.hasOwn(state.settings.modelDefaults, purpose)) state.settings.modelDefaults[purpose] = ''
+if (!state.settings.modelDefaults.chat && state.settings.defaultModel) state.settings.modelDefaults.chat = state.settings.defaultModel
 state.workspacePreferences ||= {}
 // 环境标识懒迁移：旧会话归属 local（当前 Host 即本机，语义正确，不会把 WSL 项目误判为 Windows 项目）。
 // 迁移前备份一次 workspace.json；可重复执行，不破坏原数据。
@@ -340,6 +343,7 @@ plugins.setFlowRunner((wfId, params, ctx) => flowService.run(flowService.loadFlo
 const resources_list = (p) => flowService.resources.listResources(home, { runId: p.runId, kind: p.kind })
 const flowService = createFlowService({
   home, registry: plugins, environments, backend, store,
+  getModelDefaults: () => state.settings.modelDefaults,
   onHumanWaiting: ({ runId, nodeId, prompt }) => emit('flow_human_waiting', null, { runId, nodeId, prompt }),
 })
 // 目标环境路径解析：~ 按该环境 home 展开（远端 Bridge 不展开 ~）。
@@ -397,6 +401,7 @@ function snapshot() {
     models: backend.models,
     providers: backend.providers,
     providerProtocols,
+    presets: flowService.presets.list(),
     search: searchSettingsView(home),
     researchTools: plugins.researchTools(),
     workflows: templates(),
@@ -1372,7 +1377,7 @@ const GLOBAL_ACTIONS = new Set([
   'attachment_add', 'attachment_list', 'attachment_read', 'attachment_remove', 'attachment_materialize',
   'list_branches', 'inspect_branch', 'wait_branch', 'stop_branch',
   'settings_get', 'workspace_settings_get', 'session_settings_get', 'model_restore_auto',
-  'capability_search', 'capability_describe', 'capability_invoke', 'flow_list', 'flow_run_list', 'flow_run_get', 'flow_versions', 'flow_version_get', 'flow_restore', 'flow_save', 'flow_validate', 'flow_run', 'flow_resume', 'flow_debug', 'flow_human_resolve', 'flow_publish', 'resource_list', 'resource_read', 'resource_transfer', 'resource_release', 'task_list', 'task_cancel', 'media_image', 'media_tts', 'preset_save', 'preset_list', 'plugin_list', 'plugin_inspect', 'plugin_install', 'plugin_enable', 'plugin_disable', 'plugin_rollback', 'plugin_uninstall', 'plugin_index', 'runtime_discover',
+  'capability_search', 'capability_describe', 'capability_invoke', 'flow_list', 'flow_run_list', 'flow_run_get', 'flow_versions', 'flow_version_get', 'flow_restore', 'flow_save', 'flow_validate', 'flow_run', 'flow_resume', 'flow_debug', 'flow_human_resolve', 'flow_publish', 'resource_list', 'resource_read', 'resource_transfer', 'resource_release', 'task_list', 'task_get', 'task_poll', 'task_cancel', 'media_image', 'media_video', 'media_tts', 'media_asr', 'preset_save', 'preset_list', 'preset_test', 'preset_delete', 'plugin_list', 'plugin_inspect', 'plugin_install', 'plugin_enable', 'plugin_disable', 'plugin_rollback', 'plugin_uninstall', 'plugin_index', 'runtime_discover',
 ])
 // The capability contract the frontend checks against. Every name here must
 // have a case in action(); unknown names are rejected before any state change.
@@ -1385,7 +1390,7 @@ const SERVER_ACTIONS = new Set([
   'move_session', 'history', 'start_child', 'prompt', 'plan', 'rename', 'fork', 'edit_message', 'fork_at', 'model', 'run', 'resume',
   'session_environment',
   'download_file', 'upload_file', 'transfer_file', 'model_restore_auto',
-  'capability_search', 'capability_describe', 'capability_invoke', 'flow_list', 'flow_run_list', 'flow_run_get', 'flow_versions', 'flow_version_get', 'flow_restore', 'flow_save', 'flow_validate', 'flow_run', 'flow_resume', 'flow_debug', 'flow_human_resolve', 'resource_list', 'resource_read', 'resource_transfer', 'resource_release', 'task_list', 'task_cancel', 'media_image', 'media_tts', 'preset_save', 'preset_list',
+  'capability_search', 'capability_describe', 'capability_invoke', 'flow_list', 'flow_run_list', 'flow_run_get', 'flow_versions', 'flow_version_get', 'flow_restore', 'flow_save', 'flow_validate', 'flow_run', 'flow_resume', 'flow_debug', 'flow_human_resolve', 'resource_list', 'resource_read', 'resource_transfer', 'resource_release', 'task_list', 'task_get', 'task_poll', 'task_cancel', 'media_image', 'media_video', 'media_tts', 'media_asr', 'preset_save', 'preset_list', 'preset_test', 'preset_delete',
   'create_branch_advanced', 'branch_diff', 'check_conflicts', 'apply_branch',
   'attachment_add', 'attachment_list', 'attachment_read', 'attachment_remove', 'attachment_materialize',
   'settings_get',
@@ -1470,12 +1475,26 @@ function normalizeEffort(item) {
   if (level) item.preferences.thinkingLevel = level
   else delete item.preferences.thinkingLevel
 }
+function normalizeModelDefaults(patch, current = {}) {
+  check(patch && typeof patch === 'object' && !Array.isArray(patch), 'modelDefaults 必须是对象')
+  const next = { ...Object.fromEntries(MODEL_PURPOSES.map((purpose) => [purpose, ''])), ...current }
+  for (const purpose of MODEL_PURPOSES) {
+    if (!Object.hasOwn(patch, purpose)) continue
+    check(typeof patch[purpose] === 'string', 'modelDefaults.' + purpose + ' 必须是字符串')
+    next[purpose] = patch[purpose].trim()
+  }
+  return next
+}
 // After a provider/model change, drop references that can no longer load: the
 // default model and any per-session thinking level tied to a now-missing model.
 // Session model keys are preserved (the user re-selects); the UI marks them invalid.
 function refreshModelRefs() {
   const available = new Set(backend.models.map((m) => m.key))
   if (state.settings.defaultModel && !available.has(state.settings.defaultModel)) state.settings.defaultModel = ''
+  if (state.settings.modelDefaults?.chat && !available.has(state.settings.modelDefaults.chat)) state.settings.modelDefaults.chat = state.settings.defaultModel || ''
+  for (const purpose of MODEL_PURPOSES) {
+    if (purpose !== 'chat' && state.settings.modelDefaults?.[purpose] && !available.has(state.settings.modelDefaults[purpose])) state.settings.modelDefaults[purpose] = ''
+  }
   for (const s of sessions) {
     if (!s.model || available.has(s.model)) continue
     if (s.preferences?.thinkingLevel != null) {
@@ -1828,7 +1847,7 @@ async function action(p) {
       const item = blank(cwd)
       item.environmentId = envId
       item.draftId = p.draftId || uid()
-      item.model = p.model || state.settings.defaultModel || ''
+      item.model = p.model || state.settings.modelDefaults?.chat || state.settings.defaultModel || ''
       item.preferences = { ...(state.workspacePreferences[workspaceKey(envId, cwd)] || {}), ...structuredClone(p.preferences || {}) }
       if (item.preferences.permissionMode != null) check(permissionModes.includes(item.preferences.permissionMode), '权限模式无效')
       normalizeEffort(item)
@@ -2331,11 +2350,21 @@ async function action(p) {
     case 'resource_transfer': return flowService.resources.transferResource(home, p.id, await environments.getProvider(p.environmentId || 'local'), p.path, { overwrite: p.overwrite })
     case 'resource_release': return flowService.resources.releaseResource(home, p.id)
     case 'task_list': return flowService.tasks.listTasks(home, { owner: p.owner, status: p.status })
+    case 'task_get': return flowService.getTask(p.id)
+    case 'task_poll': {
+      const task = flowService.getTask(p.id)
+      check(task, '任务不存在')
+      return task.kind === 'video' ? flowService.pollTask(p, {}) : task
+    }
     case 'task_cancel': return flowService.tasks.cancelTask(home, p.id, { remoteCancelled: p.remoteCancelled })
-    case 'media_image': return flowService.media.generateImage(home, p.config || { mode: 'mock' }, p, {})
-    case 'media_tts': return flowService.media.synthesizeSpeech(home, p.config || { mode: 'mock' }, p, {})
+    case 'media_image': return flowService.media.generateImage(p, { owner: (real || s)?.id, environmentId: p.environmentId || envIdOf(real || s) })
+    case 'media_video': return flowService.media.submitVideo(p, { owner: (real || s)?.id, environmentId: p.environmentId || envIdOf(real || s) })
+    case 'media_tts': return flowService.media.synthesizeSpeech(p, { owner: (real || s)?.id, environmentId: p.environmentId || envIdOf(real || s) })
+    case 'media_asr': return flowService.media.transcribeAudio(p, { owner: (real || s)?.id, environmentId: p.environmentId || envIdOf(real || s) })
     case 'preset_save': return flowService.presets.save(p.preset)
     case 'preset_list': return flowService.presets.list()
+    case 'preset_test': return flowService.media.testPreset(p, { owner: (real || s)?.id, environmentId: p.environmentId || envIdOf(real || s) })
+    case 'preset_delete': return { deleted: flowService.presets.remove(p.id) }
     case 'plugin_list': return pluginsMgr.list()
     case 'plugin_inspect': return pluginsMgr.inspect(p.id)
     case 'plugin_install': return pluginsMgr.install(p.source, { approved: p.approved === true })
@@ -2663,8 +2692,17 @@ async function action(p) {
       return { path: hooksFile, config: hookSelection, available: [...plugins.hooks.keys()] }
     case 'settings_update': {
       if (p.mode != null) check(permissionModes.includes(p.mode), '权限模式无效')
-      const allowed = ['outputStyle', 'concurrency', 'maxDepth', 'autoTitle', 'notifications', 'retry', 'allow', 'deny', 'defaultWorktree', 'worktreeRoot', 'branchPrefix', 'protectedBranches', 'defaultModel', 'defaultThinking']
-      for (const key of allowed) if (Object.hasOwn(p, key)) state.settings[key] = p[key]
+      if (Object.hasOwn(p, 'defaultModel')) check(typeof p.defaultModel === 'string', 'defaultModel 必须是字符串')
+      const allowed = ['outputStyle', 'concurrency', 'maxDepth', 'autoTitle', 'notifications', 'retry', 'allow', 'deny', 'defaultWorktree', 'worktreeRoot', 'branchPrefix', 'protectedBranches', 'defaultModel', 'modelDefaults', 'defaultThinking']
+      for (const key of allowed) if (key !== 'modelDefaults' && Object.hasOwn(p, key)) state.settings[key] = p[key]
+      if (Object.hasOwn(p, 'defaultModel')) {
+        state.settings.defaultModel = p.defaultModel.trim()
+        state.settings.modelDefaults.chat = state.settings.defaultModel
+      }
+      if (Object.hasOwn(p, 'modelDefaults')) {
+        state.settings.modelDefaults = normalizeModelDefaults(p.modelDefaults, state.settings.modelDefaults)
+        if (Object.hasOwn(p.modelDefaults, 'chat')) state.settings.defaultModel = state.settings.modelDefaults.chat
+      }
       if (Object.hasOwn(p, 'concurrency')) {
         jobs.limit = Number(p.concurrency) > 0 ? Number(p.concurrency) : Infinity
         jobs.pump() // Raising the cap must wake queued reservations immediately.

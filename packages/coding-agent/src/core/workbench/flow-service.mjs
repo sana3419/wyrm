@@ -41,10 +41,7 @@ export function createFlowService({ home, registry, environments, backend, store
     if (kind === 'tts') return media.synthesizeSpeech(home, p.config || {}, p, c)
     return media.transcribeAudio(home, p.config || {}, p, c)
   }
-  // capability.mjs 保留旧默认值；服务入口在这里统一拦截，避免正式模式隐式 mock。
-  const invokeCapability = capability.invoke.bind(capability)
-  const capabilityMedia = { 'media.image': 'image', 'media.video': 'video', 'media.tts': 'tts', 'media.asr': 'asr' }
-  capability.invoke = (id, params, ctx = {}) => capabilityMedia[id] ? mediaAction(capabilityMedia[id], params, ctx) : invokeCapability(id, params, ctx)
+  // capability.mjs 统一保留授权检查；媒体适配器在正式模式拒绝隐式 mock。
   const legacyFlowDir = path.join(home, 'flows')
   const runRoot = path.join(home, 'flow-runs')
   fs.mkdirSync(runRoot, { recursive: true })

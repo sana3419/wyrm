@@ -8,6 +8,7 @@ export const MEDIA_KINDS = Object.freeze(['image', 'video', 'tts', 'asr'])
 const CONTROL_KEYS = new Set([
   'kind', 'provider', 'protocol', 'baseUrl', 'model', 'credentialRef', 'paramSchema', 'defaults', 'paths',
   'timeoutMs', 'costLimit', 'mode', 'path', 'submitPath', 'queryPath', 'idempotent', 'preset', 'config',
+  'action', 'environmentId', 'runId', 'owner', 'nodeId',
 ])
 const SECRET_KEYS = new Set(['key', 'apikey', 'token', 'secret', 'password', 'authorization', 'headers'])
 const MOCK_PNG = Buffer.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c626001000000ffff03000006000557bfabd40000000049454e44ae426082', 'hex')
