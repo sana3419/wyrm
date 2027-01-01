@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, ipcMain, shell } = require('electron')
+const { app, BrowserWindow, Menu, ipcMain, screen, shell } = require('electron')
 const { autoUpdater } = require('electron-updater')
 const { spawn } = require('node:child_process')
 const fs = require('node:fs')
@@ -10,8 +10,13 @@ const packagedHome = isPortable
   ? path.join(process.env.PORTABLE_EXECUTABLE_DIR, 'WyrmData')
   : path.join(app.getPath('appData'), 'Wyrm')
 const home = process.env.WYRM_HOME || (app.isPackaged ? packagedHome : path.join(app.getAppPath(), '.wyrm'))
-app.setPath('userData', home)
-fs.mkdirSync(home, { recursive: true })
+let startupError = null
+try {
+  app.setPath('userData', home)
+  fs.mkdirSync(home, { recursive: true })
+} catch (error) {
+  startupError = error
+}
 
 let mainWindow = null
 let serverProcess = null
@@ -97,10 +102,19 @@ function readWindowBounds() {
     const value = JSON.parse(fs.readFileSync(path.join(home, 'desktop-window.json'), 'utf8'))
     const valid = (n) => Number.isFinite(n) && n > 0
     if (!valid(value.width) || !valid(value.height)) return null
+    const width = Math.max(1024, Math.min(7680, Math.round(value.width)))
+    const height = Math.max(680, Math.min(4320, Math.round(value.height)))
+    const hasPosition = Number.isFinite(value.x) && Number.isFinite(value.y)
+    const visible = hasPosition && screen.getAllDisplays().some(({ workArea }) =>
+      value.x < workArea.x + workArea.width &&
+      value.x + width > workArea.x &&
+      value.y < workArea.y + workArea.height &&
+      value.y + height > workArea.y,
+    )
     return {
-      width: Math.max(1024, Math.min(7680, Math.round(value.width))),
-      height: Math.max(680, Math.min(4320, Math.round(value.height))),
-      ...(Number.isFinite(value.x) && Number.isFinite(value.y) ? { x: Math.round(value.x), y: Math.round(value.y) } : {}),
+      width,
+      height,
+      ...(visible ? { x: Math.round(value.x), y: Math.round(value.y) } : {}),
     }
   } catch {
     return null
@@ -152,7 +166,7 @@ function startServer() {
         windowsHide: true,
       })
       const started = Date.now()
-      const timeout = setTimeout(() => reject(new Error('Wyrm 服务启动超时')), 30000)
+      const timeout = setTimeout(() => reject(new Error('Wyrm 服务启动超时')), 60000)
       serverProcess.stdout.on('data', (chunk) => {
         serverOutput = (serverOutput + chunk.toString()).slice(-65536)
         if (/Wyrm\s+http:\/\/127\.0\.0\.1:\d+/.test(serverOutput)) {
@@ -216,10 +230,13 @@ function createWindow() {
     if (/^https?:\/\//i.test(url)) shell.openExternal(url)
     return { action: 'deny' }
   })
+  const startUrl = new URL('http://127.0.0.1:' + serverPort)
   mainWindow.webContents.on('will-navigate', (event, url) => {
-    if (!url.startsWith('http://127.0.0.1:' + serverPort)) {
+    let target
+    try { target = new URL(url) } catch { event.preventDefault(); return }
+    if (target.origin !== startUrl.origin) {
       event.preventDefault()
-      if (/^https?:\/\//i.test(url)) shell.openExternal(url)
+      if (target.protocol === 'http:' || target.protocol === 'https:') shell.openExternal(target.href)
     }
   })
   mainWindow.webContents.on('did-finish-load', () => {
@@ -240,6 +257,12 @@ if (!app.requestSingleInstanceLock()) {
     mainWindow.focus()
   })
   app.whenReady().then(async () => {
+    if (startupError) {
+      const { dialog } = require('electron')
+      dialog.showErrorBox('Wyrm 启动失败', '无法初始化用户数据目录：' + updateMessage(startupError))
+      app.quit()
+      return
+    }
     if (app.isPackaged) Menu.setApplicationMenu(null)
     try {
       await startServer()

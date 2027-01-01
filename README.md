@@ -34,7 +34,7 @@ npm run desktop:start
 npm run dist:win
 ```
 
-生成便携版。Windows 上可运行 `npm run dist:win:all` 同时生成安装包和便携版；推送 `v*` 标签后也会由 GitHub Actions 自动构建并发布 Release。
+生成便携版。Windows 上可运行 `npm run dist:win:all` 同时生成安装包和便携版；推送 `v*` 标签后也会由 GitHub Actions 自动构建并发布 Release。构建 Bridge 需要 Go 工具链，GitHub Actions 会自动安装。
 
 ## 更新
 
