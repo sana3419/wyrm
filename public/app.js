@@ -181,6 +181,7 @@ async function api(action, extra = {}, sessionId = id) {
       ? '当前运行的服务版本较旧，重启 Wyrm 后即可使用消息回退和分支。' : reason || '操作失败')
     error.code = obj.payload?.code
     error.revision = obj.payload?.revision
+    error.http = true // 服务端已明确响应（非网络/响应丢失）
     throw error
   }
   return obj.payload
@@ -199,6 +200,7 @@ async function reloadState() {
     if (seq !== stateReloadSeq) return { payload: fresh, applied: false }
     if (snap === snapshotSeq) {
       data = fresh
+      reconcilePendingRestoreSync()
       return { payload: fresh, applied: true }
     }
   }
@@ -250,6 +252,10 @@ function reconcilePendingRestoreSync() {
   if (!pendingRestoreSync.size) return
   for (const [key, item] of [...pendingRestoreSync]) {
     if (restoreAutoSeq.get(key) !== item.rseq) { pendingRestoreSync.delete(key); continue }
+    // 只有服务端该模型相对发起前确实发生变化（恢复已落库/被外部改动或删除）才权威同步；
+    // 若快照早于恢复执行（状态仍等于发起前值），保留待同步继续等下一次快照/重载。
+    const current = (data.providers || []).find((x) => x.id === item.pid)?.models?.find((m) => m.id === item.mid) ?? null
+    if (JSON.stringify(current) === item.modelAtStart) continue
     syncProviderDraftAfterExternalChange(item.pid, item.mid, { authoritative: true })
     pendingRestoreSync.delete(key)
   }
@@ -4452,7 +4458,8 @@ document.onclick = async (e) => {
           syncProviderDraftAfterExternalChange(pid, mid, { authoritative: serverChanged && seqOk })
           // 响应丢失但服务端恢复可能仍在排队执行：服务端状态暂未变化时登记待同步，
           // 等下一次服务端快照/映射刷新到达后再权威合并草稿（期间用户若保存详情则序号失效自动放弃）。
-          if (!serverChanged && seqOk) pendingRestoreSync.set(restoreKey, { pid, mid, rseq })
+          // 仅网络/响应丢失类错误（非服务端明确拒绝）才登记待同步，避免校验错误后覆盖草稿未保存字段。
+          if (!serverChanged && seqOk && !error?.http) pendingRestoreSync.set(restoreKey, { pid, mid, rseq, modelAtStart })
         }
         toast('恢复自动识别失败：' + (error.message || error))
         break
