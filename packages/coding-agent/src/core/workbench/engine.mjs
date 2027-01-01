@@ -389,6 +389,7 @@ export async function engine(home, workflows, registry) {
     const previous = readProviderConfig()
     const cfg = structuredClone(previous)
     const notices = []
+    const countsBefore = new Map(missingModelCounts)
     for (const [pid, p] of Object.entries(cfg.providers || {})) {
       try {
         const discovered = await discoverProviderModels({ id: pid, baseUrl: p.baseUrl, api: p.api, key: '' }, p)
@@ -409,7 +410,14 @@ export async function engine(home, workflows, registry) {
         })
       } catch {}
     }
-    await commitProviders(previous, cfg, null).catch(() => {})
+    try {
+      await commitProviders(previous, cfg, null)
+    } catch (error) {
+      // 提交失败：恢复未返回模型计数，避免回滚后计数被提前累计。
+      missingModelCounts.clear()
+      for (const [k, v] of countsBefore) missingModelCounts.set(k, v)
+      throw error
+    }
     return notices
   }
   async function restoreModelAuto(providerId, modelId, fields) {

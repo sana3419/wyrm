@@ -215,10 +215,13 @@ function mergeServerModelsIntoDraft(serverModels) {
     if (!sm) return m
     const manual = new Set(m.manualFields || [])
     const merged = { ...m }
-    // 非手动能力字段完全以服务端为准：服务端刷新后裁掉的字段也从草稿删除。
+    // 非手动能力字段以服务端为准；但「获取模型列表」刚填入、尚未保存的草稿字段要保留，
+    // 避免后台刷新/保存失败回读把它们清掉（_gatewayFilled 记录这类字段，保存前剥离）。
+    const fetched = new Set(m._gatewayFilled || [])
     for (const k of CAPS) {
       if (manual.has(k)) continue
       if (sm[k] != null) merged[k] = sm[k]
+      else if (fetched.has(k) && m[k] != null) merged[k] = m[k]
       else delete merged[k]
     }
     for (const [k, v] of Object.entries(sm)) {
@@ -227,6 +230,7 @@ function mergeServerModelsIntoDraft(serverModels) {
       else delete merged[k]
     }
     const src = { ...(sm.capabilitySources || {}) }
+    for (const k of fetched) if (sm[k] == null && merged[k] != null) src[k] = m.capabilitySources?.[k] || 'gateway'
     for (const k of manual) {
       if (merged[k] != null && merged[k] !== '') src[k] = 'user'
       else delete src[k]
@@ -2418,15 +2422,12 @@ function patch({ type, sessionId, payload: p }) {
           const sp = (data.providers || []).find((x) => x.id === settingsEditingProvider)
           if (sp) {
             const editingMid = providerEditingModel
-            const oldMid = editingMid ? { ...(providerDraftModels.find((m) => m.id === editingMid) || {}) } : null
             mergeServerModelsIntoDraft(sp.models || [])
-            if (editingMid === null) renderProviderModelArea()
-            else if (!providerModelEditorDirty) renderProviderModelEditor(modal.querySelector('#providerModelEditor'))
-            else {
-              // 用户正在输入：保留输入，但把未被改动的自动字段控件同步为服务端新值。
-              const newMid = providerDraftModels.find((m) => m.id === editingMid)
-              if (typeof syncProviderModelEditorAutoFields === 'function') syncProviderModelEditorAutoFields(oldMid, newMid)
-            }
+            if (editingMid === null || providerModelEditorDirty) {
+              // 未开编辑器或用户正在输入：整体重绘模型区域（列表行与编辑器提示同步刷新），
+              // renderProviderModelArea 会保留用户已输入的控件值，只更新未改动的自动字段。
+              renderProviderModelArea()
+            } else renderProviderModelEditor(modal.querySelector('#providerModelEditor'))
           }
         }
       }
@@ -4505,7 +4506,7 @@ document.onclick = async (e) => {
           key: form.providerKey,
           clearKey: providerClearKey,
           headers: form.providerHeaders || undefined,
-          models: providerDraftModels.map((m) => ({ ...m, selected: undefined })),
+          models: providerDraftModels.map(({ _gatewayFilled, ...m }) => ({ ...m, selected: undefined })),
         })
       } catch (error) {
         // 保存失败：回滚序号并以服务端为准回读该供应商模型（含保存期间已完成的恢复），
@@ -4570,16 +4571,18 @@ document.onclick = async (e) => {
         if (fields.contextWindow == null && meta.supports1m) fields.contextWindow = 1000000
         const ex = known.get(id)
         if (!ex) {
-          const m = { id, ...fields, capabilitySources: {} }
-          for (const f of CAP) if (fields[f] != null) m.capabilitySources[f] = 'gateway'
+          const m = { id, ...fields, capabilitySources: {}, _gatewayFilled: [] }
+          for (const f of CAP) if (fields[f] != null) { m.capabilitySources[f] = 'gateway'; m._gatewayFilled.push(f) }
           providerDraftModels.push(m)
           known.set(id, m)
         } else {
           ex.capabilitySources ??= {}
+          ex._gatewayFilled ??= []
           for (const f of CAP) {
             if (ex[f] == null && fields[f] != null) {
               ex[f] = fields[f]
               ex.capabilitySources[f] = 'gateway'
+              if (!ex._gatewayFilled.includes(f)) ex._gatewayFilled.push(f)
             }
           }
           if (fields.provider != null) ex.provider = fields.provider
