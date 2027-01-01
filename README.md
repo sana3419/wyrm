@@ -30,6 +30,16 @@ npm start
 - 主 Agent 可经 `create_branch / list_branches / wait_branch / stop_branch / send_message` 等自主委派与协调；等待为事件驱动，不轮询。
 - `wyrm_manage` 统一管理接口按需发现（分类/Schema/权限/可用性），与 UI 复用同一业务服务；敏感操作需审批，凭据脱敏。
 
+## Wyrm Flow
+
+- 工作流目录「打开画布」进入原生宽画布：节点库拖放、端口连线、参数面板、验证/调试/运行/保存、撤销重做、缩放平移、自动布局。
+- 控制流：IF/Switch/Loop/ForEach/Parallel/子流程/人工确认；表达式 `{{input.x}}`/`{{nodes.id.outputs}}`/`{{loop.item}}` 受限解析。
+- 代码节点：Python/JS/Shell，结构化输入、日志分离；默认复用已有环境（只检测不安装）。
+- 媒体：图片/视频/语音/识别适配器（无凭据用模拟验证协议）；服务预设可复用；异步任务幂等/对账/恢复。
+- 插件：本地目录安装/启用/停用/回滚/卸载；示例 `examples/plugin-dedup-export`（工具+节点同源）；在线索引预留。
+- 示例流程：`examples/flows/research-dedup.json`、`storyboard-media.json` 可导入。
+- Agent 经 `wyrm_manage` 编排：capability_search/flow_save/flow_debug/flow_run/flow_publish。
+
 ## 使用与维护
 
 - 右栏切换会话权限（只读/询问/计划/完全访问）。Workspace、Host、Internal 三作用域独立；完全访问不自动授予 Host/管理权限。勿把服务暴露到公网。
