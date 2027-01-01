@@ -39,6 +39,7 @@ import { probeMcp } from './mcp-probe.mjs'
 import { TerminalManager } from './terminal.mjs'
 import { deriveWorktree, branchOutcome, checkApplyConflicts, applyOutcome, clampPermission, withRepoLock, snapshotTree } from './branches.mjs'
 import { createFlowService } from './flow-service.mjs'
+import { detectRuntime } from '../flow/code-runner.mjs'
 import { pluginManager } from '../flow/plugin.mjs'
 import { addAttachment, listAttachments, getAttachment, readAttachment, removeAttachment, materializeAttachment, releaseSessionAttachments, buildAttachmentContent } from './attachments.mjs'
 import { EnvironmentManager } from '../env/bridge-manager.mjs'
@@ -1374,7 +1375,7 @@ const GLOBAL_ACTIONS = new Set([
   'attachment_add', 'attachment_list', 'attachment_read', 'attachment_remove', 'attachment_materialize',
   'list_branches', 'inspect_branch', 'wait_branch', 'stop_branch',
   'settings_get', 'workspace_settings_get', 'session_settings_get', 'model_restore_auto',
-  'capability_search', 'capability_describe', 'capability_invoke', 'flow_list', 'flow_save', 'flow_validate', 'flow_run', 'flow_resume', 'flow_debug', 'flow_human_resolve', 'flow_publish', 'resource_list', 'resource_read', 'resource_transfer', 'resource_release', 'task_list', 'task_cancel', 'media_image', 'media_tts', 'preset_save', 'preset_list', 'plugin_list', 'plugin_inspect', 'plugin_install', 'plugin_enable', 'plugin_disable', 'plugin_rollback', 'plugin_uninstall', 'plugin_index',
+  'capability_search', 'capability_describe', 'capability_invoke', 'flow_list', 'flow_save', 'flow_validate', 'flow_run', 'flow_resume', 'flow_debug', 'flow_human_resolve', 'flow_publish', 'resource_list', 'resource_read', 'resource_transfer', 'resource_release', 'task_list', 'task_cancel', 'media_image', 'media_tts', 'preset_save', 'preset_list', 'plugin_list', 'plugin_inspect', 'plugin_install', 'plugin_enable', 'plugin_disable', 'plugin_rollback', 'plugin_uninstall', 'plugin_index', 'runtime_discover',
 ])
 // The capability contract the frontend checks against. Every name here must
 // have a case in action(); unknown names are rejected before any state change.
@@ -1392,7 +1393,7 @@ const SERVER_ACTIONS = new Set([
   'attachment_add', 'attachment_list', 'attachment_read', 'attachment_remove', 'attachment_materialize',
   'settings_get',
   'model_restore_auto',
-  'plugin_list', 'plugin_inspect', 'plugin_install', 'plugin_enable', 'plugin_disable', 'plugin_rollback', 'plugin_uninstall', 'plugin_index', 'flow_publish',
+  'plugin_list', 'plugin_inspect', 'plugin_install', 'plugin_enable', 'plugin_disable', 'plugin_rollback', 'plugin_uninstall', 'plugin_index', 'flow_publish', 'runtime_discover',
 ])
 // 管理目录必须与动作契约一一对应：既不能收录未注册动作，也不能漏掉可对 Agent
 // 开放的动作（deny 名单是有意保留给用户的运行控制/审批动作）。启动即校验。
@@ -2327,6 +2328,12 @@ async function action(p) {
     case 'plugin_rollback': return pluginsMgr.rollback(p.id)
     case 'plugin_uninstall': return pluginsMgr.uninstall(p.id, { keepConfig: p.keepConfig !== false })
     case 'plugin_index': return { reserved: !pluginsMgr.index.enabled, baseUrl: pluginsMgr.index.baseUrl }
+    case 'runtime_discover': {
+      const provider = await environments.getProvider(p.environmentId || 'local')
+      const out = []
+      for (const lang of ['python', 'javascript', 'shell']) out.push(await detectRuntime(provider, { language: lang, interpreter: p.interpreter, cwd: p.cwd }))
+      return out
+    }
     case 'flow_publish': {
       const wf = p.workflow || flowService.loadFlow(p.id)
       flowService.saveFlow(wf)

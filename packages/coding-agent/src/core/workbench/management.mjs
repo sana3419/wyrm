@@ -139,6 +139,7 @@ export const MANAGEMENT_CATALOG = [
   A('plugin_uninstall', 'plugins', 'internal', true, '卸载插件', '{id, keepConfig?}'),
   A('plugin_index', 'plugins', 'internal', false, '在线索引(预留)', '{}', true),
   A('flow_publish', 'flow', 'internal', true, '发布工作流为可调用工具', '{id?, workflow?}'),
+  A('runtime_discover', 'flow', 'internal', false, '发现解释器/已有环境(只检测不安装)', '{environmentId?, interpreter?}', true),
   A('workspace_settings_get', 'config', 'internal', false, '读取工作区偏好', '{cwd?, environmentId?}', true),
   A('session_settings_get', 'config', 'internal', false, '读取会话偏好与生效权限', '{sessionId?}', true),
   A('list_artifacts', 'files', 'internal', false, '列出会话产物', '{}', true),
@@ -378,6 +379,7 @@ const SCHEMAS = {
   plugin_rollback: Type.Object({ id: Type.String() }),
   plugin_uninstall: Type.Object({ id: Type.String(), keepConfig: Type.Optional(Type.Boolean()) }),
   flow_publish: Type.Object({ id: Type.Optional(Type.String()), workflow: Type.Optional(Type.Object({})) }),
+  runtime_discover: Type.Object({ environmentId: Type.Optional(Type.String()), interpreter: Type.Optional(Type.String()) }),
 }
 export function actionSchema(name) { return SCHEMAS[name] || null }
 
