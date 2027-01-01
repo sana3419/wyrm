@@ -10,6 +10,8 @@ import { createEnvironmentOperations, environmentContextText } from '../env/env-
 import { getEnvironment, LOCAL_ENV_ID } from '../env/environments.mjs'
 
 import { discoverProviderModels, providerAddress, providerKey, providerExtras, testProviderConnection, mergeModelCapabilities } from './provider-catalog.mjs'
+import { createWyrmManageTool, sanitizeResult } from './management.mjs'
+import { createHostTools } from './host-tools.mjs'
 import * as sdk from '@wyrm/coding-agent'
 export const {
   SessionManager,
@@ -395,7 +397,7 @@ export async function engine(home, workflows, registry) {
       measured: estimate.lastUsageIndex !== null,
       afterCompaction: estimate.lastUsageIndex === null && !!sdk.getLatestCompactionEntry(branch) }
   }
-  async function open(s, { changed, ask, config, scheduler, onEvent, hooks, turnMessage, mailbox, createBranch, environments }, readonly = false) {
+  async function open(s, { changed, ask, config, scheduler, onEvent, hooks, turnMessage, mailbox, createBranch, environments, management }, readonly = false) {
     const cwd = s.cwd
     // 'web' keeps the session read-only but adds the open web research contract.
     const web = readonly === 'web'
@@ -450,6 +452,27 @@ export async function engine(home, workflows, registry) {
     await loader.reload()
     // Apply additions to restored tool lists too, including sessions created before messaging.
     const collaboration = [...mailTools, ...(!ro && !s.parent && !s.parentAgent && createBranch ? ['create_branch'] : [])]
+    // 管理工具与 Host 工具：仅非只读的主会话/分支（子 Agent 不可自提管理权限）。
+    // wyrm_manage 复用与 UI 相同的 action() 入口，敏感动作在工具内部经 ask() 审批
+    // （permissions.mjs 对其恒 risk=false，避免 full 模式跳过内部分级审批）；
+    // host_* 每次调用独立审批，即使工作区权限是 full。
+    const managementTools = !ro && !s.parentAgent && management && ask
+      ? [
+          createWyrmManageTool({
+            service: management,
+            sessionId: s.id,
+            ask,
+            environmentId: envId,
+            environmentName: getEnvironment(home, envId)?.name || '本机',
+          }),
+          ...createHostTools({
+            ask,
+            environmentId: envId,
+            environmentName: getEnvironment(home, envId)?.name || '本机',
+            sanitize: sanitizeResult,
+          }),
+        ]
+      : []
     const { session } = await sdk.createAgentSession({
       business: web ? registry : ro ? false : registry,
       readOnly: ro,
@@ -477,8 +500,9 @@ export async function engine(home, workflows, registry) {
       resourceLoader: loader,
       toolsOptions,
       environmentContext,
+      ...(managementTools.length ? { customTools: managementTools } : {}),
       ...(ro ? { tools: web ? ['ext_web_search', 'ext_web_fetch', 'search_workflows', ...mailTools] : readTools }
-        : collaboration.length ? { tools: collaboration.map(name => '+' + name) } : {}),
+        : { tools: [...collaboration, ...managementTools.map((tool) => tool.name)].map(name => '+' + name) }),
     })
     try {
       session.runtime.events.subscribe((event) => {

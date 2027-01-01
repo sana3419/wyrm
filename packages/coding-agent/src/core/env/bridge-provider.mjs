@@ -6,6 +6,8 @@ import { StringDecoder } from "node:string_decoder";
 
 const b64 = (buf) => Buffer.from(buf).toString("base64");
 const unb64 = (s) => Buffer.from(s || "", "base64");
+const typeOf = (x) => (x.isSymlink ? "symlink" : x.isDir ? "dir" : x.isFile ? "file" : "other");
+const statFrom = (x) => ({ type: typeOf(x), size: x.size, mode: x.mode, mtime: x.mtime, nlink: x.nlink, symlinkTarget: x.linkTarget });
 
 export class BridgeProvider {
   constructor(env, conn) {
@@ -32,7 +34,7 @@ export class BridgeProvider {
     const self = this;
     const call = (m, p, o) => self.req(m, p, o);
     return {
-      stat: (p, { lstat = false } = {}) => call("fs.stat", { path: p, lstat }),
+      stat: async (p, { lstat = false } = {}) => statFrom(await call("fs.stat", { path: p, lstat })),
       async read(p, { offset = 0, length = MAX_READ_CHUNK } = {}) {
         const r = await call("fs.read", { path: p, offset, length });
         return { data: unb64(r.data), eof: r.eof, size: r.size };
@@ -58,7 +60,8 @@ export class BridgeProvider {
         const buf = Buffer.isBuffer(data) ? data : Buffer.from(String(data));
         // 大内容分块：首块按模式写，后续 append；atomic 由 Bridge 端临时文件保证仅小块直写时退化为分块
         if (buf.length <= MAX_READ_CHUNK) {
-          return call("fs.write", { path: p, data: b64(buf), mode, mkdirp, atomic, offset });
+          const r = await call("fs.write", { path: p, data: b64(buf), mode, mkdirp, atomic, offset });
+          return { bytes: r.written ?? r.bytes ?? buf.length, mtime: r.mtime };
         }
         if (mode === "create" || atomic || offset != null) {
           if (mode === "create") {
@@ -71,7 +74,7 @@ export class BridgeProvider {
           for (let i = MAX_READ_CHUNK; i < buf.length; i += MAX_READ_CHUNK) {
             await call("fs.write", { path: tmp, data: b64(buf.subarray(i, i + MAX_READ_CHUNK)), mode: "append" });
           }
-          await call("fs.rename", { src: tmp, dst: p });
+          await call("fs.rename", { path: tmp, to: p });
           const st = await call("fs.stat", { path: p });
           return { bytes: buf.length, mtime: st.mtime };
         }
@@ -82,16 +85,27 @@ export class BridgeProvider {
         const st = await call("fs.stat", { path: p });
         return { bytes: buf.length, mtime: st.mtime };
       },
-      list: (p, { showHidden = false } = {}) => call("fs.list", { path: p, showHidden }),
+      list: async (p, { showHidden = false } = {}) => {
+        const r = await call("fs.list", { path: p, showHidden });
+        const entries = (r.entries || []).map((x) => ({ name: x.name, type: typeOf(x), size: x.size, mtime: x.mtime }));
+        entries.sort((a, b) => (a.type === "dir" ? 0 : 1) - (b.type === "dir" ? 0 : 1) || a.name.localeCompare(b.name));
+        return { entries, truncated: r.truncated };
+      },
       mkdir: (p, { recursive = true } = {}) => call("fs.mkdir", { path: p, recursive }),
       remove: (p, { recursive = false } = {}) => call("fs.remove", { path: p, recursive }),
       chmod: (p, mode) => call("fs.chmod", { path: p, mode }),
-      rename: (src, dst) => call("fs.rename", { src, dst }),
-      copy: (src, dst, { recursive = false } = {}) => call("fs.copy", { src, dst, recursive }),
-      realpath: (p) => call("fs.realpath", { path: p }),
-      hash: (p) => call("fs.hash", { path: p }),
-      search: (root, { glob = "*", type, maxResults } = {}) => call("fs.search", { path: root, glob, type, maxResults }, { timeoutMs: 120000 }),
-      grep: (root, { pattern, glob, maxResults, context } = {}) => call("fs.grep", { path: root, pattern, glob, maxResults, context }, { timeoutMs: 120000 }),
+      rename: (src, dst) => call("fs.rename", { path: src, to: dst }),
+      copy: (src, dst, { recursive = false } = {}) => call("fs.copy", { path: src, to: dst, recursive }),
+      realpath: async (p) => (await call("fs.realpath", { path: p })).path,
+      hash: async (p) => (await call("fs.hash", { path: p })).sha256,
+      search: async (root, { glob = "*", type, maxResults } = {}) => {
+        const r = await call("fs.search", { path: root, glob, type, maxResults }, { timeoutMs: 120000 });
+        return { matches: (r.results || []).map((x) => ({ path: x.path, type: x.isDir ? "dir" : "file" })), truncated: r.truncated };
+      },
+      grep: async (root, { pattern, glob, maxResults, context } = {}) => {
+        const r = await call("fs.grep", { path: root, pattern, glob, maxResults, context }, { timeoutMs: 120000 });
+        return { matches: (r.results || []).map((x) => ({ path: x.path, line: x.line, text: x.text, context: [...(x.before || []), x.text, ...(x.after || [])] })), truncated: r.truncated };
+      },
     };
   }
 

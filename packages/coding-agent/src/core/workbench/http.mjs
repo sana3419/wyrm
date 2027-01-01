@@ -43,6 +43,7 @@ import { ensureWorkspace, recentWorkspaces, migrateLegacyProjects, workspaceKey,
 import { nextPlanApproval, structuralVersion } from '@wyrm/agent-core/runtime'
 import { registry } from '../business/registry.mjs'
 import { searchSettingsView, readSearchConfig, applySearchPatch, runWebSearch, runWebFetch } from '../business/websearch.mjs'
+import { createManagementService, MANAGEMENT_CATALOG, MANAGEMENT_DENIED } from './management.mjs'
 const root = path.resolve(import.meta.dirname, '../../../../..'),
   home = path.resolve(process.env.WYRM_HOME || path.join(os.homedir(), '.wyrm'))
 const scratchCwd = path.join(home, 'scratch')
@@ -885,6 +886,7 @@ function bindings(s, job) {
     ask: (e, signal) => (job.controller.signal.aborted ? false : ask(s, e, signal)),
     onEvent: (e) => projectEvent(s, job, e),
     environments,
+    management,
   }
 }
 function localRuntime(s, job, cwdOverride, provider) {
@@ -1223,6 +1225,18 @@ const SERVER_ACTIONS = new Set([
   'move_session', 'history', 'start_child', 'prompt', 'plan', 'rename', 'fork', 'edit_message', 'fork_at', 'model', 'run', 'resume',
   'session_environment',
 ])
+// 管理目录必须与动作契约一一对应：既不能收录未注册动作，也不能漏掉可对 Agent
+// 开放的动作（deny 名单是有意保留给用户的运行控制/审批动作）。启动即校验。
+{
+  const known = new Set(SERVER_ACTIONS)
+  for (const entry of MANAGEMENT_CATALOG)
+    if (!known.has(entry.name)) throw Error('管理目录收录了未注册动作：' + entry.name)
+  for (const name of SERVER_ACTIONS)
+    if (!MANAGEMENT_DENIED.has(name) && !MANAGEMENT_CATALOG.some((entry) => entry.name === name))
+      throw Error('动作缺少管理目录条目：' + name)
+}
+// UI 与 Agent 同源：invoke 就是 action()。脱敏/审批分级在 service 内完成。
+const management = createManagementService({ invoke: action, listSessions: () => sessions })
 function releaseSessionResources(s) {
   stop(s, { scope: 'session' })
   runQueue.delete(s.id)

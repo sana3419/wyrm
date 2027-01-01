@@ -1,0 +1,345 @@
+// Wyrm 统一管理 API：UI（POST /action）与 Agent（wyrm_manage 工具）共用同一
+// action() 入口。本模块只做目录、校验、审批分级、脱敏与生效说明，不复制业务逻辑。
+import { Type } from 'typebox'
+import { check } from '@wyrm/agent-core/runtime'
+
+// ── 动作目录 ────────────────────────────────────────────────────────────────
+// 与 http.mjs 的 SERVER_ACTIONS 一一对应（模块加载时互相校验，防止漂移）。
+// scope: internal=Wyrm 自身状态/配置；workspace=会话所属运行环境内的资源。
+// sensitive: true 恒需用户审批；'credentials'/'permission' 表示参数命中凭据/权限
+// 字段时才升级为敏感（isSensitive 判定）。readonly 仅标注纯查询。
+const A = (name, category, scope, sensitive, summary, params, readonly = false) =>
+  ({ name, category, scope, sensitive, summary, params, readonly })
+
+export const MANAGEMENT_CATALOG = [
+  // 会话
+  A('new', 'sessions', 'internal', false, '在已有工作区新建空白会话', '{cwd, environmentId?, independent?, branch?}'),
+  A('create_and_prompt', 'sessions', 'internal', false, '新建会话并立即发送首条消息（消耗模型额度，异步启动）', '{cwd, text, environmentId?, model?, draftId?, preferences?, independent?, branch?, createBranch?}'),
+  A('search_sessions', 'sessions', 'internal', false, '按关键词搜索会话标题与消息', '{query, includeArchived?, cwd?, environmentId?, limit?, cursor?}', true),
+  A('session_settings', 'sessions', 'internal', 'permission', '修改会话偏好；permissionMode/write/shell/web 属权限字段需审批，运行中禁止改权限', '{patch:{thinkingLevel?, outputStyle?, permissionMode?, write?, shell?, web?}, model?}'),
+  A('pin', 'sessions', 'internal', false, '收藏/取消收藏会话', '{value:boolean}'),
+  A('archive', 'sessions', 'internal', false, '归档/取消归档会话（运行中不可归档）', '{value:boolean}'),
+  A('trash_session', 'sessions', 'internal', false, '移入回收站（软删除，可恢复）', '{}'),
+  A('delete_session', 'sessions', 'internal', true, '永久删除会话及其记录（不可恢复）', '{permanent:true, branchHandling:"promote"|"delete"}'),
+  A('restore_session', 'sessions', 'internal', false, '从回收站恢复会话', '{}'),
+  A('purge_session', 'sessions', 'internal', true, '彻底清除会话（回收站内或显式 permanent:true）', '{permanent?:true, branchHandling?}'),
+  A('empty_trash', 'sessions', 'internal', true, '清空回收站，永久删除全部已删会话', '{permanent:true}'),
+  A('clear_session', 'sessions', 'internal', true, '清空会话全部消息/计划/子代理记录（保留会话壳）', '{}'),
+  A('move_session', 'sessions', 'internal', false, '移动会话到分区', '{sectionId:string|null}'),
+  A('reorder_sessions', 'sessions', 'internal', false, '调整会话排序', '{ids:string[]}'),
+  A('rename', 'sessions', 'internal', false, '重命名会话', '{title}'),
+  A('model', 'sessions', 'internal', false, '切换会话模型（本轮结束后可切换）', '{key:"provider/model" 或 ""}'),
+  A('mark_read', 'sessions', 'internal', false, '标记会话已读进度', '{throughRevision:number}'),
+  A('export_session', 'sessions', 'internal', false, '导出当前分支转录', '{format?:"markdown"|"jsonl", includeTools?:boolean}', true),
+  A('child_log', 'sessions', 'internal', false, '读取子代理日志', '{child:子代理ID}', true),
+  A('session_cwd', 'sessions', 'workspace', true, '切换会话工作目录（空闲会话）', '{cwd:绝对路径}'),
+  A('fork', 'sessions', 'internal', false, '派生会话分支', '{mode:"blank"|"full", title?}'),
+  A('edit_message', 'sessions', 'internal', true, '改写历史用户消息并重发（截断其后对话）', '{messageId, text}'),
+  A('fork_at', 'sessions', 'internal', false, '从指定消息处派生分支', '{messageId, position:"after"}'),
+  A('prompt', 'sessions', 'internal', false, '向会话发送消息（会话空闲时；消耗模型额度）', '{text}'),
+  A('start_child', 'sessions', 'internal', false, '启动子代理执行独立任务', '{task, name, permission?:"inherit"|"read"|"ask"|"full"}'),
+  // 模型供应商（返回值只含 hasKey/headerNames，密钥永不回传）
+  A('provider_list', 'providers', 'internal', false, '列出模型供应商（已脱敏：hasKey/headerNames）', '{}', true),
+  A('provider_save', 'providers', 'internal', true, '新建/更新供应商与模型（key/headers 为凭据）', '{id, create?, name?, baseUrl, api?, key?, clearKey?, headers?, models?:[{id,...}]}'),
+  A('provider_delete', 'providers', 'internal', true, '删除供应商及其凭据', '{id}'),
+  A('provider_models', 'providers', 'internal', 'credentials', '发现上游模型列表（携带 key/headers 时需审批）', '{id?, baseUrl?, api?, key?, headers?}'),
+  A('provider_test', 'providers', 'internal', 'credentials', '测试供应商连通性（携带 key/headers 时需审批）', '{id?, baseUrl?, api?, key?, headers?, model?}'),
+  A('provider_refresh_capabilities', 'providers', 'internal', false, '重新发现已存供应商的模型能力', '{id}'),
+  A('configure', 'providers', 'internal', true, '快捷保存兼容接口并设为会话模型（含密钥）', '{url, key, model}'),
+  // 配置（权限策略字段一律审批，Agent 不能借修改策略绕过审批）
+  A('settings', 'config', 'internal', true, '设置全局权限策略（mode/write/shell/web）', '{mode:"ask"|"read"|"plan"|"full", write:boolean, shell:boolean, web:boolean}'),
+  A('settings_update', 'config', 'internal', 'permission', '更新工作台设置；mode/write/shell/web/allow/deny 属权限字段需审批', '{mode?, write?, shell?, web?, allow?, deny?, outputStyle?, concurrency?, maxDepth?, autoTitle?, notifications?, retry?, defaultWorktree?, worktreeRoot?, branchPrefix?, protectedBranches?, defaultModel?, defaultThinking?}'),
+  A('workspace_settings', 'config', 'internal', 'permission', '更新工作区偏好（键为 environmentId::cwd）；patch.permissionMode 需审批', '{cwd, patch:{permissionMode?, thinkingLevel?, outputStyle?}, environmentId?}'),
+  A('backup_config', 'config', 'internal', false, '导出 workspace.json 备份（不含凭据）', '{}', true),
+  A('refresh', 'config', 'internal', false, '重新扫描扩展/工作流/技能目录', '{section?:"mcp"|"flows"}'),
+  A('research_tools', 'config', 'internal', true, '配置深度研究使用的搜索/抓取工具绑定', '{tools}'),
+  // MCP
+  A('mcp', 'mcp', 'internal', true, '注册 MCP 服务（stdio 命令或 HTTP 地址）', '{name, transport:"stdio"|"http", command?, args?, url?, exposure?}'),
+  A('mcp_delete', 'mcp', 'internal', true, '注销 MCP 服务（保留可恢复备份）', '{name}'),
+  A('test_mcp', 'mcp', 'internal', false, '探测 MCP 服务连通性与工具列表', '{name}', true),
+  // Skills
+  A('skill', 'skills', 'internal', true, '新建技能（SKILL.md）', '{name:小写连字符, body}'),
+  A('read_skill', 'skills', 'internal', false, '读取技能正文与版本', '{name}', true),
+  A('save_skill', 'skills', 'internal', true, '保存技能正文（版本冲突校验）', '{name, body, expectedVersion?}'),
+  // Hooks（引用已注册扩展，子进程在 Host 执行）
+  A('hooks', 'hooks', 'internal', true, '配置事件钩子绑定（pre_tool/post_tool/session_end）', '{config:JSON字符串}'),
+  A('read_hooks', 'hooks', 'internal', false, '读取钩子配置与可用 Hook 扩展', '{}', true),
+  // 扩展
+  A('extension_toggle', 'extensions', 'internal', true, '启用/停用扩展', '{id, enabled:boolean}'),
+  // 工作流
+  A('workflow', 'workflows', 'internal', false, '保存工作流模板', '{data:{name, nodes:[{id,kind,title}], edges:[{from,to}]}}'),
+  A('search', 'workflows', 'internal', false, '搜索工作流模板', '{query}', true),
+  A('history', 'workflows', 'internal', false, '查看工作流运行记录', '{run:运行ID}', true),
+  A('run', 'workflows', 'internal', false, '执行工作流（会话忙时自动排队）', '{workflow:模板ID, params?, filter?, background?}'),
+  A('resume', 'workflows', 'internal', false, '续跑未完成的工作流（限原环境）', '{run:运行ID}'),
+  A('create_and_run', 'workflows', 'internal', false, '新建会话并立即执行工作流', '{cwd, workflow, environmentId?, params?, model?}'),
+  // Git（会话所属运行环境内）
+  A('git_branches', 'git', 'workspace', false, '列出分支与仓库根', '{cwd?, environmentId?}', true),
+  A('git_create_branch', 'git', 'workspace', true, '创建并切换到新分支', '{cwd?, name, environmentId?}'),
+  A('git_checkout', 'git', 'workspace', true, '切换分支（会话空闲时）', '{name}'),
+  A('git_changes', 'git', 'workspace', false, '查看变更（uncommitted/commit/session）', '{mode?, commit?}', true),
+  A('create_worktree', 'git', 'workspace', true, '为会话创建独立 worktree 工作目录', '{branch?}'),
+  A('cleanup_worktree', 'git', 'workspace', true, '清理会话 worktree（占用/未提交检查）', '{expectedPath}'),
+  // 终端（会话所属运行环境内）
+  A('terminal_open', 'terminal', 'workspace', true, '打开会话终端', '{expectedCwd?}'),
+  A('terminal_input', 'terminal', 'workspace', true, '向终端写入输入（可执行任意命令）', '{terminalId, data, expectedCwd?}'),
+  A('terminal_resize', 'terminal', 'workspace', false, '调整终端尺寸', '{terminalId, cols, rows}'),
+  A('terminal_close', 'terminal', 'workspace', true, '关闭终端', '{terminalId}'),
+  A('terminal_read', 'terminal', 'workspace', false, '读取终端输出', '{terminalId, lines?}', true),
+  A('terminal_list', 'terminal', 'workspace', false, '列出会话终端', '{}', true),
+  // 文件（会话所属运行环境内）
+  A('list_files', 'files', 'workspace', false, '列出工作区文件', '{relativePath?, cursor?}', true),
+  A('preview_file', 'files', 'workspace', false, '预览工作区文件内容', '{relativePath, offset?}', true),
+  A('attach_file', 'files', 'workspace', false, '获取工作区文件元信息', '{relativePath}', true),
+  A('list_artifacts', 'files', 'internal', false, '列出会话产物', '{}', true),
+  // 搜索（Web 搜索/抓取设置；apiKey/auth 为凭据）
+  A('search_settings', 'search', 'internal', 'credentials', '更新 Web 搜索/抓取设置（返回已脱敏视图）', '{search?:{provider, apiKey?, clearKey?, baseUrl?, auth?, custom?, ...}, fetch?:{...}}'),
+  A('search_test', 'search', 'internal', 'credentials', '用草稿设置测试搜索/抓取（不落盘）', '{mode?:"search"|"fetch", query?, url?, search?, fetch?}'),
+  // 计划（审批决定保留给用户：approve_plan/reject_plan 不对 Agent 开放）
+  A('plan', 'plan', 'internal', false, '更新当前分支计划', '{steps:[{id?, title, status}], expectedRevision?}'),
+  // 权限审批本身不对 Agent 开放（allow），防止自我授权。
+  // 运行环境
+  A('environment_list', 'environments', 'internal', false, '列出运行环境与 Host 平台信息', '{}', true),
+  A('environment_save', 'environments', 'internal', true, '新建/更新运行环境（local/wsl/ssh）', '{id?, type, name, config:{host?, port?, user?, identityFile?, distro?}, defaultCwd?}'),
+  A('environment_delete', 'environments', 'internal', true, '删除环境配置（会话保留，离线可看）', '{id}'),
+  A('environment_test', 'environments', 'internal', false, '连接环境并握手测试', '{id}'),
+  A('environment_reconnect', 'environments', 'internal', false, '重连环境', '{id}'),
+  A('environment_redeploy', 'environments', 'internal', true, '强制重传 Bridge 并重连', '{id}'),
+  A('environment_clear_bridge', 'environments', 'internal', true, '清除远端 Bridge 缓存', '{id}'),
+  A('wsl_distros', 'environments', 'internal', false, '列出 Windows Host 的 WSL 发行版', '{}', true),
+  A('session_environment', 'environments', 'internal', true, '切换会话运行环境（空闲、无 worktree）', '{environmentId, mode:"current"|"branch"|"new", cwd?}'),
+  // 协作
+  A('list_peers', 'collaboration', 'internal', false, '列出可联系的会话', '{}', true),
+  A('send_message', 'collaboration', 'internal', false, '发送协作消息（requestReply 会唤醒对方，消耗额度）', '{to, text, requestReply?}'),
+  A('mail_seen', 'collaboration', 'internal', false, '标记协作消息已读', '{peerId, through}'),
+  // UI / 工作区索引
+  A('ui_settings', 'ui', 'internal', false, '更新列表显示偏好', '{groupBy?, sortBy?, showTime?, showModel?, showBranch?, showStatus?, showArchived?, showEmpty?}'),
+  A('section_create', 'ui', 'internal', false, '新建会话分区', '{name}'),
+  A('section_update', 'ui', 'internal', false, '更新分区', '{id, name?, collapsed?, hidden?, order?}'),
+  A('section_delete', 'ui', 'internal', false, '删除分区（会话回到未分区）', '{id}'),
+  A('project_rename', 'ui', 'internal', false, '重命名工作区显示名', '{cwd, name}'),
+  A('project_remove', 'ui', 'internal', false, '从列表移除工作区（不删文件）', '{cwd}'),
+  A('project', 'ui', 'workspace', false, '登记工作文件夹', '{path, setDefault?, environmentId?}'),
+  A('folder_list', 'ui', 'workspace', false, '浏览指定环境的目录树', '{path?, hidden?, query?, environmentId?}', true),
+  // 运行控制（stop/cancel_queued/steer/compact/context_policy/rewind 会中断
+  // 当前轮次，仅供 UI；context_usage 只读开放）
+  A('context_usage', 'runtime', 'internal', false, '查看上下文用量统计', '{}', true),
+]
+
+export const MANAGEMENT_CATEGORIES = [
+  { id: 'sessions', label: '会话', summary: '新建/搜索/整理/派生/导出会话，切换模型与工作目录' },
+  { id: 'providers', label: '模型供应商', summary: '供应商与模型的增删改查、连通性测试（密钥永不回传）' },
+  { id: 'config', label: '配置', summary: '工作台设置、权限策略、工作区偏好、备份与目录刷新' },
+  { id: 'mcp', label: 'MCP', summary: '注册/注销/探测 MCP 服务' },
+  { id: 'skills', label: 'Skills', summary: '技能的创建、读取与保存' },
+  { id: 'hooks', label: 'Hooks', summary: '事件钩子绑定（pre_tool/post_tool/session_end）' },
+  { id: 'extensions', label: '扩展', summary: '启用/停用扩展' },
+  { id: 'workflows', label: '工作流', summary: '模板保存/搜索、执行/续跑与运行记录' },
+  { id: 'git', label: 'Git', summary: '分支、变更查看与独立 worktree（会话所属环境）' },
+  { id: 'terminal', label: '终端', summary: '会话终端的打开/输入/读取/关闭（会话所属环境）' },
+  { id: 'files', label: '文件', summary: '工作区文件列表/预览/附件与产物' },
+  { id: 'search', label: '搜索', summary: 'Web 搜索与抓取的服务设置和连通测试' },
+  { id: 'plan', label: '计划', summary: '更新当前分支计划（批准/驳回保留给用户）' },
+  { id: 'environments', label: '运行环境', summary: '本机/WSL/SSH 环境的管理、测试与会话环境切换' },
+  { id: 'collaboration', label: '协作', summary: '会话间消息与收件箱' },
+  { id: 'ui', label: 'UI 与工作区', summary: '列表偏好、分区、工作文件夹登记与浏览' },
+  { id: 'runtime', label: '运行状态', summary: '上下文用量等只读运行信息' },
+]
+
+const BY_NAME = new Map(MANAGEMENT_CATALOG.map((entry) => [entry.name, entry]))
+
+// global 作用域动作里 p.id 不是会话 id 的例外（供应商/环境/扩展/分区）。
+const NON_SESSION_ID = new Set([
+  'provider_delete', 'provider_models', 'provider_test', 'provider_refresh_capabilities',
+  'environment_save', 'environment_delete', 'environment_test', 'environment_reconnect',
+  'environment_redeploy', 'environment_clear_bridge', 'extension_toggle', 'section_update', 'section_delete',
+])
+// 其余 global 动作中，这些以会话为默认目标（省略 id 时绑定当前会话）。
+const SESSION_DEFAULT_GLOBAL = new Set([
+  'new', 'search_sessions', 'folder_list', 'git_branches', 'git_create_branch', 'workspace_settings',
+  'create_and_prompt', 'create_and_run',
+])
+
+// Agent 永远不可经 wyrm_manage 调用的动作：审批/计划决定必须出自用户，运行控制
+// 会中断发起调用的当前轮次。UI 的 POST /action 不受此限制。
+export const MANAGEMENT_DENIED = new Set([
+  'allow', 'approve_plan', 'reject_plan',
+  'stop', 'cancel_queued', 'steer', 'compact', 'context_policy', 'rewind_preview', 'rewind',
+])
+
+// 权限策略字段：命中即敏感。Agent 不能通过改策略给自己提权。
+const PERMISSION_KEYS = ['mode', 'write', 'shell', 'web', 'allow', 'deny', 'permissionMode']
+const hasPermissionField = (obj) =>
+  !!obj && typeof obj === 'object' && PERMISSION_KEYS.some((key) => Object.hasOwn(obj, key))
+// 凭据字段：命中即敏感（写入新密钥/请求头，或用密钥向外测试）。
+const CREDENTIAL_KEYS = ['key', 'apiKey', 'headers', 'auth', 'clearKey']
+const hasCredentialField = (obj) =>
+  !!obj && typeof obj === 'object' && CREDENTIAL_KEYS.some((key) => Object.hasOwn(obj, key) && obj[key] != null && obj[key] !== '')
+
+export function isSensitive(entry, params = {}) {
+  if (entry.sensitive === true) return true
+  if (entry.sensitive === 'permission')
+    return hasPermissionField(params) || hasPermissionField(params.patch)
+  if (entry.sensitive === 'credentials')
+    return hasCredentialField(params) || hasCredentialField(params.search) || hasCredentialField(params.fetch)
+  return false
+}
+
+// ── 脱敏 ────────────────────────────────────────────────────────────────────
+// provider_list/searchSettingsView 已脱敏；此处再兜底一层，任何动作的返回值都
+// 不得携带完整凭据（备份、供应商草稿、搜索配置等）。
+const SECRET_KEY = /^(apikey|authorization|password|passwd|secret|token|credential|accesstoken|refreshtoken|privatekey|clientsecret)$/i
+// 遮蔽凭据键，但保留 hasKey/headerNames/keyId 等元数据键。
+const isSecretKey = (key) => {
+  if (/^(has|clear)/i.test(key) || /(names|ids?)$/i.test(key)) return false
+  return SECRET_KEY.test(key) || /key$/i.test(key) || /^(x-)?(api|auth|access|secret|session|bearer)/i.test(key)
+}
+// 长随机串（sk-…、Bearer …、JWT、高熵 token）即使键名不典型也遮蔽。
+const looksLikeSecret = (value) =>
+  typeof value === 'string' && value.length >= 20 &&
+  (/^(sk-|Bearer\s|ghp_|github_pat_|xox[bap]-|eyJ[A-Za-z0-9_-]{10,})/.test(value) ||
+    (/^[A-Za-z0-9+/_=-]{20,}$/.test(value) && /[0-9]/.test(value) && /[a-z]/i.test(value) && !/[\/\\ :]/.test(value) && !/^[a-f0-9-]{36}$/i.test(value)))
+
+export function sanitizeResult(value, depth = 0) {
+  if (depth > 12) return '[已截断]'
+  if (typeof value === 'string') return looksLikeSecret(value) ? '[已脱敏]' : value
+  if (Array.isArray(value)) return value.map((item) => sanitizeResult(item, depth + 1))
+  if (!value || typeof value !== 'object') return value
+  const out = {}
+  for (const [key, item] of Object.entries(value)) {
+    if (key === 'headers' && item && typeof item === 'object' && !Array.isArray(item)) {
+      out.headerNames = Object.keys(item)
+      continue
+    }
+    if (isSecretKey(key)) {
+      if (typeof item === 'boolean') out[key] = item
+      else if (item != null && item !== '') out[key === 'apiKey' ? 'hasKey' : key] = true
+      continue
+    }
+    out[key] = sanitizeResult(item, depth + 1)
+  }
+  return out
+}
+
+// ── 生效条件 ────────────────────────────────────────────────────────────────
+const NEXT_TURN = new Set([
+  'settings', 'settings_update', 'session_settings', 'workspace_settings', 'hooks', 'research_tools', 'context_policy',
+])
+const NEXT_OPEN = new Set(['mcp', 'mcp_delete', 'extension_toggle', 'skill', 'save_skill', 'refresh'])
+export function effectiveNote(name, params = {}) {
+  if (NEXT_TURN.has(name)) return '权限/偏好类变更从下一轮对话开始生效，当前轮次沿用打开会话时的策略。'
+  if (NEXT_OPEN.has(name)) return '目录已刷新；MCP/扩展/技能的工具装载在会话下一次打开（下一轮）时生效。'
+  if (name === 'provider_save' || name === 'provider_delete' || name === 'provider_refresh_capabilities' || name === 'configure')
+    return '模型列表已即时刷新；已失效的会话模型需重新选择。'
+  if (name === 'environment_save') return '配置已保存；连接参数变更在下次连接/重连时生效。'
+  if (name === 'environment_delete') return '仅删除环境配置，历史会话保留（离线可看）。'
+  if (name === 'session_environment') return '当前轮次仍在原环境运行；切换后的会话从下一轮使用新环境。'
+  if (name === 'search_settings') return '搜索设置已保存，下一次搜索/抓取即生效。'
+  if (name === 'prompt' || name === 'start_child' || name === 'run' || name === 'resume' || name === 'create_and_prompt' || name === 'create_and_run')
+    return '已提交异步执行，进度经会话事件/界面呈现；不要为查看结果重复提交。'
+  return '已即时生效。'
+}
+
+// ── 服务 ────────────────────────────────────────────────────────────────────
+// invoke 即 http.mjs 的 action()（同一入口）；listSessions 供审批展示目标会话。
+export function createManagementService({ invoke, listSessions }) {
+  check(typeof invoke === 'function', 'management 需要 invoke')
+  const categories = () =>
+    MANAGEMENT_CATEGORIES.map((c) => ({
+      ...c,
+      actions: MANAGEMENT_CATALOG.filter((entry) => entry.category === c.id).length,
+    }))
+  const describe = (category) => {
+    const meta = MANAGEMENT_CATEGORIES.find((c) => c.id === category)
+    check(meta, '未知类别，请先不带参数调用 wyrm_manage 查看类别列表')
+    return {
+      category: meta.id,
+      label: meta.label,
+      summary: meta.summary,
+      actions: MANAGEMENT_CATALOG.filter((entry) => entry.category === category).map((entry) => ({
+        name: entry.name,
+        scope: entry.scope,
+        readonly: entry.readonly,
+        sensitive: entry.sensitive === true ? true : entry.sensitive ? 'conditional' : false,
+        summary: entry.summary,
+        params: entry.params,
+      })),
+    }
+  }
+  // ctx: {sessionId?, ask?, signal?, environmentName?, environmentId?}
+  // 敏感动作在 invoke 之前经会话 ask() 审批；拒绝/超时/中止一律不执行。
+  const call = async (name, params = {}, ctx = {}) => {
+    check(typeof name === 'string' && name, '请提供动作名')
+    check(!MANAGEMENT_DENIED.has(name), '该操作仅限用户在界面执行：' + name)
+    const entry = BY_NAME.get(name)
+    check(entry, '未知管理动作：' + name + '（先按类别查看动作列表）')
+    check(params == null || (typeof params === 'object' && !Array.isArray(params)), 'params 必须是对象')
+    const p = { ...(params || {}) }
+    // 绑定发起调用的会话：workspace 动作强制；GLOBAL 中的会话类动作（git_changes/
+    // list_files/preview_file/attach_file 等以会话为操作对象）同样强制，防止借
+    // params.id 操作其他会话。NON_SESSION_ID 的 id 是供应商/环境/扩展/分区 ID。
+    if (ctx.sessionId && !NON_SESSION_ID.has(name) && !SESSION_DEFAULT_GLOBAL.has(name)) p.id = ctx.sessionId
+    else if (ctx.sessionId && SESSION_DEFAULT_GLOBAL.has(name) && p.id == null) p.id = ctx.sessionId
+    if (p.id != null && !NON_SESSION_ID.has(name) && typeof listSessions === 'function')
+      check(listSessions().some((s) => s.id === p.id), '会话不存在')
+    if (isSensitive(entry, p)) {
+      check(typeof ctx.ask === 'function', '敏感操作需要用户审批，当前上下文不可审批')
+      const target = p.id
+        ? (typeof listSessions === 'function' ? listSessions().find((s) => s.id === p.id) : null)
+        : null
+      const view = {
+        toolName: 'wyrm_manage · ' + entry.category + '/' + name,
+        input: {
+          environment: ctx.environmentName || '本机',
+          environmentId: ctx.environmentId || 'local',
+          target: target ? target.title + '（' + target.cwd + '）' : p.cwd || p.path || p.name || p.id || 'Wyrm 工作台',
+          summary: entry.summary,
+          params: sanitizeResult(p),
+        },
+      }
+      const allowed = await ctx.ask(view, ctx.signal)
+      check(allowed === true && !ctx.signal?.aborted, '用户未批准该管理操作')
+    }
+    const result = await invoke({ ...p, action: name })
+    return {
+      action: name,
+      category: entry.category,
+      result: sanitizeResult(result === undefined ? { ok: true } : result),
+      effective: effectiveNote(name, p),
+    }
+  }
+  return { categories, describe, call, catalog: MANAGEMENT_CATALOG, denied: MANAGEMENT_DENIED, isSensitive }
+}
+
+// ── wyrm_manage 工具 ────────────────────────────────────────────────────────
+// 发现模式（无 action）免审批；有 action 时敏感操作在 service.call 内审批。
+// 工具级 risk 恒为 false（permissions.mjs），避免 full 模式下敏感调用绕过审批；
+// read/plan 模式下 risk 直接拒绝，工具不会注册给只读会话。
+export function createWyrmManageTool({ service, sessionId, ask, signal, environmentName, environmentId }) {
+  const answer = (value) => ({ content: [{ type: 'text', text: JSON.stringify(value) }], details: {} })
+  return {
+    name: 'wyrm_manage',
+    label: 'Wyrm 管理',
+    executionMode: 'sequential',
+    description:
+      'Wyrm 统一管理 API（与界面同一入口）。不带 action 时为发现模式：无 category 返回类别列表；带 category 返回该类别的动作清单与参数提示。' +
+      '带 action 时执行管理动作，params 按动作提示传参；会话作用域动作自动绑定当前会话。' +
+      '敏感操作（供应商/凭据、权限策略、环境增删、MCP/Hooks/扩展/技能变更、删除/清空会话、Git 写操作、终端输入等）会先弹出用户审批，拒绝则不执行。' +
+      '密钥永不回传（provider_list 只有 hasKey/headerNames）。审批、计划批准/驳回、停止/回退等运行控制仅限用户在界面操作。',
+    promptSnippet: 'wyrm_manage：发现并调用 Wyrm 管理动作（会话/供应商/配置/MCP/技能/工作流/环境等），敏感操作需用户审批。',
+    parameters: Type.Object({
+      category: Type.Optional(Type.String({ description: '类别 ID，如 sessions/providers/config/environments' })),
+      action: Type.Optional(Type.String({ description: '动作名，如 provider_list/settings_update/environment_save' })),
+      params: Type.Optional(Type.Record(Type.String(), Type.Unknown(), { description: '动作参数对象，见类别清单中的 params 提示' })),
+    }),
+    async execute(_id, p, sig) {
+      const stop = sig || signal
+      if (!p.action) {
+        return answer(p.category ? service.describe(p.category) : { categories: service.categories(), usage: '再带 category 查看动作清单；带 action+params 执行。' })
+      }
+      return answer(await service.call(p.action, p.params || {}, {
+        sessionId, ask, signal: stop, environmentName, environmentId,
+      }))
+    },
+  }
+}
