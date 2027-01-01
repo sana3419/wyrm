@@ -1599,12 +1599,20 @@ async function beginEdit(s, index) {
 function restoreEdit(s, edit, reason) {
   const attempted = s.messages[edit.index]
   const changes = attempted?.id !== edit.messages[0]?.id ? attempted?.fileHistory : null
+  // 本次重发尝试产生的消息（含新上传的附件）：恢复原对话后不再被引用，需回收其独占附件。
+  const discarded = s.messages
   const prefix = s.messages.slice(0, edit.index)
   for (const card of edit.cards) {
     const i = prefix.findIndex((m) => m.id === card.id)
     if (i >= 0) prefix[i] = card
   }
   s.messages = prefix.concat(edit.messages)
+  try {
+    // 前缀与恢复的原消息附件仍被 s.messages 引用，removeAttachment 会判 stillReferenced 不误删。
+    releaseMessageAttachments(home, discarded, sessions, state.pendingEdits)
+  } catch (error) {
+    console.error('回收重发消息附件失败:', error.message)
+  }
   Object.assign(s, { file: edit.file, plan: edit.plan, planRevision: edit.revision, planApproval: edit.approval,
     freshBranch: edit.freshBranch, manualTitle: edit.manualTitle, title: edit.title })
   const note = message(s, reason, 'error')
@@ -1628,16 +1636,25 @@ function finishEdit(s, edit, aborted) {
   const failure = s.messages.slice(edit.index).findLast((m) => m.role === 'error')?.text
   if (!aborted && !s.stopped && !s.failed && !failure) {
     delete state.pendingEdits[s.id]
+    let persisted = false
     try {
       // Persist the replacement before reclaiming any original snapshots.
       flushState(true)
-      releaseHistory(home, edit.messages, sessions.filter((x) => x !== s))
-      // 被替换掉的旧消息里的附件：不再被任何会话/编辑快照引用时打墓碑，避免永久残留。
-      releaseMessageAttachments(home, edit.messages, sessions, state.pendingEdits)
-      return
+      persisted = true
     } catch (error) {
       s.failed = true
       console.error('编辑保存失败:', error.message)
+    }
+    if (persisted) {
+      // 回收旧快照/附件失败不得回滚已持久化的编辑（与 SDK leaf 保持一致），单独兜错。
+      try {
+        releaseHistory(home, edit.messages, sessions.filter((x) => x !== s))
+        // 被替换掉的旧消息里的附件：不再被任何会话/编辑快照引用时打墓碑，避免永久残留。
+        releaseMessageAttachments(home, edit.messages, sessions, state.pendingEdits)
+      } catch (error) {
+        console.error('回收旧快照失败:', error.message)
+      }
+      return
     }
   }
   restoreEdit(s, edit, (failure || (aborted || s.stopped ? '重新发送已停止' : '重新发送失败')) + '。已恢复原对话。')

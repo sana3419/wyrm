@@ -121,6 +121,12 @@ function attSanitizeDraft(list) {
     }
     // 文件重试依赖内存里的 File 对象：经 JSON 持久化后只剩 {}，清掉避免「点击重试」静默丢失。
     if (a.retry && a.retry.kind === 'file' && !(typeof File !== 'undefined' && a.retry.file instanceof File)) delete a.retry
+    // 产物重试过大或缺失时同样清掉。
+    if (a.retry && a.retry.kind === 'artifact') {
+      let ok = false
+      try { ok = !!a.retry.art && JSON.stringify(a.retry.art).length <= 200 * 1024 } catch {}
+      if (!ok) delete a.retry
+    }
   }
   return list
 }
@@ -135,6 +141,21 @@ function attTargetDetached(target, fromDraft, ownerSession) {
 // 上传途中用户已移除条目：服务端刚落盘的对象没有引用，主动解除，避免孤儿存储。
 function attDropOrphan(aid, entry) {
   if (aid && !attReferencedElsewhere(aid, entry.uid, entry)) api('attachment_remove', { id: aid }).catch(() => {})
+}
+// 释放一个已被替换/删除的待发送列表里已上传的附件引用（skip 中的 id 如原消息附件跳过）。
+function attReleaseEntries(list, skip = null) {
+  for (const e of list || []) {
+    if (!e || !e.id || e.status !== 'ready' || skip?.has(e.id)) continue
+    if (!attReferencedElsewhere(e.id, e.uid, e)) api('attachment_remove', { id: e.id }).catch(() => {})
+  }
+}
+// 编辑重发预填的原消息附件：取消编辑/移除芯片时不能删掉历史附件。
+function attEditingOriginal(aid) {
+  if (!aid || typeof editingTurn !== 'function') return false
+  const edit = editingTurn()
+  if (!edit) return false
+  const msg = s?.messages?.find((m) => m.id === edit.messageId)
+  return !!msg && Array.isArray(msg.attachments) && msg.attachments.includes(aid)
 }
 async function attAddFiles(files, source = 'local') {
   const list = [...(files || [])].filter((f) => f && (f.size || f.name))
@@ -285,7 +306,11 @@ async function attAddArtifact(art) {
   } catch (error) {
     entry.status = 'error'
     entry.error = error.message || '添加产物失败'
-    entry.retry = { kind: 'artifact', art }
+    // 产物重试会随草稿写入 localStorage：内容过大时不保留重试信息，避免超配额。
+    let retryable = false
+    try { retryable = JSON.stringify(art).length <= 200 * 1024 } catch {}
+    if (retryable) entry.retry = { kind: 'artifact', art }
+    else entry.error += '（内容过大，重试信息未保留，请移除后重新添加）'
     if (attTargetDetached(target, fromDraft, ownerSession) || !target.includes(entry)) { if (attPatchStoredDraft(entry.uid, { status: 'error', error: entry.error })) attRefresh() }
   }
   attRefresh()
@@ -296,7 +321,7 @@ async function attRetry(uid) {
   if (!entry) return
   const retry = entry.retry
   if (!retry) return toast('该附件已无法重试（页面刷新或切换后原文件信息已丢失），请移除后重新添加')
-  if (retry.kind === 'file' && !(typeof File !== 'undefined' && retry.file instanceof File)) {
+  if ((retry.kind === 'file' && !(typeof File !== 'undefined' && retry.file instanceof File)) || (retry.kind === 'artifact' && !retry.art)) {
     delete entry.retry
     attRefresh()
     return toast('该附件已无法重试（原文件信息已丢失），请移除后重新添加')
@@ -316,7 +341,7 @@ function attRemove(uid) {
   // 未发送的附件解除存储引用；后端仍被历史消息引用时只删元数据关系。
   // 编辑重发预填的原消息附件例外：取消编辑不应删掉历史附件。
   // 同一 id 仍被其他待发送条目（去重副本/其他会话/草稿）引用时不请求删除。
-  if (entry.id && entry.status === 'ready' && !editingTurn() && !attReferencedElsewhere(entry.id, entry.uid, entry))
+  if (entry.id && entry.status === 'ready' && !attEditingOriginal(entry.id) && !attReferencedElsewhere(entry.id, entry.uid, entry))
     api('attachment_remove', { id: entry.id }).catch(() => {})
 }
 // 发送前收集就绪附件 id；有未就绪项时阻止发送并提示。

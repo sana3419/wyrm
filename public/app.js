@@ -143,7 +143,7 @@ const REQUIRED_ACTIONS = [
   'mark_read', 'cancel_queued', 'export_session', 'search_sessions', 'terminal_open', 'git_changes',
   'attachment_add', 'attachment_list', 'attachment_read', 'attachment_remove',
 ]
-let compatWarned = false, recoveryShown = false, modelsRefreshSeq = 0, providersRefreshSeq = 0
+let compatWarned = false, recoveryShown = false, modelsRefreshSeq = 0, providersRefreshSeq = 0, snapshotSeq = 0
 function checkServerCompat(payload) {
   if (!payload) return
   if (!recoveryShown && payload.recoveryNotice) {
@@ -182,11 +182,21 @@ async function api(action, extra = {}, sessionId = id) {
   }
   return obj.payload
 }
-// 全量状态重载：带序号，较旧的 /state 响应不得覆盖较新的快照/重载。
+// 全量状态重载：带序号，较旧的 /state 响应不得覆盖较新的快照/重载；
+// 若期间到达了快照（snapshotSeq 变化），重取确认，避免旧快照覆盖刚保存的设置。
 async function reloadState() {
   const seq = ++modelsRefreshSeq
   ++providersRefreshSeq
-  const fresh = (await (await fetch('/state')).json()).payload
+  let fresh = null
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const snap = snapshotSeq
+    fresh = (await (await fetch('/state')).json()).payload
+    if (seq !== modelsRefreshSeq) return fresh
+    if (snap === snapshotSeq) {
+      data = fresh
+      return fresh
+    }
+  }
   if (seq === modelsRefreshSeq) data = fresh
   return fresh
 }
@@ -267,7 +277,7 @@ function loadDraft() {
 function saveDraft() {
   if (!draft) return
   draft.text = input.value
-  localStorage.wyrmDraft = JSON.stringify(draft)
+  try { localStorage.wyrmDraft = JSON.stringify(draft) } catch { /* 超配额：保留内存草稿，避免阻塞界面 */ }
 }
 // Unsent drafts are stashed for recovery so "new session" can always start blank
 // without losing the previous draft's text.
@@ -279,7 +289,7 @@ function stashDraft(d) {
   const stash = draftStash().filter((x) => x.draftId !== d.draftId)
   const { draftId, text, cwd, environment, model, preferences, branch, createBranch, independent, attachments, createdAt } = d
   stash.unshift({ draftId, text, cwd, environment: environment || 'local', model, preferences, branch, createBranch, independent, attachments, createdAt: createdAt || Date.now() })
-  localStorage.wyrmDraftStash = JSON.stringify(stash.slice(0, 20))
+  try { localStorage.wyrmDraftStash = JSON.stringify(stash.slice(0, 20)) } catch { /* 超配额忽略 */ }
 }
 function resetDraftFolder(cwd, envId) {
   const envChanged = envId && envId !== draft.environment
@@ -684,10 +694,13 @@ function beginRevision(message) {
   const previous = revisions.get(id)
   if (previous) return toast('请先取消当前编辑')
   // 附件随编辑一起管理：原消息附件预填为待发送芯片，可增删后重发。
+  const previousAttachments = attPending.get(id)
   attPending.set(id, (message.attachments || []).map((aid) => {
     const meta = attMetaCache.get(aid) || {}
     return { uid: crypto.randomUUID(), id: aid, name: meta.name || '附件', mimeType: meta.mimeType || '', size: meta.size || 0, source: meta.source || 'local', status: 'ready' }
   }))
+  // 替换前列表里尚未发送的已上传附件：不在新列表中则回收，避免孤儿。
+  if (previousAttachments) attReleaseEntries(previousAttachments)
   revisions.set(id, { messageId: message.id, previous: input.value })
   input.value = message.text
   render()
@@ -699,7 +712,13 @@ function cancelRevision() {
   const edit = editingTurn()
   if (!edit || edit.sending) return
   revisions.delete(id)
+  const previousAttachments = attPending.get(id)
   attPending.delete(id)
+  // 取消编辑：回收编辑期间新加但未发送的附件；原消息预填附件仍被历史消息引用，跳过。
+  if (previousAttachments) {
+    const original = new Set(s.messages.find((m) => m.id === edit.messageId)?.attachments || [])
+    attReleaseEntries(previousAttachments, original)
+  }
   input.value = edit.previous
   render()
   input.oninput()
@@ -2303,7 +2322,7 @@ function patch({ type, sessionId, payload: p }) {
   if (type === 'providers_updated' && p?.mappingChanged?.length) {
     const lines = p.mappingChanged.map((c) => (c.id || '') + ': ' + (c.from || '?') + ' → ' + (c.to || '?')).join('\n')
     show('模型映射已更新', '<p>以下模型的上游映射发生变化，能力已重新识别：</p><pre class="output">' + esc(lines) + '</pre>', '知道了', null)
-    const pseq = ++providersRefreshSeq, mseq = modelsRefreshSeq
+    const pseq = ++providersRefreshSeq, mseq = ++modelsRefreshSeq
     fetch('/state').then((r) => r.json()).then((j) => {
       if (pseq !== providersRefreshSeq || !j.payload?.providers) return
       data.providers = j.payload.providers
@@ -2523,6 +2542,7 @@ events.onmessage = (e) => {
       'run_finished',
       'approvals_updated',
       'environments_updated',
+      'providers_updated',
     ].includes(event.type) &&
     !event.payload.sessions
   ) {
@@ -2535,6 +2555,7 @@ events.onmessage = (e) => {
   const currentChanged = event.sessionId === id
   modelsRefreshSeq++
   providersRefreshSeq++
+  snapshotSeq++
   data = event.payload
   notifyApprovals()
   if (activeMailbox) void updateContacts(activeMailbox)
@@ -3329,6 +3350,7 @@ document.onclick = async (e) => {
           : ''), '永久删除', async (values) => {
         await api('purge_session', { id: v, permanent: true, branchHandling: values.branchHandling || 'promote' })
         drafts.delete(v)
+        attPending.delete(v)
         revisions.delete(v)
         panelMemory.delete(v)
         changeSelections.delete(v)
