@@ -317,7 +317,10 @@ function startDraft(cwd, fresh = false, envId = null, { keepBrowse = false } = {
   panelMode = 'overview'
   layout.classList.remove('draftInspector')
 
-  if (!draft && !purgedSessions.has(id)) drafts.set(id, input.value)
+  if (!draft) {
+    if (purgedSessions.has(id)) purgedSessions.delete(id) // 永久删除的会话不写回 drafts
+    else drafts.set(id, input.value)
+  }
   saveDraft()
   // Explicit "new session" always starts blank; the previous unsent draft is
   // stashed for recovery. Startup/switch restore the saved draft instead.
@@ -377,7 +380,8 @@ function adoptSession(next, { keepBrowse = false } = {}) {
   closeMenu()
   closeContextPopover()
   if (draft) saveDraft()
-  else if (!purgedSessions.has(id)) drafts.set(id, input.value)
+  else if (purgedSessions.has(id)) purgedSessions.delete(id) // 永久删除的会话：丢弃其输入，不写回 drafts
+  else drafts.set(id, input.value)
   draft = null
   if (drafts.size > 100) {
     // 不淘汰正在进入的目标会话或当前会话；drafts.set 不刷新旧键顺序，命中跳过时向后找次旧键。
@@ -2600,6 +2604,8 @@ events.onmessage = (e) => {
     if (!draft) s = data.sessions.find((x) => x.id === id) || s
     sidebar()
   } else render()
+  // 已从快照确认消失的永久删除会话：清理守卫条目（当前会话已在 adoptSession/startDraft 中消费）。
+  for (const pid of [...purgedSessions]) if (!data.sessions.some((x) => x.id === pid)) purgedSessions.delete(pid)
   syncLog()
 }
 events.onerror = () => {
@@ -3378,7 +3384,10 @@ document.onclick = async (e) => {
       show('永久清空回收站？', '<p>将永久删除回收站中的会话及独占记录。保留在外的分支将成为独立主会话。此操作无法撤销。</p>', '永久清空', async () => {
         const trashed = data.sessions.filter((x) => x.deletedAt).map((x) => x.id)
         for (const tid of trashed) purgedSessions.add(tid)
-        await api('empty_trash', { permanent: true })
+        try { await api('empty_trash', { permanent: true }) } catch (error) {
+          for (const tid of trashed) purgedSessions.delete(tid)
+          throw error
+        }
         for (const tid of trashed) {
           // 先移出编辑态再释放：revisions.previousAttachments 计入引用，留在 Map 里会互相判为仍被引用。
           const edit = revisions.get(tid)
@@ -3388,7 +3397,6 @@ document.onclick = async (e) => {
           if (pending) attReleaseEntries(pending)
           if (edit?.previousAttachments?.length) attReleaseEntries(edit.previousAttachments)
         }
-        for (const tid of trashed) purgedSessions.delete(tid)
         toast('回收站已清空')
       })
       break
@@ -3406,7 +3414,10 @@ document.onclick = async (e) => {
         // 一并删除分支时，被连带删除的分支会话也要清理待发送/编辑暂存的附件。
         const purged = [v, ...(values.branchHandling === 'delete' ? data.sessions.filter((x) => x.id !== v && rootOf(x) === v).map((x) => x.id) : [])]
         for (const pid of purged) purgedSessions.add(pid)
-        await api('purge_session', { id: v, permanent: true, branchHandling: values.branchHandling || 'promote' })
+        try { await api('purge_session', { id: v, permanent: true, branchHandling: values.branchHandling || 'promote' }) } catch (error) {
+          for (const pid of purged) purgedSessions.delete(pid)
+          throw error
+        }
         for (const pid of purged) {
           drafts.delete(pid)
           // 先移出编辑态再释放，避免 revisions 列表内的同 id 芯片互相判为仍被引用。
@@ -3417,7 +3428,6 @@ document.onclick = async (e) => {
           if (purgedPending) attReleaseEntries(purgedPending)
           if (purgedEdit?.previousAttachments?.length) attReleaseEntries(purgedEdit.previousAttachments)
         }
-        for (const pid of purged) purgedSessions.delete(pid)
         panelMemory.delete(v)
         changeSelections.delete(v)
         panelViewMemory.delete(v)
