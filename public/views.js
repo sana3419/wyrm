@@ -348,9 +348,10 @@ function patchLines(raw) {
 async function loadChanges(box) {
   const owner = id
   const base = s.worktree?.path === s.cwd && s.worktree.baseCommit
+  const envId = s.environmentId || 'local'
   let state = changeSelections.get(owner)
-  if (!state || state.cwd !== s.cwd || state.base !== base) {
-    state = { cwd: s.cwd, base, scope: 'uncommitted', commit: '', offset: 0, open: new Set() }
+  if (!state || state.cwd !== s.cwd || state.base !== base || state.env !== envId) {
+    state = { cwd: s.cwd, env: envId, base, scope: 'uncommitted', commit: '', offset: 0, open: new Set() }
     changeSelections.set(owner, state)
   }
   const { scope, commit, offset } = state
@@ -367,7 +368,7 @@ async function loadChanges(box) {
     '<div class="change-results"><p class="hint">正在读取变更…</p></div>'
   const out = box.querySelector('.change-results')
   const query = box.querySelector('input')
-  const valid = () => out.isConnected && owner === id && s.cwd === state.cwd
+  const valid = () => out.isConnected && owner === id && s.cwd === state.cwd && (s.environmentId || 'local') === state.env
   const info = (text, glyph = 'info') => '<div class="changes-empty">' + icon(glyph) + '<span>' + esc(text) + '</span></div>'
   localIcons(box)
   if (query) query.onkeydown = (e) => {

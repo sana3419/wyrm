@@ -20,7 +20,7 @@ function settingsFields() {
   return draft
 }
 function captureSettingsForm() {
-  if (!modal.querySelector('.settings-shell') || !settingsCategory || settingsEditingProvider) return
+  if (!modal.querySelector('.settings-shell') || !settingsCategory || settingsEditingProvider || envEditing) return
   const draft = settingsFields()
   if (JSON.stringify(draft) === settingsInitial) delete settingsDraft[settingsCategory]
   else settingsDraft[settingsCategory] = draft
@@ -45,7 +45,7 @@ function restoreSettingsForm() {
 const settingsCategories = [
   ['general', '常规', 'settings-2'], ['appearance', '外观', 'palette'], ['models', '模型与供应商', 'cpu'],
   ['agent', 'Agent', 'bot'], ['permissions', '权限与安全', 'shield-check'], ['search', '联网搜索', 'globe'],
-  ['workspace', '工作区与 Git', 'folder-git'],
+  ['workspace', '工作区与 Git', 'folder-git'], ['environments', '运行环境', 'server'],
   ['notifications', '通知', 'bell'], ['hooks', 'Hooks', 'webhook'],
   ['data', '数据管理', 'database'], ['about', '关于 Wyrm', 'info'],
 ]
@@ -69,6 +69,11 @@ function applyAppearance() {
 function openSettingsPanel(category = 'general') {
   settingsCategory = category
   settingsEditingProvider = null
+  envEditing = null
+  if (category === 'environments' && typeof refreshEnvironments === 'function')
+    void refreshEnvironments().then(() => {
+      if (modal.open && settingsCategory === 'environments' && !envEditing) renderSettingsPanel()
+    })
   renderSettingsPanel()
   if (!modal.open) modal.showModal()
   modal.querySelector('.settings-nav .active')?.focus({ preventScroll: true })
@@ -99,7 +104,7 @@ function renderSettingsPanel() {
   const actions = modal.querySelector('.provider-actions')
   if (actions) modal.querySelector('.settings-content').append(actions)
   settingsInitial = JSON.stringify(settingsFields())
-  if (!settingsEditingProvider) restoreSettingsForm()
+  if (!settingsEditingProvider && !envEditing) restoreSettingsForm()
   const modeControl = modal.querySelector('select[name="mode"]')
   if (modeControl && settingsCategory === 'permissions') {
     modeControl.onchange = () => { modal.querySelector('.approval-options').hidden = modeControl.value === 'full' }
@@ -116,6 +121,14 @@ function renderSettingsPanel() {
     }
   }
   draw()
+  if (settingsCategory === 'environments' && envEditing && !envEditing.id) {
+    const typeControl = modal.querySelector('select[name="envType"]')
+    if (typeControl) typeControl.onchange = () => {
+      // 切换类型前保留已填字段，避免重绘丢草稿。
+      Object.assign(envEditing, { type: typeControl.value, name: modal.querySelector('[name=envName]')?.value || envEditing.name, defaultCwd: modal.querySelector('[name=envCwd]')?.value || envEditing.defaultCwd })
+      renderSettingsPanel()
+    }
+  }
   modal.querySelector('.settings-nav .active')?.scrollIntoView({block:'nearest',inline:'nearest'})
 }
 // Default thinking options derive from the union of configured models' actual
@@ -171,6 +184,7 @@ function settingsCategoryContent() {
     settingsRow('禁止列表', '<input name="deny" value="' + esc((cfg.deny || []).join(', ')) + '" placeholder="工具名，逗号分隔">') +
     '</div><p class="hint">完全访问使用本机账户权限，可访问工作区外的文件，执行命令和联网时不再询问。审批和工具名单设置会保留，切换回其他模式后重新生效。</p>'
   if (settingsCategory === 'search') return searchSettingsHtml()
+  if (settingsCategory === 'environments') return environmentsSettingsHtml()
   if (settingsCategory === 'workspace') return '<h3>工作区与 Git</h3>' +
     settingsRow('默认使用 Worktree', '<input type="checkbox" name="defaultWorktree" ' + (st.defaultWorktree ? 'checked' : '') + '>') +
     settingsRow('Worktree 存储位置', '<div class="row"><input aria-label="相对仓库根目录" name="worktreeRoot" value="' + esc(st.worktreeRoot || '.wyrm/worktrees') + '">' + ib('worktreedir', 'folder-open', '选择仓库内的文件夹') + '</div>') +
@@ -201,6 +215,63 @@ function settingsCategoryContent() {
       '<p class="hint">仅导出 workspace.json（会话文本、工具输出与设置）；不含模型密钥、技能、工作流模板与底层会话文件，不是完整数据目录备份。</p>'
   }
   return '<div class="about"><img src="/brand/wyrm.svg" width="64" height="64"><h2>Wyrm</h2><p>v' + esc(data.version || '') + '</p><p>独立 Agent 工作台 · Node.js · SQLite · HTTP/SSE</p><p>Fork 自 Pi v1.12.0，保留 MIT 许可与上游署名。</p><p class="hint">诊断信息：' + esc(data.home) + '</p></div>'
+}
+// ── 运行环境设置页 ────────────────────────────────────────────────────────
+// 列表 / 添加 / 编辑 / 删除（会话保留）/ 检测连接 / 重连 / 更新 Bridge / 清理缓存。
+// SSH 不存密码：认证复用系统 ~/.ssh/config 与密钥文件，界面不出现凭据明文。
+function environmentsSettingsHtml() {
+  if (envEditing) return environmentEditForm()
+  const envs = data.environments || []
+  const typeNames = { local: '本机', wsl: 'WSL', ssh: 'SSH' }
+  return '<div class="row"><h3 class="grow">运行环境</h3>' +
+    btn('envadd', icon('plus') + '添加远程机器', 'primary', 'ssh') +
+    (envHostPlatform === 'windows' ? btn('envadd', icon('terminal') + '添加 WSL', 'outline', 'wsl') : '') + '</div>' +
+    '<p class="hint">环境决定会话在何处执行命令与读写文件。删除环境只删连接配置，历史会话保留、离线可查看。</p>' +
+    envs.map((e) => {
+      const detail = [typeNames[e.type] || e.type, envConnectionNames[envStateOf(e.id)] || '已连接']
+      if (e.type === 'ssh' && e.config?.host) detail.push((e.config.user ? e.config.user + '@' : '') + e.config.host + (e.config.port && e.config.port !== 22 ? ':' + e.config.port : ''))
+      if (e.type === 'wsl' && e.config?.distro) detail.push(e.config.distro)
+      if (e.bridge) detail.push('Bridge ' + e.bridge.version)
+      if (e.info?.os) detail.push(e.info.os + '/' + e.info.arch + (e.info.hostname ? ' · ' + e.info.hostname : ''))
+      if (e.defaultCwd) detail.push('默认目录 ' + e.defaultCwd)
+      return '<div class="provider-row env-row"><div class="grow">' +
+        '<b>' + envDot(e.id) + icon(envIcon(e.type)) + ' ' + esc(e.name) + (e.builtin ? ' <small class="env-inline">内置</small>' : '') + '</b>' +
+        '<small>' + esc(detail.join(' · ')) + '</small>' +
+        (e.error ? '<small class="env-error">' + esc(e.error) + '</small>' : '') + '</div>' +
+        (e.type !== 'local'
+          ? btn('envtest', '检测连接', 'outline tiny', e.id) +
+            btn('envreconnect', '重连', 'outline tiny', e.id) +
+            btn('envredeploy', '更新 Bridge', 'outline tiny', e.id) +
+            btn('envclearbridge', '清理缓存', 'outline tiny', e.id) +
+            btn('envedit', '编辑', 'outline tiny', e.id) +
+            (e.builtin ? '' : btn('envdelete', '删除', 'outline tiny danger', e.id))
+          : '') +
+        '</div>'
+    }).join('') +
+    (!envs.length ? '<p class="hint">正在读取环境列表…</p>' : '')
+}
+function environmentEditForm() {
+  const isNew = !envEditing.id
+  const e = envEditing
+  const type = e.type || 'ssh'
+  const c = e.config || {}
+  const distroOptions = [['', '选择发行版'], ...(envDistros || []).map((d) => [d, d])]
+  return '<div class="row"><h3 class="grow">' + (isNew ? '添加运行环境' : '编辑运行环境') + '</h3>' + btn('envcancel', '返回', 'outline tiny') + '</div>' +
+    settingsRow('名称', '<input name="envName" required value="' + esc(e.name || '') + '" placeholder="例如：实验室服务器">') +
+    settingsRow('类型', isNew
+      ? settingsSelect('envType', type, [['ssh', '远程机器（SSH）'], ...(envHostPlatform === 'windows' ? [['wsl', 'WSL 发行版']] : [])])
+      : '<span>' + esc({ ssh: '远程机器（SSH）', wsl: 'WSL 发行版' }[type] || type) + '</span>') +
+    (type === 'ssh'
+      ? settingsRow('主机', '<input name="envHost" value="' + esc(c.host || '') + '" placeholder="hostname 或 ~/.ssh/config 中的别名">') +
+        settingsRow('端口', '<input type="number" name="envPort" min="1" max="65535" value="' + (c.port || 22) + '">') +
+        settingsRow('用户名', '<input name="envUser" value="' + esc(c.user || '') + '" placeholder="留空使用 SSH 配置">') +
+        settingsRow('私钥文件', '<input name="envIdentity" value="' + esc(c.identityFile || '') + '" placeholder="~/.ssh/id_ed25519（可选）">', '认证复用系统 SSH 配置与密钥；Wyrm 不存储密码')
+      : settingsRow('发行版', (envDistros?.length
+          ? settingsSelect('envDistro', c.distro || '', distroOptions)
+          : '<input name="envDistro" value="' + esc(c.distro || '') + '" placeholder="例如：Ubuntu-24.04">'),
+          envHostPlatform === 'windows' ? '仅 Windows Host 可用；列表来自 wsl --list' : '')) +
+    settingsRow('默认目录', '<input name="envCwd" value="' + esc(e.defaultCwd || '') + '" placeholder="留空使用该环境 home">') +
+    '<div class="row" style="justify-content:flex-end;margin-top:14px">' + btn('envsave', '保存环境', 'primary') + '</div>'
 }
 let searchSel = { search: null, fetch: null }
 let searchKeyClear = { search: false, fetch: false }

@@ -32,20 +32,41 @@ function sidebarGroups(list) {
     for (const s of list) groups.find((g) => g[0] === status(s))[1].push(s)
     return groups.filter(([, items]) => items.length).map(([label, items]) => [label, sidebarSorted(items)])
   }
+  if (group === 'environment') {
+    // 按运行环境分组；本机在前，其余按名称。
+    const groups = new Map()
+    for (const env of data.environments || [{ id: 'local', name: '本机', type: 'local' }]) groups.set(env.id, { name: env.name, items: [] })
+    for (const item of list) {
+      const envId = item.environmentId || 'local'
+      if (!groups.has(envId)) groups.set(envId, { name: envName(envId), items: [] })
+      groups.get(envId).items.push(item)
+    }
+    return [...groups.values()].filter((g) => g.items.length || data.ui?.showEmpty).map((g) => [g.name, sidebarSorted(g.items)])
+  }
+  // 工作区分组键 = environmentId + cwd；同名不同环境绝不合并。
   const projects = new Map()
-  for (const p of data.projects) projects.set(p.cwd, p)
-  for (const s of list) if (!projects.has(s.cwd)) projects.set(s.cwd, { cwd: s.cwd, name: s.cwd.split('/').filter(Boolean).pop() || s.cwd })
+  const keyOf = (envId, cwd) => (envId || 'local') + '::' + cwd
+  for (const p of data.projects) projects.set(keyOf(p.environmentId, p.cwd), p)
+  for (const s of list) {
+    const key = keyOf(s.environmentId, s.cwd)
+    if (!projects.has(key)) projects.set(key, { cwd: s.cwd, environmentId: s.environmentId || 'local', name: s.cwd.split(/[\\/]/).filter(Boolean).pop() || s.cwd })
+  }
   const groups = []
   const byRoot = new Map()
   for (const p of projects.values()) {
+    const envId = p.environmentId || 'local'
     const root = p.parentRoot || p.cwd
-    if (byRoot.has(root)) continue
-    const g = { cwd: root, name: projects.get(root)?.name || root.split('/').pop() || root, items: [] }
+    const rootKey = keyOf(envId, root)
+    if (byRoot.has(rootKey)) continue
+    const g = { cwd: root, envId, key: rootKey, name: projects.get(rootKey)?.name || root.split(/[\\/]/).pop() || root, items: [] }
     groups.push(g)
-    byRoot.set(root, g)
+    byRoot.set(rootKey, g)
   }
-  for (const item of list) byRoot.get(projects.get(item.cwd)?.parentRoot || item.cwd).items.push(item)
-  return groups.filter((g) => g.items.length || data.ui?.showEmpty).map((g) => [g.name, sidebarSorted(g.items), g.cwd])
+  for (const item of list) {
+    const envId = item.environmentId || 'local'
+    byRoot.get(keyOf(envId, projects.get(keyOf(envId, item.cwd))?.parentRoot || item.cwd)).items.push(item)
+  }
+  return groups.filter((g) => g.items.length || data.ui?.showEmpty).map((g) => [g.name, sidebarSorted(g.items), g.key, g.envId])
 }
 function rootOf(item) {
   const seen = new Set()
@@ -107,12 +128,12 @@ function renderSidebar() {
         ib('sidebaroptions', 'sliders-horizontal', '分组与排序', '', 'tiny') +
       '</div>' +
       groups.map((g) => {
-        const [name, list, cwd] = g
-        const foldedKey = cwd || name
+        const [name, list, key, envId] = g
+        const foldedKey = key || name
         return '<div class="workspace-group">' +
           '<div class="row sectionLabel">' +
-            btn('fold', icon(folded.has(foldedKey) ? 'chevron-right' : 'chevron-down') + (cwd ? icon('folder-closed') : '') + '<span class="grow ellipsis">' + esc(name) + '</span>', 'workspace-label', foldedKey) +
-            (cwd ? ib('workspacemenu', 'ellipsis', '工作区菜单', cwd, 'tiny') : '') +
+            btn('fold', icon(folded.has(foldedKey) ? 'chevron-right' : 'chevron-down') + (key ? icon('folder-closed') : '') + '<span class="grow ellipsis">' + esc(name) + '</span>' + envBadge(envId), 'workspace-label', foldedKey) +
+            (key ? ib('workspacemenu', 'ellipsis', '工作区菜单', key, 'tiny') : '') +
           '</div>' +
           (folded.has(foldedKey) ? '' : list.map(tree.row).join('')) +
           '</div>'

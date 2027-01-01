@@ -144,6 +144,9 @@ function checkServerCompat(payload) {
     toast(payload.recoveryNotice.text, 15000)
   }
   if (compatWarned) return
+  // 记录宿主平台：Windows Host 的环境菜单需要自动发现 WSL 发行版。
+  if (Array.isArray(payload.actions) && payload.actions.includes('environment_list') && !envHostPlatform)
+    api('environment_list').then((r) => { envHostPlatform = r.hostPlatform }).catch(() => {})
   const missing = Array.isArray(payload.actions)
     ? REQUIRED_ACTIONS.filter((a) => !payload.actions.includes(a))
     : ['（服务未提供能力清单）']
@@ -173,13 +176,46 @@ async function api(action, extra = {}) {
 function draw() {
   localIcons(document)
 }
-function project(cwd) {
-  if (cwd && cwd === data.scratchCwd) return { name: '临时工作区', cwd }
-  return data.projects.find((p) => p.cwd === cwd) || { name: String(cwd || '').split('/').filter(Boolean).pop() || '工作区', cwd }
+// ── 运行环境 helpers ──────────────────────────────────────────────────────
+// 工作区身份 = environmentId + path。同名路径在不同环境绝不合并。
+const envIdOf = (x) => x?.environmentId || 'local'
+const workspaceKey = (envId, cwd) => (envId || 'local') + '::' + String(cwd || '')
+const envOf = (envId) => (data?.environments || []).find((e) => e.id === (envId || 'local'))
+const envName = (envId) => envOf(envId)?.name || (envId && envId !== 'local' ? '已移除的环境' : '本机')
+const envIcon = (type) => ({ local: 'monitor', wsl: 'terminal', ssh: 'server' }[type] || 'server')
+const envConnectionNames = { idle: '未连接', connecting: '连接中…', deploying: '部署 Bridge…', connected: '已连接', disconnected: '已断开', error: '连接失败' }
+const envBusy = (envId) => ['connecting', 'deploying'].includes(envOf(envId)?.connection)
+const envReady = (envId) => !envId || envId === 'local' || envOf(envId)?.connection === 'connected'
+// 连接状态归一：本机（含 environments 尚未加载时的缺省）恒为 connected；
+// 只有远端环境的 disconnected/error/idle 才显示未连接。
+const envStateOf = (envId) => {
+  if (!envId || envId === 'local') return 'connected'
+  const e = envOf(envId)
+  if (!e) return 'error'
+  return e.type === 'local' ? 'connected' : (e.connection || 'idle')
 }
+const envDot = (envId) => {
+  const state = envStateOf(envId)
+  return '<b class="env-dot ' + esc(state) + '" title="' + esc(envConnectionNames[state] || state) + '"></b>'
+}
+// 非本机环境的轻量徽标；本机返回空串。
+const envBadge = (envId) => {
+  if (!envId || envId === 'local') return ''
+  return '<span class="env-badge" title="运行环境：' + esc(envName(envId)) + '">' + esc(envName(envId)) + '</span>'
+}
+let envHostPlatform = '', envDistros = null, envDistrosSeq = 0, envEditing = null
+function project(cwd, envId) {
+  const env = envId || envIdOf(s)
+  if (cwd && cwd === data.scratchCwd && env === 'local') return { name: '临时工作区', cwd, environmentId: 'local' }
+  return data.projects.find((p) => p.cwd === cwd && envIdOf(p) === env) ||
+    { name: String(cwd || '').split(/[\\/]/).filter(Boolean).pop() || '工作区', cwd, environmentId: env }
+}
+// 草稿字段是 environment（白名单约定）；创建动作传 environmentId。
+const draftEnvId = () => (draft ? draft.environment : envIdOf(s)) || 'local'
 function newDraft() {
   return {
     draftId: crypto.randomUUID(),
+    environment: 'local',
     cwd: data.settings?.defaultCwd || s?.cwd || data.projects[0]?.cwd || '',
     model: data.settings?.defaultModel || data.models[0]?.key || '',
     branch: '',
@@ -214,14 +250,16 @@ function draftStash() {
 function stashDraft(d) {
   if (!d?.text?.trim()) return
   const stash = draftStash().filter((x) => x.draftId !== d.draftId)
-  const { draftId, text, cwd, model, preferences, branch, createBranch, independent, attachments, createdAt } = d
-  stash.unshift({ draftId, text, cwd, model, preferences, branch, createBranch, independent, attachments, createdAt: createdAt || Date.now() })
+  const { draftId, text, cwd, environment, model, preferences, branch, createBranch, independent, attachments, createdAt } = d
+  stash.unshift({ draftId, text, cwd, environment: environment || 'local', model, preferences, branch, createBranch, independent, attachments, createdAt: createdAt || Date.now() })
   localStorage.wyrmDraftStash = JSON.stringify(stash.slice(0, 20))
 }
-function resetDraftFolder(cwd) {
-  if (draft.cwd !== cwd) {
+function resetDraftFolder(cwd, envId) {
+  const envChanged = envId && envId !== draft.environment
+  if (draft.cwd !== cwd || envChanged) {
     for (const key of ['permissionMode', 'write', 'shell', 'web']) delete draft.preferences[key]
   }
+  if (envId) draft.environment = envId
   draft.cwd = cwd
   draft.branch = ''
   draft.createBranch = false
@@ -230,7 +268,7 @@ function resetDraftFolder(cwd) {
   gitInfo = { current: '', local: [] }
   saveDraft()
 }
-function startDraft(cwd, fresh = false) {
+function startDraft(cwd, fresh = false, envId = null) {
   closeMenu()
   closeContextPopover()
   if (!draft && id) panelMemory.set(id, panelMode)
@@ -244,6 +282,16 @@ function startDraft(cwd, fresh = false) {
   if (fresh) { stashDraft(draft || loadDraft()); draft = newDraft() }
   else draft = loadDraft()
   input.value = draft.text || ''
+  if (envId && envId !== draft.environment) {
+    // 显式换环境：切到该环境的默认目录（或 home），并清掉环境相关缓存。
+    // '~' 由后端按目标环境 home 解析（project / create_and_prompt 均支持）。
+    resetDraftFolder(envId === 'local' ? (data.settings?.defaultCwd || data.projects.find((p) => envIdOf(p) === 'local')?.cwd || data.scratchCwd) : (envOf(envId)?.defaultCwd || envOf(envId)?.info?.home || '~'), envId)
+    terminalBuffers.clear()
+    filePath = ''
+    filePreview = null
+    fileItems = null
+    panelArtifacts = []
+  }
   if (cwd && cwd !== draft.cwd) resetDraftFolder(cwd)
   saveDraft()
   id = 'draft'
@@ -289,7 +337,7 @@ async function switchTo(next) {
     const root = rootOf(selected)
     if (folded.delete('branch:' + root)) saveBranchFolds()
     const main = data.sessions.find((item) => item.id === root)
-    if (main) folded.delete(main.worktree?.root || main.cwd)
+    if (main) folded.delete(workspaceKey(envIdOf(main), main.worktree?.root || main.cwd))
   }
   searchHits = []
   searchCursor = null
@@ -299,6 +347,9 @@ async function switchTo(next) {
   nodeId = ''
   workflow = ''
   gitCwd = ''
+  gitInfo = { current: '', local: [] }
+  // 环境维度缓存：跨环境切换时文件/终端缓存必须失效。
+  terminalBuffers.clear()
   id = localStorage.wyrmId = next
   refreshContext(next)
   mode = 'chat'
@@ -329,6 +380,7 @@ function sessionRow(x, family = null, nested = false) {
     'switch',
     (x.parent && !nested ? icon('git-branch') : '') +
       '<span class="grow ellipsis">' + esc(x.title) + '</span>' +
+      envBadge(envIdOf(x)) +
       statusIcon,
     'session ' + (x.id === id && mode === 'chat' ? 'selected' : ''),
     x.id,
@@ -629,10 +681,26 @@ function userMessage(m, i) {
       ib('editturn', 'pencil', '编辑并重新发送', i) : '') +
     ib('copy', 'copy', '复制消息', i) + '</div>'
 }
+// 离线横幅：会话所属环境未连接时，历史仍可查看，可一键重连或切换环境。
+function envOfflineBanner() {
+  if (draft || !s) return ''
+  const envId = envIdOf(s)
+  if (envId === 'local') return ''
+  const env = envOf(envId)
+  const state = envStateOf(envId)
+  if (state === 'connected' || state === 'connecting' || state === 'deploying') return ''
+  return '<div class="env-banner" role="status">' + icon('wifi-off') +
+    '<span class="grow">运行环境「' + esc(env?.name || '已移除的环境') + '」当前未连接，历史仍可查看。</span>' +
+    (env ? btn('envreconnect', icon('refresh-cw') + '重连', 'outline tiny', envId) : '') +
+    btn('environmentpick', icon('server') + '切换环境', 'outline tiny') +
+    '</div>'
+}
 function thread() {
   if (draft) return ''
+  const banner = envOfflineBanner()
   if (!s.messages.length)
     return (
+      banner +
       '<div class="welcome">' +
       logo +
       '<h2>从哪里开始？</h2><p>' +
@@ -650,7 +718,7 @@ function thread() {
   const turns = new Map()
   for (const m of s.messages) if (m.role === 'user' && !m.steering) turns.set(m.turnId || m.id, m)
   refreshLayout()
-  return s.messages.map((m, i) => messageView(m, i, turns.get(m.turnId || m.id))).join('') +
+  return banner + s.messages.map((m, i) => messageView(m, i, turns.get(m.turnId || m.id))).join('') +
     '<div id="timeline">' + timeline() + '</div>' +
     '<div id="live-area"><div id="live-group"></div></div>'
 }
@@ -881,7 +949,7 @@ function messageBody(m, i) {
 }
 let inspectedScope
 function fileScope() {
-  return JSON.stringify([id, s?.cwd, s && sessionConfig().mode === 'full'])
+  return JSON.stringify([id, envIdOf(s), s?.cwd, s && sessionConfig().mode === 'full'])
 }
 function refreshFileScope() {
   const key = fileScope()
@@ -975,6 +1043,7 @@ function inspector() {
   $('#approval').innerHTML = pending
     ? '<div class="approval">请求执行 ' +
       esc(pending.name) +
+      '<p class="hint">运行环境：' + esc(envName(envIdOf(s))) + ' · 目标目录 ' + esc(s.cwd) + '</p>' +
       '<pre class="output">' +
       esc(pending.input) +
       '</pre><div class="row">' +
@@ -1552,12 +1621,17 @@ function notifyApprovals() {
 }
 async function loadGitInfo(force = false) {
   if (!s || s.cwd === data.scratchCwd) return
-  if (!force && gitCwd === s.cwd) return
-  const cwd = gitCwd = s.cwd
+  const envId = envIdOf(s)
+  const key = workspaceKey(envId, s.cwd)
+  if (!force && gitCwd === key) return
+  // 环境未连接时不自动拉起连接（离线仍可看历史）；打开分支菜单/横幅重连会显式触发。
+  if (!force && !envReady(envId)) return
+  const cwd = s.cwd
+  gitCwd = key
   gitInfo = { current: '', local: [] }
   try {
-    const info = await api('git_branches', { cwd })
-    if (gitCwd !== cwd || s?.cwd !== cwd) return
+    const info = await api('git_branches', { cwd, environmentId: envId })
+    if (gitCwd !== key || s?.cwd !== cwd || envIdOf(s) !== envId) return
     gitInfo = info
     if (draft && !info.current && !draft.branch) draft.independent = false
     if (!browsing()) renderWorkspace()
@@ -1577,7 +1651,7 @@ const effortNames = { off: '关闭', minimal: '极低', low: '低', medium: '中
 function modelChoice() {
   const model = data.models.find((m) => m.key === s.model)
   const levels = model?.efforts || []
-  const preference = s.preferences?.thinkingLevel ?? (draft ? data.workspacePreferences?.[s.cwd]?.thinkingLevel : undefined)
+  const preference = s.preferences?.thinkingLevel ?? (draft ? data.workspacePreferences?.[workspaceKey(draftEnvId(), s.cwd)]?.thinkingLevel : undefined)
   const effort = [preference, data.settings?.defaultThinking].find((level) => levels.includes(level))
   return { model, levels, effort }
 }
@@ -1763,10 +1837,106 @@ function renderWorkspace() {
   const linkedBranch = s.worktree?.path === s.cwd ? s.worktree?.branch : ''
   const branch = draft?.branch || gitInfo.current || linkedBranch || (s.worktree?.path ? '返回独立工作目录' : '')
   const git = gitInfo.current || linkedBranch || draft?.branch || s.worktree?.path
+  const envId = draftEnvId()
+  const env = envOf(envId)
   $('#context').innerHTML =
-    btn('workspacepick', icon('folder') + '<span class="ellipsis">' + esc(project(s.cwd).name) + '</span>' + icon('chevron-down'), 'toolbar-btn', '', s.cwd) +
+    btn('workspacepick', icon('folder') + '<span class="ellipsis">' + esc(project(s.cwd, envId).name) + '</span>' + icon('chevron-down'), 'toolbar-btn', '', s.cwd) +
+    btn('environmentpick', icon(envIcon(env?.type)) + envDot(envId) + '<span class="ellipsis">' + esc(env?.name || '本机') + '</span>' + icon('chevron-down'), 'toolbar-btn env-btn', '', '运行环境：' + (env?.name || '本机') + ' · ' + (envConnectionNames[envStateOf(envId)] || '已连接')) +
     (git ? btn('branchpick', icon('git-branch') + '<span class="ellipsis">' + esc((draft?.independent ? '独立 · ' : '') + branch) + '</span>' + icon('chevron-down'), 'toolbar-btn', '', branch) : '')
   localIcons($('#context'))
+}
+// ── 运行环境选择器 ────────────────────────────────────────────────────────
+function environmentMenuItems() {
+  const envs = data.environments || []
+  const currentEnv = draftEnvId()
+  const item = (e) => ({
+    label: e.name,
+    icon: envIcon(e.type),
+    detail: (envConnectionNames[envStateOf(e.id)] || '已连接') + (e.bridge ? ' · Bridge ' + e.bridge.version : '') + (e.error ? ' · ' + e.error : ''),
+    checked: e.id === currentEnv,
+    action: 'chooseenvironment',
+    value: e.id,
+  })
+  const local = envs.filter((e) => e.type === 'local')
+  const wsl = envs.filter((e) => e.type === 'wsl')
+  const ssh = envs.filter((e) => e.type === 'ssh')
+  const recent = envs.filter((e) => e.type !== 'local' && e.lastUsedAt).sort((a, b) => b.lastUsedAt - a.lastUsedAt).slice(0, 3)
+  return [
+    { label: '本机', icon: 'monitor', action: 'noop' },
+    ...local.map(item),
+    ...(wsl.length ? [{ divider: true }, { label: 'WSL 发行版', icon: 'terminal', action: 'noop' }, ...wsl.map(item)] : []),
+    ...(ssh.length ? [{ divider: true }, { label: '远程机器（SSH）', icon: 'server', action: 'noop' }, ...ssh.map(item)] : []),
+    ...(recent.length ? [{ divider: true }, { label: '最近使用', icon: 'history', action: 'noop' },
+      ...recent.map((e) => ({ ...item(e), label: e.name + ' · ' + (envConnectionNames[envStateOf(e.id)] || '已连接'), checked: undefined }))] : []),
+    { divider: true },
+    { label: '添加远程机器…', icon: 'plus', action: 'envadd', value: 'ssh' },
+    ...(envHostPlatform === 'windows' ? [{ label: '添加 WSL 发行版…', icon: 'terminal', action: 'envadd', value: 'wsl' }] : []),
+    { label: '管理运行环境…', icon: 'settings-2', action: 'envmanage' },
+  ]
+}
+function openEnvironmentMenu(anchor) {
+  const items = environmentMenuItems()
+  if (envHostPlatform === 'windows' && envDistros?.length) {
+    const known = new Set((data.environments || []).filter((e) => e.type === 'wsl').map((e) => e.config?.distro))
+    const found = envDistros.filter((d) => !known.has(d)).map((d) => ({ label: d, icon: 'terminal', detail: '点击添加并连接', action: 'envquickwsl', value: d }))
+    if (found.length) {
+      const at = items.findIndex((i) => i.action === 'envadd')
+      items.splice(at < 0 ? items.length : at, 0, { label: '发现的 WSL 发行版', icon: 'terminal', action: 'noop' }, ...found)
+    }
+  }
+  openMenu(items, anchor, 'environment-menu')
+  // Windows Host：打开菜单时自动发现 WSL 发行版（只请求一次，成功后并入菜单）。
+  if (envHostPlatform === 'windows' && envDistros === null) {
+    const seq = ++envDistrosSeq
+    api('wsl_distros').then((r) => {
+      envDistros = r.distros || []
+      if (seq !== envDistrosSeq) return
+      const root = activeMenu?.root
+      if (root?.classList.contains('environment-menu')) {
+        root.remove()
+        openEnvironmentMenu(anchor)
+      }
+    }).catch(() => { envDistros = [] })
+  }
+}
+// 已有会话换环境必须确认方式；草稿直接写入 draft.environment。
+function chooseEnvironment(envId) {
+  if (!envOf(envId)) return toast('运行环境不存在，请重新选择')
+  if (draft) {
+    if (draft.environment === envId) return
+    const env = envOf(envId)
+    const cwd = envId === 'local'
+      ? (data.settings?.defaultCwd || data.projects.find((p) => envIdOf(p) === 'local')?.cwd || data.scratchCwd)
+      : (env.defaultCwd || env.info?.home || '~')
+    resetDraftFolder(cwd, envId)
+    gitCwd = ''
+    render()
+    if (!envReady(envId)) toast('发送消息时将自动连接「' + env.name + '」')
+    input.focus()
+    return
+  }
+  if (envId === envIdOf(s)) return
+  if (data.busy.includes(id) || data.queues?.find((q) => q.sessionId === id)?.count)
+    return toast('运行中或有排队任务的会话不能切换运行环境')
+  if (s.worktree) return toast('已关联独立工作目录的会话请先清理 worktree 再切换环境')
+  const owner = id, env = envOf(envId)
+  show('切换运行环境', '<p>将「' + esc(s.title) + '」从「' + esc(envName(envIdOf(s))) + '」切换到「' + esc(env.name) + '」。选择切换方式：</p>' +
+    '<p class="hint">当前会话切换 / 创建分支要求目录 ' + esc(s.cwd) + ' 在目标环境中存在；「新会话」在该环境默认目录（或 home）开始空白对话。</p>', null, null)
+  $('#modal form').insertAdjacentHTML('beforeend',
+    '<div class="row submit env-switch-options">' +
+    btn('envswitchmode', '当前会话切换', 'outline', JSON.stringify({ id: owner, envId, mode: 'current' })) +
+    btn('envswitchmode', '创建分支', 'outline', JSON.stringify({ id: owner, envId, mode: 'branch' })) +
+    btn('envswitchmode', '新会话', 'primary', JSON.stringify({ id: owner, envId, mode: 'new' })) +
+    '</div>')
+  draw()
+}
+async function refreshEnvironments() {
+  try {
+    const r = await api('environment_list')
+    data.environments = r.environments
+    envHostPlatform = r.hostPlatform
+    return r
+  } catch { return null }
 }
 function render() {
   if (!data) return
@@ -1814,6 +1984,7 @@ function render() {
     '<span class="crumb">' +
     icon('folder') +
     esc(project(s.cwd).name) +
+    envBadge(envIdOf(s)) +
     '<i>/</i></span><h1 class="ellipsis">' +
     esc(draft ? '新会话' : s.title) +
     '</h1><span class="grow"></span>' +
@@ -1853,7 +2024,7 @@ function render() {
       : btn('send', icon('arrow-up'), 'send primary', '', '发送'))
   if (!draft && (!busy || contextPopover)) void refreshContext(id)
   if (contextPopover) drawContextPopover()
-  if (gitCwd !== s.cwd) gitInfo = { current: '', local: [] }
+  if (gitCwd !== workspaceKey(envIdOf(s), s.cwd)) gitInfo = { current: '', local: [] }
   renderWorkspace()
   $('#send-hint').textContent = localStorage.wyrmSendKey === 'ctrl-enter' ? 'Ctrl + Enter 发送' : 'Enter 发送　Shift + Enter 换行'
   input.placeholder = busy
@@ -2073,6 +2244,16 @@ function syncLog() {
 }
 function patch({ type, sessionId, payload: p }) {
   const target = data?.sessions.find((x) => x.id === sessionId)
+  // 环境连接/部署状态增量：无 sessionId，先于会话守卫处理。
+  if (type === 'environments_updated') {
+    const before = JSON.stringify(data.environments || [])
+    data.environments = p.environments
+    if (before === JSON.stringify(data.environments || [])) return
+    if (modal.open && settingsCategory === 'environments' && !envEditing) renderSettingsPanel()
+    if (!browsing()) render()
+    else sidebar()
+    return
+  }
   // Global approval delta has no sessionId; handle before the per-session guard.
   if (type === 'approvals_updated') {
     const had = (data.pending || []).some((x) => x.session === id)
@@ -2151,14 +2332,22 @@ function patch({ type, sessionId, payload: p }) {
   if (type === 'session_updated') {
     const priorRevision = target.resultRevision || 0
     const cwdChanged = Object.hasOwn(p, 'cwd') && p.cwd !== target.cwd
-    for (const key of ['compactPercent', 'pinnedAt', 'pinOrder', 'sectionId', 'archivedAt', 'activityAt', 'resultRevision', 'readRevision', 'preferences', 'title', 'model', 'cwd', 'worktree', 'failed', 'stopped'])
+    const envChanged = Object.hasOwn(p, 'environmentId') && p.environmentId !== envIdOf(target)
+    for (const key of ['compactPercent', 'pinnedAt', 'pinOrder', 'sectionId', 'archivedAt', 'activityAt', 'resultRevision', 'readRevision', 'preferences', 'title', 'model', 'cwd', 'environmentId', 'worktree', 'failed', 'stopped'])
       if (Object.hasOwn(p, key)) target[key] = p[key]
-    if (cwdChanged && target === s) {
+    if ((cwdChanged || envChanged) && target === s) {
       gitCwd = ''
+      gitInfo = { current: '', local: [] }
       filePath = ''
       filePreview = null
       fileItems = null
       panelArtifacts = []
+      if (envChanged) {
+        // 终端属于原环境，切换后旧缓存与页签不再可用。
+        terminalBuffers.clear()
+        terminalId = ''
+        data.terminals = (data.terminals || []).filter((t) => t.sessionId !== target.id)
+      }
     }
     if ((target.resultRevision || 0) > priorRevision && target !== s && !target.stopped) {
       // Failure and completion use their own switches; never report a failed
@@ -2267,6 +2456,7 @@ events.onmessage = (e) => {
       'run_started',
       'run_finished',
       'approvals_updated',
+      'environments_updated',
     ].includes(event.type) &&
     !event.payload.sessions
   ) {
@@ -2359,7 +2549,7 @@ function confirmWorktreeCleanup() {
   })
 }
 function sessionConfig() {
-  const p = draft ? { ...data.workspacePreferences?.[s.cwd], ...draft.preferences } : s.preferences || {}
+  const p = draft ? { ...data.workspacePreferences?.[workspaceKey(draftEnvId(), s.cwd)], ...draft.preferences } : s.preferences || {}
   const pick = (key, fallback) => (Object.hasOwn(p, key) && p[key] != null ? p[key] : fallback)
   return {
     mode: pick('permissionMode', data.config.mode),
@@ -2470,7 +2660,7 @@ async function send(text, action = 'prompt') {
     creating = true
     saveDraft()
     try {
-      const result = await api('create_and_prompt', { ...draft, text: text.trim() })
+      const result = await api('create_and_prompt', { ...draft, environmentId: draft.environment || 'local', text: text.trim() })
       const stored = localStorage.wyrmDraft
       if (stored && JSON.parse(stored).draftId === submitted.draftId) localStorage.removeItem('wyrmDraft')
       if (draft !== submitted) return
@@ -2859,7 +3049,8 @@ document.onclick = async (e) => {
         ...(data.sections || []).filter((sec) => sec.hidden).map((sec) => ({label: '显示「' + sec.name + '」', icon: 'eye', action: 'sectionunhide', value: sec.id})),
         { divider: true },
         { label: '分组方式', icon: 'folder-tree', action: 'noop', children: [
-          { label: '按工作区', action: 'setgroup', value: 'workspace', checked: data.ui?.groupBy === 'workspace' }, { label: '按日期', action: 'setgroup', value: 'date', checked: data.ui?.groupBy === 'date' },
+          { label: '按工作区', action: 'setgroup', value: 'workspace', checked: data.ui?.groupBy === 'workspace' }, { label: '按运行环境', action: 'setgroup', value: 'environment', checked: data.ui?.groupBy === 'environment' },
+          { label: '按日期', action: 'setgroup', value: 'date', checked: data.ui?.groupBy === 'date' },
           { label: '按状态', action: 'setgroup', value: 'status', checked: data.ui?.groupBy === 'status' }, { label: '不分组', action: 'setgroup', value: 'none', checked: data.ui?.groupBy === 'none' },
         ] },
         { label: '排序方式', icon: 'sort-asc', action: 'noop', children: [
@@ -2875,7 +3066,7 @@ document.onclick = async (e) => {
       break
     case 'setgroup':
     case 'setsort':
-      await api('ui_settings', { [v === 'workspace' || v === 'date' || v === 'status' || v === 'none' ? 'groupBy' : 'sortBy']: v })
+      await api('ui_settings', { [['workspace', 'environment', 'date', 'status', 'none'].includes(v) ? 'groupBy' : 'sortBy']: v })
       closeMenu()
       render()
       break
@@ -2927,26 +3118,36 @@ document.onclick = async (e) => {
         render()
       })
       break
-    case 'workspacemenu':
+    case 'workspacemenu': {
+      const sep = v.indexOf('::')
+      const wCwd = sep > 0 ? v.slice(sep + 2) : v
       openMenu([
         { label: '在此工作区新建会话', icon: 'plus', action: 'newinworkspace', value: v },
         { label: '重命名显示名称', icon: 'pencil', action: 'renameworkspace', value: v },
-        { label: '复制路径', icon: 'copy', action: 'copyworkspace', value: v },
-        { label: '在终端面板中打开', icon: 'terminal', action: 'terminalworkspace', value: v },
+        { label: '复制路径', icon: 'copy', action: 'copyworkspace', value: wCwd },
+        { label: '在终端面板中打开', icon: 'terminal', action: 'terminalworkspace', value: wCwd },
         { divider: true },
         { label: '从侧栏移除', icon: 'x', action: 'removeworkspace', value: v, danger: true },
       ], b)
       break
-    case 'newinworkspace':
-      startDraft(v, true)
+    }
+    case 'newinworkspace': {
+      const sep = v.indexOf('::')
+      if (sep > 0) startDraft(v.slice(sep + 2), true, v.slice(0, sep))
+      else startDraft(v, true, 'local')
       break
-    case 'renameworkspace':
-      show('重命名工作区', field('name', '显示名称', project(v).name), '保存', async (p) => {
-        await api('project_rename', { cwd: v, ...p })
+    }
+    case 'renameworkspace': {
+      const sep = v.indexOf('::')
+      const wEnv = sep > 0 ? v.slice(0, sep) : 'local'
+      const wCwd2 = sep > 0 ? v.slice(sep + 2) : v
+      show('重命名工作区', field('name', '显示名称', project(wCwd2, wEnv).name), '保存', async (p) => {
+        await api('project_rename', { cwd: wCwd2, environmentId: wEnv, ...p })
         closeMenu()
         render()
       })
       break
+    }
     case 'copyworkspace':
       await navigator.clipboard.writeText(v)
       closeMenu()
@@ -2959,13 +3160,17 @@ document.onclick = async (e) => {
       } else toast('请先在该工作区打开或创建一个会话')
       closeMenu()
       break
-    case 'removeworkspace':
+    case 'removeworkspace': {
+      const sep = v.indexOf('::')
+      const wEnv = sep > 0 ? v.slice(0, sep) : 'local'
+      const wCwd2 = sep > 0 ? v.slice(sep + 2) : v
       show('从侧栏移除工作区', '<p>不会删除真实目录或其中的文件。</p>', '移除', async () => {
-        await api('project_remove', { cwd: v })
+        await api('project_remove', { cwd: wCwd2, environmentId: wEnv })
         closeMenu()
         render()
       })
       break
+    }
     case 'archived':
       showArchived = !showArchived
       render()
@@ -2982,7 +3187,7 @@ document.onclick = async (e) => {
       render()
       break
     case 'worktreedir': {
-      const info = await api('git_branches', { cwd: s.cwd })
+      const info = await api('git_branches', { cwd: s.cwd, environmentId: envIdOf(s) })
       if (!info.root) return toast('请在 Git 项目中选择 Worktree 目录')
       openLocalFolder(info.root, 'worktree')
       break
@@ -3283,20 +3488,64 @@ document.onclick = async (e) => {
     case 'workspacepick':
       folderPicker(b)
       break
+    case 'environmentpick': {
+      const anchor = $('#context [data-a=environmentpick]') || b
+      openEnvironmentMenu(anchor)
+      break
+    }
+    case 'chooseenvironment':
+      chooseEnvironment(v)
+      break
+    case 'envswitchmode': {
+      const spec = JSON.parse(v)
+      const target = envOf(spec.envId)
+      const cwd = spec.mode === 'new' ? (target?.defaultCwd || target?.info?.home || '~') : undefined
+      const result = await api('session_environment', { id: spec.id, environmentId: spec.envId, mode: spec.mode, ...(cwd ? { cwd } : {}) })
+      modal.close()
+      if (result.id !== id) await switchTo(result.id)
+      else render()
+      toast(spec.mode === 'new' ? '已在新环境创建会话' : spec.mode === 'branch' ? '已创建切换环境的分支' : '已切换运行环境')
+      break
+    }
+    case 'envmanage':
+      closeMenu()
+      openSettingsPanel('environments')
+      break
+    case 'envreconnect': {
+      if (envBusy(v)) return toast('正在连接，请稍候…')
+      toast('正在连接「' + envName(v) + '」…')
+      try {
+        await api('environment_reconnect', { id: v })
+        toast('「' + envName(v) + '」已连接')
+      } catch (e) { toast(e.message) }
+      await refreshEnvironments()
+      if (!browsing()) render()
+      if (modal.open && settingsCategory === 'environments' && !envEditing) renderSettingsPanel()
+      break
+    }
     case 'scratchchat':
-      if (draft) { resetDraftFolder(data.scratchCwd); render() }
-      else startDraft(data.scratchCwd)
+      if (draft) { resetDraftFolder(data.scratchCwd, 'local'); render() }
+      else startDraft(data.scratchCwd, false, 'local')
       input.focus()
       break
     case 'openlocalfolder':
-      if (v.startsWith('/') || v.startsWith('~')) openLocalFolder(v)
+      if (v.startsWith('/') || v.startsWith('~') || /^[A-Za-z]:[\\/]/.test(v)) openLocalFolder(v)
       else openLocalFolder(undefined, 'switch', v)
       break
-    case 'choosecwd':
-      if (draft) { resetDraftFolder(v); render() }
-      else await api('session_cwd', { cwd: v })
+    case 'choosecwd': {
+      let envId = draftEnvId(), cwd = v
+      if (v.startsWith('ws:') || v.includes('::')) {
+        const w = v.startsWith('ws:') ? (data.workspaces || []).find((x) => x.id === v.slice(3)) : null
+        const sep = v.indexOf('::')
+        if (w) { envId = w.environmentId || 'local'; cwd = w.path }
+        else if (sep > 0) { envId = v.slice(0, sep); cwd = v.slice(sep + 2) }
+      }
+      if (draft) { resetDraftFolder(cwd, envId); render() }
+      else if (envId !== envIdOf(s)) await api('session_environment', { id, environmentId: envId, mode: 'current', cwd })
+      else await api('session_cwd', { cwd })
       closeMenu()
       break
+    }
     case 'changecwd':
       openLocalFolder()
       break
@@ -3309,10 +3558,10 @@ document.onclick = async (e) => {
       toast('已复制工作目录')
       break
     case 'branchpick': {
-      const owner = id, cwd = s.cwd
+      const owner = id, cwd = s.cwd, envId = draftEnvId()
       await loadGitInfo(true)
       const anchor = $('#context [data-a=branchpick]')
-      if (owner !== id || s.cwd !== cwd || !anchor || modal.open || browsing()) break
+      if (owner !== id || s.cwd !== cwd || draftEnvId() !== envId || !anchor || modal.open || browsing()) break
       openMenu([
         { label: '当前分支：' + (gitInfo.current || (s.worktree?.path === s.cwd && s.worktree?.branch) || '未知'), icon: 'git-branch', action: 'noop' },
         { divider: true },
@@ -3331,7 +3580,7 @@ document.onclick = async (e) => {
     case 'createbranch':
       show('创建 Git 分支', field('name', '分支名', draft?.branch || '', 'wyrm/my-task'), '创建', async (p) => {
         if (draft) { draft.branch = p.name; draft.createBranch = true; saveDraft(); render() }
-        else { await api('git_create_branch', { name: p.name }); gitCwd = ''; render() }
+        else { await api('git_create_branch', { name: p.name, environmentId: envIdOf(s) }); gitCwd = ''; render() }
       })
       break
     case 'toggleworktree':
@@ -3404,10 +3653,98 @@ document.onclick = async (e) => {
       input.focus({ preventScroll: true })
       break
     }
+    case 'envadd':
+      closeMenu()
+      openSettingsPanel('environments')
+      envEditing = { type: v === 'wsl' ? 'wsl' : 'ssh' }
+      if (v === 'wsl' && envDistros === null) {
+        api('wsl_distros').then((r) => { envDistros = r.distros || [] }).catch(() => { envDistros = [] })
+          .finally(() => { if (modal.open && settingsCategory === 'environments' && envEditing?.type === 'wsl') renderSettingsPanel() })
+      }
+      renderSettingsPanel()
+      break
+    case 'envedit':
+      envEditing = structuredClone((data.environments || []).find((e) => e.id === v) || null)
+      renderSettingsPanel()
+      break
+    case 'envcancel':
+      envEditing = null
+      renderSettingsPanel()
+      break
+    case 'envsave': {
+      const form = Object.fromEntries(new FormData(modal.querySelector('form')))
+      const type = form.envType || envEditing?.type || 'ssh'
+      const name = String(form.envName || '').trim()
+      if (!name) return toast('请填写环境名称')
+      const config = type === 'ssh'
+        ? { host: String(form.envHost || '').trim(), port: Number(form.envPort) || 22, user: String(form.envUser || '').trim() || undefined, identityFile: String(form.envIdentity || '').trim() || undefined }
+        : { distro: String(form.envDistro || '').trim() }
+      if (type === 'ssh' && !config.host) return toast('请填写 SSH 主机地址')
+      if (type === 'wsl' && !config.distro) return toast('请填写或选择 WSL 发行版')
+      const saved = await api('environment_save', { id: envEditing?.id || null, type, name, config, defaultCwd: String(form.envCwd || '').trim() || undefined })
+      envEditing = null
+      await refreshEnvironments()
+      renderSettingsPanel()
+      render()
+      toast('运行环境「' + saved.name + '」已保存')
+      break
+    }
+    case 'envquickwsl': {
+      const saved = await api('environment_save', { id: null, type: 'wsl', name: v, config: { distro: v } })
+      await refreshEnvironments()
+      chooseEnvironment(saved.id)
+      break
+    }
+    case 'envdelete': {
+      const env = envOf(v)
+      show('删除运行环境', '<p>将删除「' + esc(env?.name || v) + '」的连接配置。该环境的会话与历史记录会保留，离线仍可查看、搜索和管理。</p>', '删除', async () => {
+        await api('environment_delete', { id: v })
+        await refreshEnvironments()
+        renderSettingsPanel()
+        render()
+        toast('环境配置已删除，会话保留')
+      })
+      break
+    }
+    case 'envtest': {
+      if (envBusy(v)) return toast('正在连接，请稍候…')
+      toast('正在检测「' + envName(v) + '」…')
+      try {
+        const r = await api('environment_test', { id: v })
+        toast('「' + envName(v) + '」连接正常' + (r.bridge ? ' · Bridge ' + r.bridge.version : '') + (r.info?.hostname ? ' · ' + r.info.hostname : ''))
+      } catch (e) { toast(e.message) }
+      await refreshEnvironments()
+      if (modal.open && settingsCategory === 'environments' && !envEditing) renderSettingsPanel()
+      if (!browsing()) render()
+      break
+    }
+    case 'envredeploy': {
+      if (envBusy(v)) return toast('正在连接，请稍候…')
+      toast('正在重新部署「' + envName(v) + '」的 Bridge…')
+      try {
+        const r = await api('environment_redeploy', { id: v })
+        toast('Bridge 已更新' + (r.bridge ? ' · ' + r.bridge.version : ''))
+      } catch (e) { toast(e.message) }
+      await refreshEnvironments()
+      if (modal.open && settingsCategory === 'environments' && !envEditing) renderSettingsPanel()
+      break
+    }
+    case 'envclearbridge':
+      show('清理 Bridge 缓存', '<p>将清除「' + esc(envName(v)) + '」远端的 Bridge 缓存文件，下次连接时自动重新部署。不影响该环境的项目文件。</p>', '清理', async () => {
+        await api('environment_clear_bridge', { id: v })
+        await refreshEnvironments()
+        renderSettingsPanel()
+        toast('已清理远端 Bridge 缓存')
+      })
+      break
     case 'settingsnav':
       captureSettingsForm()
       settingsCategory = v
       settingsEditingProvider = null
+      envEditing = null
+      if (v === 'environments') void refreshEnvironments().then(() => {
+        if (modal.open && settingsCategory === 'environments' && !envEditing) renderSettingsPanel()
+      })
       renderSettingsPanel()
       break
     case 'closesettings':
@@ -3416,6 +3753,7 @@ document.onclick = async (e) => {
       break
     case 'settingsback':
       settingsEditingProvider = null
+      envEditing = null
       renderSettingsPanel()
       break
     case 'savesettings': {
@@ -3897,7 +4235,7 @@ document.onclick = async (e) => {
             creating = true
             saveDraft()
             try {
-              res = await api('create_and_run', { ...pending, ...runOptions })
+              res = await api('create_and_run', { ...pending, environmentId: pending.environment || 'local', ...runOptions })
               if (draft !== pending) return
               if (pending.text) drafts.set(res.id, pending.text)
               if (JSON.parse(localStorage.wyrmDraft || 'null')?.draftId === pending.draftId) localStorage.removeItem('wyrmDraft')

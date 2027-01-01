@@ -102,7 +102,7 @@ function openMenu(items, anchor, kind = '') {
           heading.textContent = query ? (matches ? '搜索结果' : '未找到已打开的文件夹') : item.search
           const browse = panel.querySelector('[data-a=openlocalfolder]')
           browse.dataset.v = search.value.trim()
-          browse.querySelector('.menu-copy > span').textContent = query ? '在本机搜索…' : browse.dataset.label
+          browse.querySelector('.menu-copy > span').textContent = query ? '在「' + (browse.dataset.env || '本机') + '」搜索…' : browse.dataset.label
           placeMenu(panel, owner, nested)
         }
         search.onkeydown = (e) => {
@@ -136,7 +136,7 @@ function openMenu(items, anchor, kind = '') {
         row.title = item.folder
         if (item.extra) { row.dataset.extra = '1'; row.hidden = true }
       }
-      if (item.action === 'openlocalfolder') row.dataset.label = item.label
+      if (item.action === 'openlocalfolder') { row.dataset.label = item.label; row.dataset.env = envName(draft ? (draft.environment || 'local') : envIdOf(s)) }
       if (item.sessionId) row.dataset.target = item.sessionId
       row.innerHTML = (item.icon && item.icon !== 'check' ? icon(item.icon) : '') +
         '<span class="menu-copy"><span>' + esc(item.label) + '</span>' +
@@ -206,26 +206,37 @@ function openMenu(items, anchor, kind = '') {
   initial?.focus({ preventScroll: true })
 }
 function folderPicker(anchor) {
-  const recent = new Map()
-  for (const item of data.sessions) {
-    if (!item.deletedAt) recent.set(item.cwd, Math.max(recent.get(item.cwd) || 0, item.activityAt || item.createdAt || 0))
+  // 最近使用来自跨环境 workspaces（environmentId + path 复合键），带环境徽标。
+  const currentEnv = draft ? (draft.environment || 'local') : (s.environmentId || 'local')
+  const entries = new Map()
+  const put = (envId, cwd, name, time, extra = {}) => {
+    if (!cwd || (cwd === data.scratchCwd && envId === 'local')) return
+    const key = workspaceKey(envId, cwd)
+    const hit = entries.get(key)
+    if (hit) { hit.time = Math.max(hit.time, time || 0); hit.name = hit.name || name; return }
+    entries.set(key, { key, envId, cwd, name: name || project(cwd, envId).name, time: time || 0, ...extra })
   }
-  const folders = new Map(data.projects.filter((p) => p.cwd !== data.scratchCwd).map((p) => [p.cwd, p]))
-  if (s.cwd && s.cwd !== data.scratchCwd && !folders.has(s.cwd)) folders.set(s.cwd, project(s.cwd))
-  const all = [...folders.values()].sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'))
-  const row = (p) => ({ label: p.name, icon: 'folder', folder: p.cwd, action: 'choosecwd',
-    checked: p.cwd === s.cwd, value: p.cwd, detail: all.some((x) => x !== p && x.name === p.name) ? p.cwd : '' })
-  const latest = [...all].sort((a, b) => Number(b.cwd === s.cwd) - Number(a.cwd === s.cwd) ||
-    (recent.get(b.cwd) || 0) - (recent.get(a.cwd) || 0))
+  for (const w of data.workspaces || []) put(w.environmentId || 'local', w.path, w.name, w.lastUsedAt || w.createdAt || 0)
+  for (const p of data.projects) put(envIdOf(p), p.cwd, p.name, 0)
+  for (const item of data.sessions) if (!item.deletedAt) put(envIdOf(item), item.cwd, '', item.activityAt || item.createdAt || 0)
+  if (s.cwd) put(currentEnv, s.cwd, project(s.cwd, currentEnv).name, Date.now())
+  const all = [...entries.values()]
+  const row = (p) => ({
+    label: p.name, icon: 'folder', folder: p.cwd, action: 'choosecwd',
+    checked: p.cwd === s.cwd && p.envId === currentEnv, value: p.key,
+    detail: (p.envId !== 'local' ? envName(p.envId) + ' · ' : '') +
+      (all.some((x) => x !== p && x.name === p.name) ? p.cwd : (p.envId !== 'local' ? p.cwd : '')),
+  })
+  const latest = [...all].sort((a, b) => Number(b.cwd === s.cwd && b.envId === currentEnv) - Number(a.cwd === s.cwd && a.envId === currentEnv) || b.time - a.time)
   openMenu([
     { search: '最近使用' },
-    { label: '从头开始', icon: 'square-pen', action: 'scratchchat', checked: s.cwd === data.scratchCwd, idle: true },
-    ...latest.map((p, i) => ({ ...row(p), extra: i >= 4 || (p.cwd !== s.cwd && !recent.has(p.cwd)) })),
+    { label: '从头开始', icon: 'square-pen', action: 'scratchchat', checked: s.cwd === data.scratchCwd && currentEnv === 'local', idle: true },
+    ...latest.map((p, i) => ({ ...row(p), extra: i >= 4 || (p.time === 0 && !(p.cwd === s.cwd && p.envId === currentEnv)) })),
     { divider: true },
     { label: '文件夹', icon: 'folder', idle: true, children: [
-      { search: '本机文件夹' }, ...all.map(row),
+      { search: '全部工作区（跨环境）' }, ...[...all].sort((a, b) => a.name.localeCompare(b.name, 'zh-CN')).map(row),
       ...(all.length ? [{ divider: true }] : []),
-      { label: '打开本机文件夹…', icon: 'folder-open', action: 'openlocalfolder' },
+      { label: '浏览「' + envName(currentEnv) + '」文件夹…', icon: 'folder-open', action: 'openlocalfolder' },
     ] },
     { label: '更改文件夹…', icon: 'folder-search', action: 'openlocalfolder' },
     ...(!draft ? [
@@ -464,13 +475,18 @@ async function openMailbox(preferred) {
 function openLocalFolder(initial, intent = 'switch', query = '') {
   closeMenu()
   const owner = id, source = s
+  // 浏览目标环境固定为打开对话框时的环境；中途切换会话/环境由 owner 守卫拦截。
+  const envId = draft ? (draft.environment || 'local') : envIdOf(source)
+  const envLabel = envName(envId)
   const dialog = document.createElement('dialog')
   dialog.className = 'folder-dialog'
-  const title = { project: '添加工作区', add: '添加文件夹', default: '选择默认工作目录', worktree: '选择仓库内的目录' }[intent] || '打开本机文件夹'
+  const title = { project: '添加工作区', add: '添加文件夹', default: '选择默认工作目录', worktree: '选择仓库内的目录' }[intent] || (envId === 'local' ? '打开本机文件夹' : '打开「' + envLabel + '」的文件夹')
   const control = (action, glyph, label) => '<button type="button" class="icon" data-control="' + action +
     '" title="' + label + '" aria-label="' + label + '">' + icon(glyph) + '</button>'
-  dialog.innerHTML = '<header class="row"><strong class="grow">' + title + '</strong>' + control('cancel','x','关闭') +
-    '</header><div class="folder-nav">' + control('home','house','主目录') + control('up','arrow-up','上一级') +
+  dialog.innerHTML = '<header class="row"><strong class="grow">' + esc(title) + '</strong>' + control('cancel','x','关闭') +
+    '</header><div class="folder-env">' + icon(envIcon(envOf(envId)?.type)) + envDot(envId) +
+    '<span>运行环境：' + esc(envLabel) + '</span><small class="folder-home ellipsis"></small></div>' +
+    '<div class="folder-nav">' + control('home','house','主目录') + control('up','arrow-up','上一级') +
     '<input name="path" aria-label="当前文件夹，可粘贴路径" autocomplete="off">' + control('go','arrow-right','前往路径') +
     '</div><input type="search" aria-label="搜索子文件夹" placeholder="搜索当前目录及子文件夹" autocomplete="off">' +
     '<div class="folder-browser" aria-live="polite"></div><div class="folder-error" role="alert"></div>' +
@@ -478,8 +494,15 @@ function openLocalFolder(initial, intent = 'switch', query = '') {
     '<button class="outline" data-control="cancel">取消</button><button class="primary" data-control="select">选择此文件夹</button></footer>'
   const el = (selector) => dialog.querySelector(selector)
   const list = el('.folder-browser'), path = el('[name=path]'), search = el('[type=search]'), hidden = el('[type=checkbox]')
-  const up = el('[data-control=up]'), select = el('[data-control=select]'), error = el('.folder-error')
-  let serial = 0, parent, cwd, timer
+  const up = el('[data-control=up]'), select = el('[data-control=select]'), error = el('.folder-error'), homeLabel = el('.folder-home')
+  let serial = 0, parent, cwd, timer, home = envOf(envId)?.info?.home || ''
+  // 目标环境是 Windows 时用 win32 路径语义拼接子目录。
+  const winPaths = envOf(envId)?.info?.os === 'windows' || /^[A-Za-z]:[\\/]/.test(home)
+  const sep = winPaths ? '\\' : '/'
+  const joinDir = (base, name) => winPaths
+    ? base.replace(/[\\/]+$/, '') + sep + name
+    : (base === '/' ? '' : base) + '/' + name
+  if (home) homeLabel.textContent = 'home：' + home
   const base = intent === 'worktree' ? initial : null
   hidden.checked = !!base
   async function browse(directory, filter = '') {
@@ -491,8 +514,9 @@ function openLocalFolder(initial, intent = 'switch', query = '') {
     list.textContent = '正在读取…'
     up.disabled = select.disabled = true
     try {
-      const result = await api('folder_list', { path: directory, hidden: hidden.checked, query: filter })
+      const result = await api('folder_list', { path: directory, hidden: hidden.checked, query: filter, environmentId: envId })
       if (serial !== request || !dialog.open) return
+      if (result.home && result.home !== home) { home = result.home; homeLabel.textContent = 'home：' + home }
       if (base && result.cwd !== base && !result.cwd.startsWith(base === '/' ? '/' : base + '/')) {
         list.textContent = '请选择仓库内部的文件夹，点击主页图标可返回仓库根目录。'
         return
@@ -509,8 +533,10 @@ function openLocalFolder(initial, intent = 'switch', query = '') {
       if (result.truncated) list.insertAdjacentHTML('beforeend', '<p class="hint">仅显示部分结果，请进入子目录继续搜索。</p>')
       list.scrollTop = 0
       localIcons(list)
-    } catch {
-      if (serial === request) list.textContent = '无法打开这个目录，请检查路径或返回主目录。'
+    } catch (e) {
+      if (serial === request) list.textContent = envId === 'local'
+        ? '无法打开这个目录，请检查路径或返回主目录。'
+        : '无法打开这个目录：' + (e?.message || '请检查路径') + '。若环境未连接，请先在环境菜单中重连。'
     }
   }
   async function choose() {
@@ -521,17 +547,20 @@ function openLocalFolder(initial, intent = 'switch', query = '') {
         if (!cwd.startsWith(base === '/' ? '/' : base + '/')) throw Error('请选择仓库内部的文件夹')
         modal.querySelector('[name=worktreeRoot]').value = cwd.slice(base.length).replace(/^\//, '')
       } else if (intent === 'default') {
-        const result = await api('project', { path: cwd, setDefault: true })
+        const result = await api('project', { path: cwd, setDefault: true, environmentId: envId })
         data.settings.defaultCwd = result.cwd
         modal.querySelector('[data-a=settingsdefaultcwd]').textContent = result.cwd
       } else if (intent === 'project') {
-        startDraft((await api('project', { path: cwd })).cwd)
+        const result = await api('project', { path: cwd, environmentId: envId })
+        startDraft(result.cwd, false, envId)
       } else {
         if (owner !== id) throw Error('已切换会话，请重新选择')
         if (draft || intent === 'add') {
-          const result = await api('project', { path: cwd })
-          if (draft && owner === id) { resetDraftFolder(result.cwd); render() }
+          const result = await api('project', { path: cwd, environmentId: envId })
+          if (draft && owner === id) { resetDraftFolder(result.cwd, envId); render() }
           else toast('已添加工作区')
+        } else if (envId !== envIdOf(s)) {
+          await api('session_environment', { id: owner, environmentId: envId, mode: 'current', cwd })
         } else await api('session_cwd', { id: owner, cwd })
       }
       dialog.close()
@@ -543,7 +572,7 @@ function openLocalFolder(initial, intent = 'switch', query = '') {
   dialog.onclick = (e) => {
     const button = e.target.closest('button')
     if (!button) return
-    if (button.dataset.dir) return void browse((cwd === '/' ? '' : cwd) + '/' + button.dataset.dir)
+    if (button.dataset.dir) return void browse(joinDir(cwd, button.dataset.dir))
     switch (button.dataset.control) {
       case 'cancel': dialog.close(); break
       case 'home': void browse(base || '~'); break

@@ -150,7 +150,7 @@ const BY_NAME = new Map(MANAGEMENT_CATALOG.map((entry) => [entry.name, entry]))
 
 // global 作用域动作里 p.id 不是会话 id 的例外（供应商/环境/扩展/分区）。
 const NON_SESSION_ID = new Set([
-  'provider_delete', 'provider_models', 'provider_test', 'provider_refresh_capabilities',
+  'provider_save', 'provider_delete', 'provider_models', 'provider_test', 'provider_refresh_capabilities',
   'environment_save', 'environment_delete', 'environment_test', 'environment_reconnect',
   'environment_redeploy', 'environment_clear_bridge', 'extension_toggle', 'section_update', 'section_delete',
 ])

@@ -2231,14 +2231,16 @@ async function action(p) {
       return { ok: true }
     }
     case 'project_rename': {
-      const project = projects.find((x) => x.cwd === p.cwd)
+      const envId = p.environmentId || LOCAL_ENV_ID
+      const project = projects.find((x) => x.cwd === p.cwd && envIdOf(x) === envId)
       check(project, '工作区不存在')
       project.name = String(p.name || '').trim() || path.basename(project.cwd)
       changed('projects_updated')
       return { ok: true }
     }
     case 'project_remove': {
-      const index = projects.findIndex((x) => x.cwd === p.cwd)
+      const envId = p.environmentId || LOCAL_ENV_ID
+      const index = projects.findIndex((x) => x.cwd === p.cwd && envIdOf(x) === envId)
       check(index >= 0, '工作区不存在')
       projects.splice(index, 1)
       changed('projects_updated')
