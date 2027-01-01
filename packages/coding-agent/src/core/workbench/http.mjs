@@ -345,7 +345,7 @@ const runtimeManager = createRuntimeManager({ home, environments })
 const flowService = createFlowService({
   home, registry: plugins, environments, backend, store, runtimeManager,
   getModelDefaults: () => state.settings.modelDefaults,
-  onHumanWaiting: ({ runId, nodeId, prompt }) => emit('flow_human_waiting', null, { runId, nodeId, prompt }),
+  onHumanWaiting: ({ runId, nodeId, nodePath, prompt }) => emit('flow_human_waiting', null, { runId, nodeId, nodePath, prompt }),
   onTaskChange: (task) => { if (task?.id) emit('task_updated', null, { task }) },
 })
 process.on('exit', () => flowService.stopTasks())
