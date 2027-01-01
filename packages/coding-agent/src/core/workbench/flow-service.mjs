@@ -87,29 +87,33 @@ export function createFlowService({ home, registry, environments, backend, store
   }
   const humanWaiters = new Map()
   const humanKey = (runId, nodePath) => runId + '/' + nodePath
+  const waitingItems = (run) => Array.isArray(run?.waitingAll) ? run.waitingAll : run?.waiting ? [run.waiting] : []
+  const writeWaiting = (runId, items, status, extra = {}) => writeRun(runId, { status, waiting: items[0] || null, waitingAll: items, ...extra })
   const waitHuman = async (n, p, ctx) => {
     const run = readRun(ctx.runId)
     const nodePath = ctx.nodePath || n.id
     if (run?.resolutions && Object.hasOwn(run.resolutions, nodePath)) return run.resolutions[nodePath]
     if (!ctx.nodePath && run?.resolutions && Object.hasOwn(run.resolutions, n.id)) return run.resolutions[n.id]
     const key = humanKey(ctx.runId, nodePath)
+    const prompt = p.prompt || p.title || '需要人工确认'
+    const item = { nodeId: n.id, nodePath, prompt }
+    const items = [...waitingItems(run).filter((entry) => (entry.nodePath || entry.nodeId) !== nodePath), item]
     if (humanWaiters.has(key)) {
-      const prompt = p.prompt || p.title || '需要人工确认'
-      writeRun(ctx.runId, { status: 'waiting', waiting: { nodeId: n.id, nodePath, prompt }, resolutions: run?.resolutions || {} })
+      writeWaiting(ctx.runId, items, 'waiting', { resolutions: run?.resolutions || {} })
       onHumanWaiting?.({ runId: ctx.runId, nodeId: n.id, nodePath, prompt })
       return humanWaiters.get(key).promise
     }
-    const prompt = p.prompt || p.title || '需要人工确认'
     let resolveWaiter
     const promise = new Promise((resolve) => { resolveWaiter = resolve })
     humanWaiters.set(key, { promise, resolve: resolveWaiter })
-    writeRun(ctx.runId, { status: 'waiting', waiting: { nodeId: n.id, nodePath, prompt }, resolutions: run?.resolutions || {} })
+    writeWaiting(ctx.runId, items, 'waiting', { resolutions: run?.resolutions || {} })
     onHumanWaiting?.({ runId: ctx.runId, nodeId: n.id, nodePath, prompt })
     return promise
   }
   const resolveHuman = (runId, nodeId, value, nodePath) => {
     safeId(runId, '运行')
     const run = readRun(runId)
+    const items = waitingItems(run)
     let path = nodePath
     if (!path && run?.waiting?.nodeId === nodeId) path = run.waiting.nodePath
     if (!path) {
@@ -119,14 +123,15 @@ export function createFlowService({ home, registry, environments, backend, store
     const keyPath = path || nodeId
     const key = humanKey(runId, keyPath)
     const waiter = humanWaiters.get(key)
+    const remaining = items.filter((entry) => (entry.nodePath || entry.nodeId) !== keyPath)
     if (waiter) {
       humanWaiters.delete(key)
-      writeRun(runId, { status: 'running', waiting: null, resolutions: { ...(run?.resolutions || {}), [keyPath]: value } })
+      writeWaiting(runId, remaining, remaining.length ? 'waiting' : 'running', { resolutions: { ...(run?.resolutions || {}), [keyPath]: value } })
       waiter.resolve(value)
       return true
     }
-    if (run?.status === 'waiting' && run.waiting?.nodeId === nodeId && (!path || run.waiting.nodePath === path)) {
-      writeRun(runId, { status: 'ready', waiting: null, resolutions: { ...(run?.resolutions || {}), [keyPath]: value } })
+    if (items.some((entry) => entry.nodeId === nodeId && (!path || (entry.nodePath || entry.nodeId) === path))) {
+      writeWaiting(runId, remaining, 'ready', { resolutions: { ...(run?.resolutions || {}), [keyPath]: value } })
       return true
     }
     return false
@@ -146,7 +151,7 @@ export function createFlowService({ home, registry, environments, backend, store
     const effectiveEnvironmentId = environmentId || prior?.environmentId || 'local'
     writeRun(rid, {
       workflow: wf, params: effectiveParams, environmentId: effectiveEnvironmentId, cwd: effectiveCwd,
-      owner: effectiveOwner, model: effectiveModel, status: 'running', waiting: null,
+      owner: effectiveOwner, model: effectiveModel, status: 'running', waiting: null, waitingAll: [],
     })
     fs.mkdirSync(runDir(rid), { recursive: true })
     const persist = (key, out) => {
@@ -210,22 +215,22 @@ export function createFlowService({ home, registry, environments, backend, store
     try {
       const result = await runFlow(wf, effectiveParams, ctx)
       writeJson(path.join(runDir(rid), 'result.json'), result.outputs ?? null)
-      writeRun(rid, { status: 'completed', waiting: null, result: result.outputs ?? null, logs: result.state.logs })
+      writeRun(rid, { status: 'completed', waiting: null, waitingAll: [], result: result.outputs ?? null, logs: result.state.logs })
       return { runId: rid, ...result }
     } catch (error) {
       console.error('Flow 运行失败:', error.stack || error.message)
-      writeRun(rid, { status: 'failed', waiting: null, error: error.message })
+      writeRun(rid, { status: 'failed', waiting: null, waitingAll: [], error: error.message })
       throw error
     }
   }
   const activeRuns = new Map()
   async function run(wf, params, opts = {}) {
-    const requested = opts.runId
-    if (requested && activeRuns.has(requested)) return activeRuns.get(requested)
-    const execution = executeRun(wf, params, opts)
-    if (requested) activeRuns.set(requested, execution)
+    const rid = safeId(opts.runId || ('fr-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8)), '运行')
+    if (activeRuns.has(rid)) return activeRuns.get(rid)
+    const execution = executeRun(wf, params, { ...opts, runId: rid })
+    activeRuns.set(rid, execution)
     try { return await execution } finally {
-      if (requested && activeRuns.get(requested) === execution) activeRuns.delete(requested)
+      if (activeRuns.get(rid) === execution) activeRuns.delete(rid)
     }
   }
   const resume = (wf, params, opts = {}) => {
