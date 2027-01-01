@@ -54,6 +54,19 @@ export function ensureWorkspace(home, environmentId, cwd, name) {
   return ws;
 }
 
+export function renameWorkspace(home, environmentId, cwd, name) {
+  const list = readWorkspaces(home);
+  const ws = list.find((w) => (w.environmentId || LOCAL_ENV_ID) === (environmentId || LOCAL_ENV_ID) && w.path === cwd);
+  if (ws) { ws.name = name; writeWorkspaces(home, list); }
+  return ws || null;
+}
+
+export function removeWorkspaceByPath(home, environmentId, cwd) {
+  const list = readWorkspaces(home);
+  const next = list.filter((w) => !((w.environmentId || LOCAL_ENV_ID) === (environmentId || LOCAL_ENV_ID) && w.path === cwd));
+  if (next.length !== list.length) writeWorkspaces(home, next);
+}
+
 export function removeWorkspace(home, id) {
   const list = readWorkspaces(home);
   const ws = list.find((w) => w.id === id);
@@ -74,10 +87,12 @@ export function migrateLegacyProjects(home, projects) {
   for (const p of projects) {
     const cwd = typeof p === "string" ? p : p?.cwd || p?.path;
     if (!cwd) continue;
-    if (!list.some((w) => (w.environmentId || LOCAL_ENV_ID) === LOCAL_ENV_ID && w.path === cwd)) {
+    // 尊重项目自带的环境标识：远程项目绝不归并为本机工作区。
+    const envId = (typeof p === "object" && p.environmentId) || LOCAL_ENV_ID;
+    if (!list.some((w) => (w.environmentId || LOCAL_ENV_ID) === envId && w.path === cwd)) {
       list.push({
         id: "ws-" + crypto.randomBytes(6).toString("hex"),
-        environmentId: LOCAL_ENV_ID, path: cwd,
+        environmentId: envId, path: cwd,
         name: (typeof p === "object" && p.name) || path.basename(cwd) || cwd,
         createdAt: Date.now(), lastUsedAt: (typeof p === "object" && p.lastUsedAt) || 0,
       });

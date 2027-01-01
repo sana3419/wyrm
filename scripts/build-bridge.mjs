@@ -9,12 +9,33 @@ const bridgeDir = path.join(root, 'bridge')
 const binDir = path.join(bridgeDir, 'bin')
 const version = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).version
 
-const goBin = '/workspace/base/go/go/bin'
+// Locate a Go toolchain without hardcoding one machine's layout:
+// explicit override > `go` on PATH > common install roots.
+function resolveGoBin() {
+  if (process.env.WYRM_GO_BIN) return process.env.WYRM_GO_BIN
+  const candidates = [
+    '/workspace/base/go/go/bin',
+    '/usr/local/go/bin',
+    path.join(process.env.HOME ?? '', 'go', 'bin'),
+    path.join(process.env.HOME ?? '', '.local', 'go', 'bin'),
+  ]
+  for (const dir of candidates) {
+    if (fs.existsSync(path.join(dir, 'go'))) return dir
+  }
+  return null // rely on PATH
+}
+const goBin = resolveGoBin()
 const env = {
   ...process.env,
-  PATH: `${goBin}:${process.env.PATH ?? ''}`,
-  GOPATH: process.env.GOPATH ?? '/workspace/base/go/gopath',
+  PATH: goBin ? `${goBin}:${process.env.PATH ?? ''}` : (process.env.PATH ?? ''),
+  GOPATH: process.env.GOPATH ?? path.join(process.env.HOME ?? '', 'go'),
   CGO_ENABLED: '0',
+}
+try {
+  execFileSync('go', ['version'], { env, stdio: 'ignore' })
+} catch {
+  console.error('未找到 Go 工具链。请安装 Go 或设置 WYRM_GO_BIN 指向 go 所在目录。')
+  process.exit(1)
 }
 
 const targets = [

@@ -92,6 +92,14 @@ const inspectWith = (provider, home, root, name) =>
   provider ? inspectRemote(provider, home, root, name) : Promise.resolve(inspect(home, root, name))
 
 const realpathWith = async (provider, cwd) => provider ? provider.fs.realpath(cwd) : fs.realpathSync(cwd)
+// 远端会话绝不允许在缺 Provider 时回落本机文件系统。
+function assertProviderFor(envId, provider) {
+  if ((envId || 'local') !== 'local' && !provider) {
+    const e = Error('运行环境未连接，已停止文件操作（不会回落本机）。请重连后重试。')
+    e.code = 'ECONNLOST'
+    throw e
+  }
+}
 
 function saveBlob(home, messageId, state, bytes) {
   const dir = directory(home, messageId)
@@ -105,6 +113,7 @@ export async function recordedWrite(file, content) {
   if (!ctx) return fs.promises.writeFile(file, content, 'utf8')
   const { home, message, provider } = ctx
   const history = message.fileHistory
+  assertProviderFor(history.environmentId, provider)
   let record
   try {
     const root = await realpathWith(provider, history.cwd)
@@ -144,6 +153,7 @@ function readOriginal(home, item) {
 // A gap between writes is a user/external change even if the last write matches.
 // provider：会话所属环境；缺省本机。跨环境的历史拒绝回退（快照属于原环境）。
 export async function prepareRewind(home, session, index, provider) {
+  assertProviderFor(session.environmentId, provider)
   const changes = new Map()
   const turns = session.messages.slice(index).filter((m) => m.fileHistory || (m.role === 'user' && !m.steering))
   const sessionEnv = session.environmentId || 'local'
@@ -173,11 +183,12 @@ export async function prepareRewind(home, session, index, provider) {
     } catch (error) { throw Error(item.path + ' 无法回退，' + error.message) }
   }
   const token = hash(JSON.stringify([session.id, root, turns.map((m) => m.id), items]))
+  // 记录环境归属，恢复时据此守卫
   const files = items.map((item) => ({
     path: item.path, conflict: item.conflict,
     action: !item.before ? 'delete' : !item.current ? 'restore' : 'replace',
   }))
-  return { root, items, preview: { token, files, reason: files.length ? '' : '这段对话没有需要恢复的文件。' } }
+  return { root, environmentId: session.environmentId || 'local', items, preview: { token, files, reason: files.length ? '' : '这段对话没有需要恢复的文件。' } }
 }
 
 function replace(file, state, bytes) {
@@ -199,6 +210,7 @@ async function replaceWith(provider, file, state, bytes) {
 }
 
 export async function restoreFiles(home, prepared, request, commitConversation, provider) {
+  assertProviderFor(prepared.environmentId, provider)
   const { root, items, preview } = prepared
   if (!items.length || request.token !== preview.token) throw Error('文件或对话已变化，请重新打开回退窗口。')
   if (items.some((item) => item.conflict) && request.overwrite !== true) throw Error('请先确认覆盖后续修改。')

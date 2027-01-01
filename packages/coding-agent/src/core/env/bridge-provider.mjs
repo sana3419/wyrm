@@ -15,11 +15,19 @@ export class BridgeProvider {
     this.kind = "bridge";
     this.env = env;
     this.conn = conn;
+    const ci = conn.info || {};
+    const osName = ci.os || (process.platform === "win32" ? "windows" : process.platform);
     this.info = {
-      os: conn.info.os, arch: conn.info.arch, home: conn.info.home,
-      user: conn.info.user, shell: conn.info.shell, hostname: conn.info.hostname,
-      pathSep: conn.info.os === "windows" ? "\\" : "/", tmpdir: conn.info.tmpdir || "",
+      os: osName, arch: ci.arch, home: ci.home,
+      user: ci.user, shell: ci.shell, hostname: ci.hostname,
+      pathSep: osName === "windows" ? "\\" : "/", tmpdir: ci.tmpdir || "",
     };
+    this.paths = pathRules(this.info.os);
+  }
+  refreshInfo() {
+    const ci = this.conn.info || {};
+    if (!ci.os) return;
+    this.info = { os: ci.os, arch: ci.arch, home: ci.home, user: ci.user, shell: ci.shell, hostname: ci.hostname, pathSep: ci.os === "windows" ? "\\" : "/", tmpdir: ci.tmpdir || "" };
     this.paths = pathRules(this.info.os);
   }
 

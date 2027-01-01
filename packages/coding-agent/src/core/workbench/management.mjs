@@ -91,6 +91,9 @@ export const MANAGEMENT_CATALOG = [
   A('list_files', 'files', 'workspace', false, '列出工作区文件', '{relativePath?, cursor?}', true),
   A('preview_file', 'files', 'workspace', false, '预览工作区文件内容', '{relativePath, offset?}', true),
   A('attach_file', 'files', 'workspace', false, '获取工作区文件元信息', '{relativePath}', true),
+  A('download_file', 'files', 'workspace', false, '下载工作区文件（base64）', '{relativePath}', true),
+  A('upload_file', 'files', 'workspace', true, '上传文件到工作区（覆盖需确认）', '{relativePath, data, overwrite?}'),
+  A('transfer_file', 'files', 'workspace', true, '跨环境文件中转（Host 中继）', '{fromEnvironmentId, fromPath, toEnvironmentId, toPath, overwrite?}'),
   A('list_artifacts', 'files', 'internal', false, '列出会话产物', '{}', true),
   // 搜索（Web 搜索/抓取设置；apiKey/auth 为凭据）
   A('search_settings', 'search', 'internal', 'credentials', '更新 Web 搜索/抓取设置（返回已脱敏视图）', '{search?:{provider, apiKey?, clearKey?, baseUrl?, auth?, custom?, ...}, fetch?:{...}}'),

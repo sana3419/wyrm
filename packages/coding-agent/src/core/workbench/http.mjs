@@ -39,7 +39,7 @@ import { probeMcp } from './mcp-probe.mjs'
 import { TerminalManager } from './terminal.mjs'
 import { EnvironmentManager } from '../env/bridge-manager.mjs'
 import { readEnvironments, getEnvironment, addEnvironment, updateEnvironment, removeEnvironment, touchEnvironment, LOCAL_ENV_ID } from '../env/environments.mjs'
-import { ensureWorkspace, recentWorkspaces, migrateLegacyProjects, workspaceKey, readWorkspaces } from '../env/workspaces.mjs'
+import { ensureWorkspace, recentWorkspaces, migrateLegacyProjects, workspaceKey, readWorkspaces, renameWorkspace, removeWorkspaceByPath } from '../env/workspaces.mjs'
 import { nextPlanApproval, structuralVersion } from '@wyrm/agent-core/runtime'
 import { registry } from '../business/registry.mjs'
 import { searchSettingsView, readSearchConfig, applySearchPatch, runWebSearch, runWebFetch } from '../business/websearch.mjs'
@@ -327,6 +327,14 @@ const environments = new EnvironmentManager(home, {
 })
 const envIdOf = (x) => x?.environmentId || LOCAL_ENV_ID
 async function providerFor(x) { return environments.getProvider(envIdOf(x)) }
+// 文件历史 Provider：远端按需连接（失败抛错），绝不因离线回落本机；本机缺省 undefined。
+async function historyProvider(x) { return envIdOf(x) !== LOCAL_ENV_ID ? providerFor(x) : undefined }
+// 目标环境路径解析：~ 按该环境 home 展开（远端 Bridge 不展开 ~）。
+async function realEnvPath(provider, p) {
+  const str = String(p ?? '')
+  const expanded = (str === '~' || str.startsWith('~/')) ? provider.paths.resolve(provider.info.home, str.slice(2)) : str
+  return provider.fs.realpath(expanded)
+}
 function envNameOf(id) { return getEnvironment(home, id || LOCAL_ENV_ID)?.name || '本机' }
 process.on('exit', () => terminals.closeAll())
 process.on('SIGTERM', () => {
@@ -1029,7 +1037,7 @@ async function run(s, input, delegated = false, reviewOptions = {}, woken = fals
       const runtime = job.agent?.runtime ?? (job.offline = localRuntime(s, job))
       // Manual subagent launches record their file writes into this turn's
       // history too, so rewind covers them exactly like model-driven turns.
-      await withFileHistory(home, turnMessage, () => runtime.review(arg || '检查工作区结构', undefined, signal, reviewOptions), environments.peekProvider(envIdOf(s)))
+      await withFileHistory(home, turnMessage, () => runtime.review(arg || '检查工作区结构', undefined, signal, reviewOptions), await historyProvider(s))
       message(s, '「' + runtime.children.at(-1).name + '」已完成，可在会话消息或右栏查看结果。', 'assistant', turnId)
     } else {
       check(s.model, '尚未连接模型。请在设置中添加模型，或输入 /scan 检查项目、/read 文件名 查看文件。')
@@ -1098,7 +1106,7 @@ async function run(s, input, delegated = false, reviewOptions = {}, woken = fals
         }
       })
       await withFileHistory(home, turnMessage, () => agent.prompt(delegated
-        ? '主对话委派给本分支的任务（完成后通过 send_message 向所属主对话汇报）：\n' + input : input), environments.peekProvider(envIdOf(s)))
+        ? '主对话委派给本分支的任务（完成后通过 send_message 向所属主对话汇报）：\n' + input : input), await historyProvider(s))
       if (resolveSessionOptions(s, config).mode === 'plan' && agent.runtime.planApproval?.state === 'approved')
         agent.runtime.closePlan()
     }
@@ -1197,7 +1205,7 @@ async function execute(s, p, turn) {
     const signal = job.controller.signal
     const result = await withFileHistory(home, turn, () => resume
       ? runtime.resume(p.run, signal)
-      : runtime.run(p.workflow, { ...p.params, filter: p.filter || '' }, signal), environments.peekProvider(envIdOf(s)))
+      : runtime.run(p.workflow, { ...p.params, filter: p.filter || '' }, signal), await historyProvider(s))
     return result.id
   } finally {
     runtime.dispose()
@@ -1213,6 +1221,7 @@ const GLOBAL_ACTIONS = new Set([
   'settings_update', 'workspace_settings', 'extension_toggle', 'backup_config', 'empty_trash',
   'search_settings', 'search_test', 'research_tools', 'create_and_run',
   'environment_list', 'environment_save', 'environment_delete', 'environment_test', 'environment_reconnect', 'environment_redeploy', 'environment_clear_bridge', 'wsl_distros',
+  'transfer_file',
 ])
 // The capability contract the frontend checks against. Every name here must
 // have a case in action(); unknown names are rejected before any state change.
@@ -1224,6 +1233,7 @@ const SERVER_ACTIONS = new Set([
   'session_settings', 'pin', 'archive', 'delete_session', 'trash_session', 'restore_session', 'purge_session', 'clear_session',
   'move_session', 'history', 'start_child', 'prompt', 'plan', 'rename', 'fork', 'edit_message', 'fork_at', 'model', 'run', 'resume',
   'session_environment',
+  'download_file', 'upload_file', 'transfer_file',
 ])
 // 管理目录必须与动作契约一一对应：既不能收录未注册动作，也不能漏掉可对 Agent
 // 开放的动作（deny 名单是有意保留给用户的运行控制/审批动作）。启动即校验。
@@ -1443,7 +1453,7 @@ async function rewind(s, p, editing = false) {
   if (preview || p.mode !== 'conversation') {
     try {
       check(!sessions.some((other) => other.cwd === s.cwd && envIdOf(other) === envIdOf(s) && jobs.has(other.id)), '同一目录还有任务在运行，暂时不能恢复文件。')
-      prepared = await prepareRewind(home, s, index, environments.peekProvider(envIdOf(s)))
+      prepared = await prepareRewind(home, s, index, await historyProvider(s))
     } catch (error) {
       if (preview) return { files: [], reason: error.message }
       throw error
@@ -1462,7 +1472,7 @@ async function rewind(s, p, editing = false) {
       point.revision = readPlan(point.manager).revision
     } else persistPlanApproval(point.manager, null)
   }
-  if (prepared) await restoreFiles(home, prepared, p, commit, environments.peekProvider(envIdOf(s)))
+  if (prepared) await restoreFiles(home, prepared, p, commit, await historyProvider(s))
   else commit()
   if (point) {
     const removed = s.messages.splice(index)
@@ -1529,7 +1539,7 @@ async function action(p) {
     case 'git_branches': {
       const envId = p.environmentId || envIdOf(real)
       const provider = await environments.getProvider(envId)
-      const cwd = await provider.fs.realpath(p.cwd || s.cwd)
+      const cwd = await realEnvPath(provider, p.cwd || s.cwd)
       let current = '', local = [], root = ''
       try {
         root = await gitOutput(provider, cwd, ['rev-parse', '--show-toplevel'])
@@ -1541,7 +1551,7 @@ async function action(p) {
     case 'git_create_branch': {
       const envId = p.environmentId || envIdOf(real)
       const provider = await environments.getProvider(envId)
-      const cwd = await provider.fs.realpath(p.cwd || s.cwd)
+      const cwd = await realEnvPath(provider, p.cwd || s.cwd)
       const name = String(p.name || '').trim()
       check(/^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,80}$/.test(name), '分支名无效')
       await assertGitIdle(provider, cwd, envId)
@@ -1561,7 +1571,7 @@ async function action(p) {
     case 'session_cwd': {
       check(real && !jobs.has(real.id) && !runQueue.get(real.id)?.length, '运行中或有排队任务的会话不能切换工作目录')
       const provider = await providerFor(real)
-      const cwd = await provider.fs.realpath(p.cwd)
+      const cwd = await realEnvPath(provider, p.cwd)
       check((await provider.fs.stat(cwd)).type === 'dir', '工作目录不存在')
       real.cwd = cwd
       const envId = envIdOf(real)
@@ -1648,7 +1658,7 @@ async function action(p) {
       if (!getEnvironment(home, envId)) throw Error('运行环境不存在，请重新选择')
       const provider = await environments.getProvider(envId)
       if (p.cwd === scratchCwd && envId === LOCAL_ENV_ID) fs.mkdirSync(scratchCwd, { recursive: true })
-      const cwd = await provider.fs.realpath(p.cwd || projects.find((x) => envIdOf(x) === envId)?.cwd || provider.info.home)
+      const cwd = await realEnvPath(provider, p.cwd || projects.find((x) => envIdOf(x) === envId)?.cwd || provider.info.home)
       check((await provider.fs.stat(cwd)).type === 'dir', '工作目录不存在')
       const item = blank(cwd)
       item.environmentId = envId
@@ -1769,7 +1779,7 @@ async function action(p) {
       check(!real.worktree, '已关联独立工作目录的会话请先清理 worktree 再切换环境')
       const mode = ['current', 'branch', 'new'].includes(p.mode) ? p.mode : 'current'
       const provider = await environments.getProvider(target)
-      const cwd = p.cwd ? await provider.fs.realpath(p.cwd) : real.cwd
+      const cwd = p.cwd ? await realEnvPath(provider, p.cwd) : real.cwd
       const st = await provider.fs.stat(cwd).catch(() => null)
       check(st?.type === 'dir', '目标环境中不存在该工作目录，请指定新目录')
       ensureWorkspace(home, target, cwd)
@@ -1939,6 +1949,18 @@ async function action(p) {
       }
       const buffer = Buffer.concat(chunks)
       const hasNull = buffer.includes(0)
+      // 光栅图片直接返回 data URI 供前端显示（远端图片无需先下载）；SVG 按文本预览（防主动内容）。
+      if (/^image\/(png|jpeg|gif|webp|bmp)$/.test(mime) && stat.size <= 8 * 1024 * 1024) {
+        const full = []
+        let off = 0
+        while (off < stat.size) {
+          const r = await provider.fs.read(file, { offset: off, length: Math.min(256 * 1024, stat.size - off) })
+          if (!r.data.length) break
+          full.push(r.data); off += r.data.length
+          if (r.eof) break
+        }
+        return { path: p.relativePath, mime, size: stat.size, binary: true, image: 'data:' + mime + ';base64,' + Buffer.concat(full).toString('base64') }
+      }
       if (explicitlyBinary || hasNull) return { path: p.relativePath, mime, size: stat.size, binary: true }
       if (mime === 'application/octet-stream') mime = 'text/plain'
       const content = buffer.toString('utf8')
@@ -1976,6 +1998,56 @@ async function action(p) {
       const stat = await provider.fs.stat(file)
       check(stat.type === 'file', '目标不是普通文件')
       return { path: p.relativePath, name: provider.paths.basename(file), size: stat.size, mime: mimeFor(file, provider.paths), environmentId: envIdOf(s) }
+    }
+    case 'download_file': {
+      const provider = p.environmentId ? await environments.getProvider(p.environmentId) : await providerFor(s)
+      const file = await safeWorkspacePath(s, p.relativePath)
+      const stat = await provider.fs.stat(file)
+      check(stat.type === 'file', '目标不是普通文件')
+      check(stat.size <= 50 * 1024 * 1024, '文件超过 50MB 下载上限')
+      const chunks = []
+      let off = 0
+      while (off < stat.size) {
+        const r = await provider.fs.read(file, { offset: off, length: Math.min(256 * 1024, stat.size - off) })
+        if (!r.data.length) break
+        chunks.push(r.data); off += r.data.length
+        if (r.eof) break
+      }
+      return { name: provider.paths.basename(file), mime: mimeFor(file, provider.paths), size: stat.size, data: Buffer.concat(chunks).toString('base64') }
+    }
+    case 'upload_file': {
+      const provider = await providerFor(s)
+      const buf = Buffer.from(String(p.data || ''), 'base64')
+      check(buf.length <= 50 * 1024 * 1024, '文件超过 50MB 上传上限')
+      const target = provider.paths.resolve(s.cwd, String(p.relativePath || ''))
+      check(provider.paths.within(await provider.fs.realpath(s.cwd), target) || hasFullAccess(s), '路径越出工作区')
+      const exists = await provider.fs.stat(target).then(() => true, () => false)
+      if (exists && p.overwrite !== true) { const e = Error('目标文件已存在，请确认覆盖'); e.code = 'EEXIST'; throw e }
+      await provider.fs.write(target, buf, { mode: 'overwrite', mkdirp: true, atomic: true })
+      changed('files_updated', s.id)
+      return { path: p.relativePath, size: buf.length }
+    }
+    case 'transfer_file': {
+      const src = await environments.getProvider(p.fromEnvironmentId || LOCAL_ENV_ID)
+      const dst = await environments.getProvider(p.toEnvironmentId || LOCAL_ENV_ID)
+      const from = String(p.fromPath || ''), to = String(p.toPath || '')
+      check(from && to, '请提供来源与目标路径')
+      const st = await src.fs.stat(from)
+      check(st.type === 'file', '来源不是普通文件')
+      check(st.size <= 200 * 1024 * 1024, '文件超过 200MB 中转上限')
+      const exists = await dst.fs.stat(to).then(() => true, () => false)
+      if (exists && p.overwrite !== true) { const e = Error('目标已存在，请确认覆盖'); e.code = 'EEXIST'; throw e }
+      const tmp = to + '.wyrm-xfer-' + Date.now().toString(36)
+      let off = 0, first = true
+      while (off < st.size) {
+        const r = await src.fs.read(from, { offset: off, length: Math.min(256 * 1024, st.size - off) })
+        if (!r.data.length) break
+        await dst.fs.write(tmp, r.data, first ? { mode: 'create', mkdirp: true } : { mode: 'append' })
+        first = false; off += r.data.length
+        if (r.eof) break
+      }
+      await dst.fs.rename(tmp, to)
+      return { size: st.size, to }
     }
     case 'search_sessions': {
       const q = String(p.query || '').trim().toLowerCase()
@@ -2235,6 +2307,7 @@ async function action(p) {
       const project = projects.find((x) => x.cwd === p.cwd && envIdOf(x) === envId)
       check(project, '工作区不存在')
       project.name = String(p.name || '').trim() || path.basename(project.cwd)
+      renameWorkspace(home, envId, project.cwd, project.name)
       changed('projects_updated')
       return { ok: true }
     }
@@ -2242,7 +2315,9 @@ async function action(p) {
       const envId = p.environmentId || LOCAL_ENV_ID
       const index = projects.findIndex((x) => x.cwd === p.cwd && envIdOf(x) === envId)
       check(index >= 0, '工作区不存在')
+      const removed = projects[index]
       projects.splice(index, 1)
+      removeWorkspaceByPath(home, envId, removed.cwd)
       changed('projects_updated')
       return { ok: true }
     }
@@ -2286,7 +2361,7 @@ async function action(p) {
       if (p.patch?.permissionMode != null) check(permissionModes.includes(p.patch.permissionMode), '权限模式无效')
       const envId = p.environmentId || envIdOf(real)
       const provider = await environments.getProvider(envId)
-      const cwd = await provider.fs.realpath(p.cwd)
+      const cwd = await realEnvPath(provider, p.cwd)
       const key = workspaceKey(envId, cwd)
       state.workspacePreferences[key] = { ...(state.workspacePreferences[key] || {}), ...p.patch }
       changed('workspace_settings_updated')

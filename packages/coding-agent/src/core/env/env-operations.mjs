@@ -68,8 +68,10 @@ function bashOperations(provider, owner) {
       if (!st || st.type !== "dir") throw new Error(`Working directory does not exist: ${cwd}\nCannot execute commands.`);
       const timeoutMs = timeout > 0 ? Math.floor(timeout * 1000) : undefined;
       let timedOut = false, exited = false;
+      // 远端只传会话元数据（WYRM_*），绝不把 Host 完整环境（含密钥）发送到远端。
+      const remoteEnv = env ? Object.fromEntries(Object.entries(env).filter(([k]) => k.startsWith('WYRM_'))) : undefined
       const { handle, exitPromise } = spawnWithExit(provider, {
-        argv: { file, args: [...args, command] }, cwd, env, owner,
+        argv: { file, args: [...args, command] }, cwd, env: remoteEnv, owner,
         onOutput: (_s, text) => { if (!exited) onData(Buffer.from(text)); },
       });
       const onAbort = () => handle.kill();
@@ -283,8 +285,8 @@ export function createEnvironmentOperations(provider, { owner } = {}) {
     },
     find: { pathContext, operations: { exists: async (p) => { try { await fs.stat(p); return true; } catch { return false; } }, glob: findGlob(provider, owner) } },
     grep: { pathContext, operations: { isDirectory: async (p) => (await fs.stat(p)).type === "dir", launch: grepLaunch(provider, owner) } },
-    bash: { ...bash, outputFiles: remoteOutputFiles(provider) },
-    powershell: { ...bash, outputFiles: remoteOutputFiles(provider) },
+    bash: { operations: bash, outputFiles: remoteOutputFiles(provider) },
+    powershell: { operations: bash, outputFiles: remoteOutputFiles(provider) },
   };
 }
 

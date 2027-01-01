@@ -12,6 +12,9 @@ import {
   SEARCH_CAP, GREP_CAP, LIST_CAP, SKIP_DIRS, globMatch, looksBinary,
 } from "./provider.mjs";
 import { LOCAL_ENV_ID } from "./environments.mjs";
+import { fileURLToPath } from "node:url";
+import { BridgeConnection } from "./connection.mjs";
+import { BridgeProvider } from "./bridge-provider.mjs";
 
 function mapErr(e) {
   if (e && ["ENOENT", "EACCES", "EEXIST", "EINVAL", "EPERM", "ENOTDIR", "EISDIR"].includes(e.code)) {
@@ -297,11 +300,32 @@ export class LocalProvider {
 
   // 本机 PTY：Linux 用 script(1) 持有 master，stty 经 /proc 调整尺寸（与既有终端同机制）。
   // Windows 本机 ConPTY 由本地 Bridge 二进制承载（Phase 4 接线；此处如实报 EUNSUPPORTED）。
+  // Windows 本机无 script(1)：复用本地 Bridge 的 ConPTY 实现（同一契约）。
+  _winPty() {
+    if (this._winProv) return this._winProv.pty;
+    let dir = path.dirname(fileURLToPath(import.meta.url));
+    let bin = null;
+    for (let i = 0; i < 8; i++) {
+      const cand = path.join(dir, "bridge", "bin", "wyrm-bridge-windows-amd64.exe");
+      if (fs.existsSync(cand)) { bin = cand; break; }
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+    if (!bin) throw envError("EUNSUPPORTED", "缺少 Windows 本机 Bridge 二进制（先运行 node scripts/build-bridge.mjs）");
+    const child = spawn(bin, ["--stdio"], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+    const conn = new BridgeConnection(child, { label: "local-win" });
+    this._winConn = conn;
+    this._winProv = new BridgeProvider({ id: LOCAL_ENV_ID, type: "local", name: "本机" }, conn);
+    conn.hello("local").then(() => this._winProv.refreshInfo()).catch(() => {});
+    return this._winProv.pty;
+  }
+
   get pty() {
     const self = this;
     return {
       open({ cwd, env, shell, cols = 100, rows = 30, owner, onData, onExit }) {
-        if (process.platform === "win32") throw envError("EUNSUPPORTED", "Windows 本机 PTY 需本地 Bridge（待接线）");
+        if (process.platform === "win32") return self._winPty().open({ cwd, env, shell, cols, rows, owner, onData, onExit });
         const sh = shell || process.env.SHELL || "/bin/bash";
         const child = spawn("script", ["-qefc", 'exec "$SHELL"', "/dev/null"], {
           cwd: cwd || self.info.home,

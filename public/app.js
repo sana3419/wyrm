@@ -178,7 +178,7 @@ function draw() {
 }
 // ── 运行环境 helpers ──────────────────────────────────────────────────────
 // 工作区身份 = environmentId + path。同名路径在不同环境绝不合并。
-const envIdOf = (x) => x?.environmentId || 'local'
+const envIdOf = (x) => x?.environmentId || x?.environment || 'local'
 const workspaceKey = (envId, cwd) => (envId || 'local') + '::' + String(cwd || '')
 const envOf = (envId) => (data?.environments || []).find((e) => e.id === (envId || 'local'))
 const envName = (envId) => envOf(envId)?.name || (envId && envId !== 'local' ? '已移除的环境' : '本机')
@@ -213,10 +213,12 @@ function project(cwd, envId) {
 // 草稿字段是 environment（白名单约定）；创建动作传 environmentId。
 const draftEnvId = () => (draft ? draft.environment : envIdOf(s)) || 'local'
 function newDraft() {
+  // 继承当前会话/草稿的运行环境，避免「远程会话新建草稿」落回本机却带远程目录。
+  const inhEnv = (s ? (s.environmentId || s.environment) : null) || 'local'
   return {
     draftId: crypto.randomUUID(),
-    environment: 'local',
-    cwd: data.settings?.defaultCwd || s?.cwd || data.projects[0]?.cwd || '',
+    environment: inhEnv,
+    cwd: inhEnv !== 'local' ? (s?.cwd || '~') : (data.settings?.defaultCwd || s?.cwd || data.projects[0]?.cwd || ''),
     model: data.settings?.defaultModel || data.models[0]?.key || '',
     branch: '',
     independent: (data.settings?.defaultCwd || s?.cwd || data.projects[0]?.cwd) !== data.scratchCwd && Boolean(data.settings?.defaultWorktree),
@@ -1064,8 +1066,8 @@ async function loadInspectorPanel() {
     if (panelMode === 'files') {
       if (filePreview) {
         box.innerHTML =
-          '<div class="row">' + ib('fileback', 'arrow-left', '返回目录') + '<span class="ellipsis grow">' + esc(filePreview.path) + '</span></div>' +
-          (filePreview.binary ? '<p class="hint">二进制文件 · ' + esc(filePreview.mime) + ' · ' + filePreview.size + ' bytes</p>' : '<pre class="output file-preview">' + esc(filePreview.content) + '</pre>') +
+          '<div class="row">' + ib('fileback', 'arrow-left', '返回目录') + '<span class="ellipsis grow">' + esc(filePreview.path) + '</span>' + ib('downloadfile', 'download', '下载此文件', filePreview.path) + '</div>' +
+          (filePreview.image ? '<div class="file-image-wrap"><img class="file-image" src="' + filePreview.image + '" alt="' + esc(filePreview.path) + '"></div>' + '<p class="hint">' + esc(filePreview.mime) + ' · ' + filePreview.size + ' bytes</p>' : filePreview.binary ? '<p class="hint">二进制文件 · ' + esc(filePreview.mime) + ' · ' + filePreview.size + ' bytes</p>' : '<pre class="output file-preview">' + esc(filePreview.content) + '</pre>') +
           (filePreview.truncated ? '<p class="hint">内容已截断</p>' : '') +
           ib('attachref', 'paperclip', '插入文件引用到草稿', filePreview.path, 'outline wide')
       } else {
@@ -1076,6 +1078,21 @@ async function loadInspectorPanel() {
           fileItems = result
         }
         box.innerHTML = fileRows(fileItems.items, fileItems.nextCursor)
+        // 拖拽上传：仅文件列表视图接受外部文件拖入。
+        box.ondragover = (e) => {
+          if (![...(e.dataTransfer?.types || [])].includes('Files')) return
+          e.preventDefault()
+          box.classList.add('drag-over')
+        }
+        box.ondragleave = (e) => {
+          if (!box.contains(e.relatedTarget)) box.classList.remove('drag-over')
+        }
+        box.ondrop = (e) => {
+          if (!e.dataTransfer?.files?.length) return
+          e.preventDefault()
+          box.classList.remove('drag-over')
+          void uploadFiles(e.dataTransfer.files)
+        }
       }
     } else if (panelMode === 'artifacts') {
       const result = await api('list_artifacts', {})
@@ -1122,6 +1139,11 @@ async function loadInspectorPanel() {
       }
     }
     localIcons(box)
+    // 离开文件列表视图时移除拖拽监听，避免影响其它面板。
+    if (!(panelMode === 'files' && !filePreview)) {
+      box.ondragover = box.ondragleave = box.ondrop = null
+      box.classList.remove('drag-over')
+    }
   } catch (e) {
     box.innerHTML = '<p class="error">' + esc(e.message) + '</p>'
   }
@@ -1167,13 +1189,79 @@ function terminalPatch(p) {
 function fileRows(items, nextCursor) {
   return (
     '<div class="file-list">' +
-    (fileItems.directory || filePath ? '<div class="row">' +
-      (fileItems.parent !== null ? ib('fileback', 'arrow-left', '返回上级') : '') +
-      '<span class="ellipsis grow" title="' + esc(fileItems.directory || filePath) + '">' + esc(fileItems.directory || filePath) + '</span></div>' : '') +
+    '<div class="row">' +
+    (fileItems.parent !== null ? ib('fileback', 'arrow-left', '返回上级') : '') +
+    '<span class="ellipsis grow" title="' + esc(fileItems.directory || filePath) + '">' + esc(fileItems.directory || filePath || '会话目录') + '</span>' +
+    ib('uploadfile', 'upload', '上传到当前目录') +
+    '</div>' +
+    '<input type="file" id="fileUploadInput" multiple hidden>' +
     items.map((item) => btn('fileopen', icon(item.kind === 'directory' ? 'folder' : 'file') + '<span class="ellipsis grow">' + esc(item.name) + '</span>' + (item.size != null ? '<small>' + item.size + '</small>' : ''), 'file-row', item.path)).join('') +
     (nextCursor ? btn('filemore', '加载更多', 'outline wide', nextCursor) : '') +
     '</div>'
   )
+}
+// ── 文件下载 / 上传（download_file / upload_file，路径相对会话 cwd）──────────
+const MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+function saveBase64File(result) {
+  const bytes = Uint8Array.from(atob(result.data), (c) => c.charCodeAt(0))
+  const link = document.createElement('a')
+  link.href = URL.createObjectURL(new Blob([bytes], { type: result.mime || 'application/octet-stream' }))
+  link.download = result.name
+  link.click()
+  setTimeout(() => URL.revokeObjectURL(link.href), 500)
+}
+const readBase64 = (file) =>
+  new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result).split(',')[1] || '')
+    reader.onerror = () => reject(reader.error || Error('读取文件失败'))
+    reader.readAsDataURL(file)
+  })
+const confirmOverwrite = (path) =>
+  new Promise((resolve) => {
+    show('文件已存在', '<p>「' + esc(path) + '」已存在，覆盖它？</p>', '覆盖', () => {
+      resolve(true)
+    })
+    // 取消 / 关闭对话框都视为不覆盖（modal.onsubmit 成功路径会先 resolve(true)）。
+    modal.addEventListener('close', () => resolve(false), { once: true })
+  })
+async function uploadOne(file, dir) {
+  if (file.size > MAX_UPLOAD_BYTES) {
+    toast('「' + file.name + '」超过 50MB 上限，已跳过')
+    return false
+  }
+  const relativePath = dir ? dir.replace(/\/+$/, '') + '/' + file.name : file.name
+  const data = await readBase64(file)
+  try {
+    await api('upload_file', { relativePath, data })
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error
+    if (!(await confirmOverwrite(relativePath))) {
+      toast('已跳过「' + file.name + '」')
+      return false
+    }
+    await api('upload_file', { relativePath, data, overwrite: true })
+  }
+  return true
+}
+async function uploadFiles(list) {
+  const files = [...(list || [])]
+  if (!files.length || !s) return
+  const dir = fileItems?.directory ?? filePath ?? ''
+  const scope = fileScope()
+  let done = 0
+  for (const file of files) {
+    toast('正在上传「' + file.name + '」…', 60000)
+    try {
+      if (await uploadOne(file, dir)) done++
+    } catch (error) {
+      toast('上传「' + file.name + '」失败：' + error.message)
+    }
+  }
+  if (done) toast('已上传 ' + done + ' 个文件')
+  // 仍停留在同一文件作用域时刷新列表；否则只失效缓存。
+  fileItems = null
+  if (scope === fileScope() && panelMode === 'files' && !filePreview) await loadInspectorPanel()
 }
 function childName(child) {
   return child.name || (child.runId && child.role ? child.role : '子代理') + ' · ' + child.id.slice(0, 6)
@@ -1861,13 +1949,15 @@ function environmentMenuItems() {
   const wsl = envs.filter((e) => e.type === 'wsl')
   const ssh = envs.filter((e) => e.type === 'ssh')
   const recent = envs.filter((e) => e.type !== 'local' && e.lastUsedAt).sort((a, b) => b.lastUsedAt - a.lastUsedAt).slice(0, 3)
+  // Claude 式：本机单列 + 「其他机器」子菜单（WSL/SSH/最近），避免本机/最近重复展示。
+  const otherChildren = [
+    ...wsl.map(item),
+    ...ssh.map(item),
+    ...(recent.length ? [{ divider: true }, ...recent.map((e) => ({ ...item(e), checked: undefined }))] : []),
+  ]
   return [
-    { label: '本机', icon: 'monitor', action: 'noop' },
     ...local.map(item),
-    ...(wsl.length ? [{ divider: true }, { label: 'WSL 发行版', icon: 'terminal', action: 'noop' }, ...wsl.map(item)] : []),
-    ...(ssh.length ? [{ divider: true }, { label: '远程机器（SSH）', icon: 'server', action: 'noop' }, ...ssh.map(item)] : []),
-    ...(recent.length ? [{ divider: true }, { label: '最近使用', icon: 'history', action: 'noop' },
-      ...recent.map((e) => ({ ...item(e), label: e.name + ' · ' + (envConnectionNames[envStateOf(e.id)] || '已连接'), checked: undefined }))] : []),
+    { label: '其他机器', icon: 'server', children: otherChildren.length ? otherChildren : [{ label: '暂无远程环境', icon: 'server', action: 'noop', idle: true }] },
     { divider: true },
     { label: '添加远程机器…', icon: 'plus', action: 'envadd', value: 'ssh' },
     ...(envHostPlatform === 'windows' ? [{ label: '添加 WSL 发行版…', icon: 'terminal', action: 'envadd', value: 'wsl' }] : []),
@@ -1880,8 +1970,11 @@ function openEnvironmentMenu(anchor) {
     const known = new Set((data.environments || []).filter((e) => e.type === 'wsl').map((e) => e.config?.distro))
     const found = envDistros.filter((d) => !known.has(d)).map((d) => ({ label: d, icon: 'terminal', detail: '点击添加并连接', action: 'envquickwsl', value: d }))
     if (found.length) {
-      const at = items.findIndex((i) => i.action === 'envadd')
-      items.splice(at < 0 ? items.length : at, 0, { label: '发现的 WSL 发行版', icon: 'terminal', action: 'noop' }, ...found)
+      const other = items.find((i) => i.label === '其他机器')
+      if (other) {
+        if (other.children?.[0]?.idle) other.children = []
+        other.children = [...(other.children || []), { divider: true }, { label: '发现的 WSL 发行版', icon: 'terminal', action: 'noop' }, ...found]
+      }
     }
   }
   openMenu(items, anchor, 'environment-menu')
@@ -2890,6 +2983,24 @@ document.onclick = async (e) => {
       if (scope !== fileScope() || targetPath !== filePath) return
       fileItems = { ...result, items: [...(fileItems?.items || []), ...result.items] }
       await loadInspectorPanel()
+      break
+    }
+    case 'downloadfile': {
+      toast('正在准备下载…', 60000)
+      const result = await api('download_file', { relativePath: v })
+      saveBase64File(result)
+      toast('已开始下载「' + result.name + '」')
+      break
+    }
+    case 'uploadfile': {
+      const picker = $('#fileUploadInput')
+      if (!picker) break
+      picker.onchange = () => {
+        const files = picker.files
+        picker.value = ''
+        void uploadFiles(files)
+      }
+      picker.click()
       break
     }
     case 'attachref':
