@@ -2377,7 +2377,7 @@ function patch({ type, sessionId, payload: p }) {
       if (pseq !== providersRefreshSeq || !j.payload?.providers) return
       data.providers = j.payload.providers
       if (mseq === modelsRefreshSeq) data.models = j.payload.models
-      if (modal.open && modal.classList.contains('settings-modal') && settingsCategory === 'models') renderSettingsPanel()
+      if (modal.open && modal.classList.contains('settings-modal') && settingsCategory === 'models' && settingsEditingProvider === null && !providerEditingModel) renderSettingsPanel()
     }).catch(() => {})
     return
   }

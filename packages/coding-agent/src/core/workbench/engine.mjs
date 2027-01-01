@@ -278,7 +278,7 @@ export async function engine(home, workflows, registry) {
       }
       // 旧配置模型（原无 capabilitySources）的既有字段：未被本次标为 gateway/user 的继续按 legacy 保护，
       // 避免「获取模型」只填部分字段后其余手写旧值被目录/库值覆盖。
-      if (oldModel && oldModel.capabilitySources == null) {
+      if (oldModel && (oldModel.capabilitySources == null || Object.keys(oldModel.capabilitySources).length === 0)) {
         for (const f of ['name', 'contextWindow', 'maxTokens', 'reasoning', 'input', 'thinkingLevelMap'])
           if (mergedSources[f] == null && entry[f] != null) mergedSources[f] = 'legacy'
       }

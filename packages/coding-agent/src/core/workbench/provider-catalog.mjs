@@ -216,7 +216,8 @@ export function resolveModelCapabilities(saved, gatewayMeta = {}, { modelsDev = 
       nextSources[f] = sources[f]
     }
   }
-  out.capabilitySources = nextSources
+  if (Object.keys(nextSources).length) out.capabilitySources = nextSources
+  else delete out.capabilitySources
   if (provider) out.provider = provider
   if (gwUp) out.upstreamModel = gwUp
   return { model: out, sources: nextSources, changed, mappingChanged }
