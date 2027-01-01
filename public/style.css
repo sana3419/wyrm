@@ -3476,3 +3476,34 @@ button.att-body:hover, .msg-att:hover { background: var(--soft) }
 .prov-model-row .grow { flex: 1; min-width: 0; color: var(--muted); }
 .prov-model-row small { color: var(--muted); }
 .mini-ico { width: 12px; height: 12px; color: var(--muted); }
+
+/* Flow 宽画布 */
+#flowCanvas { width: 96vw; height: 92vh; max-width: none; border: 1px solid var(--rule); border-radius: 10px; padding: 0; background: var(--surface); }
+#flowCanvas::backdrop { background: rgba(0,0,0,.4); }
+.fc-wrap { display: flex; flex-direction: column; height: 100%; }
+.fc-head { display: flex; align-items: center; gap: 6px; padding: 8px 10px; border-bottom: 1px solid var(--rule); }
+.fc-head .grow { flex: 1; }
+.fc-head button { padding: 4px 8px; font-size: 12px; }
+.fc-body { flex: 1; display: flex; min-height: 0; }
+.fc-lib { width: 150px; border-right: 1px solid var(--rule); overflow: auto; padding: 6px; }
+.fc-lib input { width: 100%; margin-bottom: 6px; }
+.fc-lib-g { font-size: 11px; color: var(--muted); margin: 6px 0 2px; }
+.fc-lib-item { display: block; width: 100%; text-align: left; padding: 3px 6px; font-size: 12px; border-radius: 4px; }
+.fc-lib-item:hover { background: var(--surface-2); }
+.fc-canvas { flex: 1; position: relative; overflow: hidden; background: var(--bg); }
+.fc-canvas svg, .fc-canvas #fcNodes { position: absolute; inset: 0; transform-origin: 0 0; }
+.fc-canvas svg { width: 2000px; height: 1200px; pointer-events: none; }
+.fc-edge { fill: none; stroke: var(--muted); stroke-width: 1.5; pointer-events: stroke; cursor: pointer; }
+.fc-edge:hover { stroke: var(--accent); }
+.fc-node { position: absolute; width: 150px; background: var(--surface); border: 1px solid var(--rule); border-radius: 6px; padding: 6px 8px; cursor: grab; }
+.fc-node.sel { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.fc-node-t { font-size: 12px; display: flex; flex-direction: column; }
+.fc-node-t small { color: var(--muted); font-size: 10px; }
+.fc-port { position: absolute; width: 10px; height: 10px; border-radius: 50%; background: var(--muted); top: 15px; cursor: crosshair; }
+.fc-port.in { left: -5px; } .fc-port.out { right: -5px; }
+.fc-port:hover { background: var(--accent); }
+.fc-params { width: 240px; border-left: 1px solid var(--rule); overflow: auto; padding: 8px; }
+.fc-params label { display: flex; flex-direction: column; gap: 3px; font-size: 12px; margin-bottom: 8px; color: var(--muted); }
+.fc-params input, .fc-params textarea, .fc-params select { padding: 4px 6px; border: 1px solid var(--rule); border-radius: 4px; background: var(--surface); color: var(--ink); font: inherit; }
+.fc-p-head { display: flex; justify-content: space-between; margin-bottom: 8px; }
+.fc-bottom { max-height: 180px; overflow: auto; border-top: 1px solid var(--rule); padding: 6px; }

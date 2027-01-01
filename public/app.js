@@ -1259,6 +1259,7 @@ function flowPanel() {
     esc(w.name) +
     '<span class="grow"></span>' +
     ib('derive', 'copy-plus', '派生工作流') +
+    ib('opencanvas', 'pen-line', '打开画布', w.id) +
     '</h3><p class="hint">' +
     esc(w.description) +
     '</p>' +
@@ -3114,6 +3115,9 @@ document.onclick = async (e) => {
       branchAdvancedDialog(target.id)
       break
     }
+    case 'opencanvas':
+      openFlowCanvas(v || undefined)
+      break
     case 'stopbranch':
       await api('stop_branch', { sessionId: v })
       toast('已停止分支任务')
