@@ -10,4 +10,6 @@ release/
 
 .wyrm-build-*/
 bridge/bin/
+bridge/wyrm-bridge
+*.tsbuildinfo
 .claude/worktrees/
