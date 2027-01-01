@@ -448,7 +448,7 @@ function activityLayout() {
   }
   const last = groups[groups.length - 1]
   const live = data.busy.includes(id) && last && last.tools.length ? last : null
-  return { groups, live }
+  return { groups: groups.filter((g) => g.tools.length), live }
 }
 function turnStartTime(turnId) {
   const u = s.messages.find((m) => m.role === 'user' && (m.turnId || m.id) === turnId)
@@ -462,7 +462,11 @@ function groupElapsed(group) {
 }
 function groupHead(group) {
   const active = group.tools.findLast((t) => !t.done)
-  return toolPurpose(active || group.tools[0]) + '  ' + groupElapsed(group) + 's'
+  const purpose = toolPurpose(active || group.tools[0])
+  if (active) return purpose + '  ' + groupElapsed(group) + 's'
+  const fin = group.tools[group.tools.length - 1]?.finishedAt
+  if (fin) return purpose + '  ' + Math.max(0, Math.round((fin - turnStartTime(group.turnId)) / 1000)) + 's'
+  return purpose
 }
 function commandText(t) {
   if (t.name === 'bash') return String(t.args?.command || '')
