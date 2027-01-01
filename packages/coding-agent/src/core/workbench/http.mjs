@@ -141,7 +141,7 @@ if (!state) {
 const { sessions, config, projects } = state
 // 前端待发送附件登记：必须在启动恢复 pendingEdits（下方 restoreEdit）之前初始化。
 const clientPending = new Map() // clientId → { ids: Set<string>, at: number }（前端待发送附件登记）
-const CLIENT_PENDING_TTL = 5 * 60 * 1000 // 前端每 2 分钟心跳续期；超时视为标签页已关闭/失联
+const CLIENT_PENDING_TTL = 10 * 60 * 1000 // 前端每 2 分钟心跳续期；超时视为标签页已关闭/失联
 const expiredPendingIds = new Set()
 function pruneClientPending() {
   const now = Date.now()
@@ -158,6 +158,15 @@ function clientPendingUnion() {
   const ids = new Set()
   for (const v of clientPending.values()) for (const id of v.ids) ids.add(id)
   return ids
+}
+// 处理过期登记（标签页关闭/失联）：其附件若无任何引用则打墓碑，交给 sweep 延迟回收。
+function reapExpiredClientPending() {
+  const expired = pruneClientPending()
+  if (!expired.size) return
+  const ids = [...expired]
+  expiredPendingIds.clear()
+  const keep = clientPendingUnion()
+  for (const id of ids) removeAttachment(home, id, sessions, state.pendingEdits, keep)
 }
 // Reopen the original SDK cursor if a replacement was interrupted by exit.
 for (const [id, edit] of Object.entries(state.pendingEdits || {})) {
@@ -312,7 +321,10 @@ if (!recoveryNotice) {
 // 索引缺失/损坏恢复期间（recoveryNotice）sessions 不完整，禁止自动回收；回调异常不得带崩服务。
 setInterval(() => {
   if (recoveryNotice) return
-  try { sweepAttachments(home, sessions, { pendingEdits: state.pendingEdits, keepIds: clientPendingUnion() }) } catch {}
+  try {
+    reapExpiredClientPending()
+    sweepAttachments(home, sessions, { pendingEdits: state.pendingEdits, keepIds: clientPendingUnion() })
+  } catch {}
 }, 60 * 60 * 1000).unref?.()
 // A persisted in_progress run with no live job is an interrupted run, never an
 // automatic replay. Keep its snapshot intact so the user can inspect/resume.
