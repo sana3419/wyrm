@@ -39,10 +39,10 @@ function attSyncPending() {
   api('pending_attachments', { clientId: attClientId, ids }).catch(() => {})
 }
 // 心跳续期（服务端登记 TTL 5 分钟）：页面可见/网络恢复/定时重新登记，服务重启后也能恢复登记。
-if (typeof window !== 'undefined') {
+if (typeof window !== 'undefined' && typeof document !== 'undefined' && typeof setInterval === 'function') {
   setInterval(() => { if (!document.hidden) attSyncPending() }, 2 * 60 * 1000)
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) attSyncPending() })
-  window.addEventListener('online', () => attSyncPending())
+  if (typeof document.addEventListener === 'function') document.addEventListener('visibilitychange', () => { if (!document.hidden) attSyncPending() })
+  if (typeof window.addEventListener === 'function') window.addEventListener('online', () => attSyncPending())
 }
 function attRefresh() {
   attPersist()
