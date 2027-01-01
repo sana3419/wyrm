@@ -2394,6 +2394,9 @@ details.tool[open] .tool-body, details.tools[open] > .tool-list, details.art[ope
 #live-area { margin: 4px 0 8px; }
 #live-area:empty { display: none; }
 #activity > span { transition: opacity var(--dur-1) var(--ease-out); }
+/* Animated ellipsis after the dragon status text (replaces redundant dots). */
+.dots-anim::after { content: '…'; animation: dots-cycle 1.4s steps(1) infinite; }
+@keyframes dots-cycle { 0% { content: ''; } 25% { content: '.'; } 50% { content: '..'; } 75% { content: '...'; } }
 .md.streaming::after { content: '▍'; color: var(--accent); animation: wyrm-caret 1s steps(1) infinite; margin-left: 1px; }
 #sidebar { padding-inline: 12px }
 #sidebar .brand { flex: none; height: 64px; padding: 0 8px }

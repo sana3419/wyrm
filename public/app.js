@@ -492,7 +492,6 @@ function calls(group, { live = false } = {}) {
       '</div></details>'
   }).join('')
   return '<details data-detail="tools' + group.start + '" class="tools' + (active ? ' active' : '') + (live ? ' live' : '') + '"><summary>' +
-    '<span class="act-dots' + (active ? '' : ' done') + '"><i></i><i></i><i></i></span>' +
     '<span class="tools-head ellipsis">' + esc(groupHead(group)) + '</span>' +
     icon('chevron-right', 'arrow') +
     '</summary><div class="tool-list">' + rows + '</div></details>'
@@ -1980,7 +1979,8 @@ function updateActivity() {
   }[phase]
   if (activity.dataset.label !== label) {
     activity.dataset.label = label
-    activityLabel.textContent = label
+    if (phase === 'approval' || phase === 'idle') activityLabel.textContent = label
+    else activityLabel.innerHTML = esc(label.replace(/…$/, '')) + '<span class="dots-anim" aria-hidden="true"></span>'
   }
 }
 // Tick the live activity group's elapsed seconds once a second while running.
