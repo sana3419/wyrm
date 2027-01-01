@@ -476,11 +476,11 @@ async function openMailbox(preferred) {
   view.input.focus()
 }
 
-function openLocalFolder(initial, intent = 'switch', query = '') {
+function openLocalFolder(initial, intent = 'switch', query = '', envOverride = null) {
   closeMenu()
   const owner = id, source = s
   // 浏览目标环境固定为打开对话框时的环境；中途切换会话/环境由 owner 守卫拦截。
-  const envId = draft ? (draft.environment || 'local') : envIdOf(source)
+  const envId = envOverride || (draft ? (draft.environment || 'local') : envIdOf(source))
   const envLabel = envName(envId)
   const dialog = document.createElement('dialog')
   dialog.className = 'folder-dialog'

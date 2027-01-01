@@ -268,7 +268,7 @@ async function attAddWorkspaceFile(path, filePreviewHint = null) {
     entry.status = 'error'
     entry.error = error.message || '读取工作区文件失败'
     entry.retry = { kind: 'workspace', path }
-    if (attTargetDetached(target, fromDraft, ownerSession) || !target.includes(entry)) { if (attPatchStoredDraft(entry.uid, { status: 'error', error: entry.error })) attRefresh() }
+    if (attTargetDetached(target, fromDraft, ownerSession) || !target.includes(entry)) { if (attPatchStoredDraft(entry.uid, { status: 'error', error: entry.error, retry: entry.retry })) attRefresh() }
   }
   attRefresh()
 }
@@ -318,7 +318,10 @@ async function attAddArtifact(art) {
     }
     if (retryable) entry.retry = { kind: 'artifact', art }
     else entry.error += '（内容过大，重试信息未保留，请移除后重新添加）'
-    if (attTargetDetached(target, fromDraft, ownerSession) || !target.includes(entry)) { if (attPatchStoredDraft(entry.uid, { status: 'error', error: entry.error })) attRefresh() }
+    if (attTargetDetached(target, fromDraft, ownerSession) || !target.includes(entry)) {
+      const patch = { status: 'error', error: entry.error, ...(entry.retry ? { retry: entry.retry } : {}) }
+      if (attPatchStoredDraft(entry.uid, patch)) attRefresh()
+    }
   }
   attRefresh()
 }

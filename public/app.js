@@ -289,11 +289,13 @@ function draftStash() {
   try { const v = JSON.parse(localStorage.wyrmDraftStash || '[]'); return Array.isArray(v) ? v : [] } catch { return [] }
 }
 function stashDraft(d) {
-  if (!d?.text?.trim() && !d?.attachments?.length) return
+  if (!d?.text?.trim() && !d?.attachments?.length) return []
   const stash = draftStash().filter((x) => x.draftId !== d.draftId)
   const { draftId, text, cwd, environment, model, preferences, branch, createBranch, independent, attachments, createdAt } = d
   stash.unshift({ draftId, text, cwd, environment: environment || 'local', model, preferences, branch, createBranch, independent, attachments, createdAt: createdAt || Date.now() })
-  try { localStorage.wyrmDraftStash = JSON.stringify(stash.slice(0, 20)) } catch { /* 超配额忽略 */ }
+  const kept = stash.slice(0, 20), dropped = stash.slice(20)
+  try { localStorage.wyrmDraftStash = JSON.stringify(kept) } catch { /* 超配额忽略 */ }
+  return dropped
 }
 function resetDraftFolder(cwd, envId) {
   const envChanged = envId && envId !== draft.environment
@@ -324,10 +326,11 @@ function startDraft(cwd, fresh = false, envId = null, { keepBrowse = false } = {
   saveDraft()
   // Explicit "new session" always starts blank; the previous unsent draft is
   // stashed for recovery. Startup/switch restore the saved draft instead.
+  let droppedStash = []
   if (fresh) {
     const prev = draft || loadDraft()
     // 有文本或仅有附件都暂存，供「恢复未发送草稿」找回，不丢弃用户已添加的附件。
-    if (prev?.text?.trim() || prev?.attachments?.length) stashDraft(prev)
+    if (prev?.text?.trim() || prev?.attachments?.length) droppedStash = stashDraft(prev) || []
     draft = newDraft()
   } else draft = loadDraft()
   input.value = draft.text || ''
@@ -343,6 +346,9 @@ function startDraft(cwd, fresh = false, envId = null, { keepBrowse = false } = {
   }
   if (cwd && cwd !== draft.cwd) resetDraftFolder(cwd)
   saveDraft()
+  // 暂存栈超过 20 条被挤掉的旧草稿：其附件若已无其他引用则释放（此时 localStorage 草稿已换新）。
+  if (droppedStash.length && typeof attReleaseEntries === 'function')
+    for (const d of droppedStash) if (d.attachments?.length) attReleaseEntries(d.attachments)
   id = 'draft'
   gitCwd = ''
   gitInfo = { current: '', local: [] }
@@ -4186,13 +4192,9 @@ document.onclick = async (e) => {
       break
     }
     case 'settingsdefaultcwd': {
-      // 对话框跟随当前草稿/会话的运行环境；远程环境不能拿本机 defaultCwd 当初始路径。
-      const envId = draft ? draft.environment || 'local' : envIdOf(s)
-      const env = envId !== 'local' ? envOf(envId) : null
-      const initial = envId === 'local'
-        ? (data.settings?.defaultCwd || data.projects.find((p) => envIdOf(p) === 'local')?.cwd || '~')
-        : (env?.defaultCwd || env?.info?.home || '~')
-      openLocalFolder(initial, 'default')
+      // 设置页的「默认工作目录」明确标注应用于本机：固定在本机环境选择，不受当前远程会话影响。
+      const initial = data.settings?.defaultCwd || data.projects.find((p) => envIdOf(p) === 'local')?.cwd || '~'
+      openLocalFolder(initial, 'default', '', 'local')
       break
     }
     case 'addprovider':
@@ -4570,7 +4572,7 @@ document.onclick = async (e) => {
         { label: '分析项目', icon: 'folder-search', action: 'insert', value: '/scan' },
         { divider: true },
         { label: '快捷命令', icon: 'square-slash', action: 'commands' },
-        ...(draftStash().length ? [{ divider: true }, { label: '恢复未发送草稿', icon: 'history', children: draftStash().map((d) => ({ label: (d.text || '（仅附件）').replace(/\s+/g, ' ').slice(0, 40), detail: new Date(d.createdAt).toLocaleDateString(), action: 'restoredraft', value: d.draftId })) }] : []),
+        ...(draftStash().length ? [{ divider: true }, { label: '恢复未发送草稿', icon: 'history', children: draftStash().map((d) => ({ label: (d.text?.trim() ? d.text : '（仅附件）').replace(/\s+/g, ' ').slice(0, 40), detail: new Date(d.createdAt).toLocaleDateString(), action: 'restoredraft', value: d.draftId })) }] : []),
       ], b)
       break
     case 'commands':
