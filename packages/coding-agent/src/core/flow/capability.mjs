@@ -42,7 +42,7 @@ export function createCapabilityRegistry({ home, registry, environments }) {
   def('media.asr', { kind: 'media', scope: 'internal', runLocation: 'host', cancelable: true, sideEffects: false, retry: 'safe', description: '语音识别', input: { audio: 'string' }, invoke: async (p, ctx) => media.transcribeAudio(home, p.config || { mode: 'mock' }, p, ctx) })
 
   // 既有扩展节点/工具动态接入同一契约（插件安装/停用后即时生效）。
-  const nodeCap = (key) => ({ id: key, version: 1, kind: 'node', scope: 'workspace', runLocation: 'environment', cancelable: true, sideEffects: true, retry: 'caution', description: registry?.tools.get(key)?.description || key, input: {}, invoke: async (p, ctx) => registry.nodes.get(key)([p], { params: p }, ctx.signal || new AbortController().signal, { cwd: ctx.cwd, runId: ctx.runId }) })
+  const nodeCap = (key) => ({ id: key, version: 1, kind: 'node', scope: 'workspace', runLocation: 'environment', cancelable: true, sideEffects: true, retry: 'caution', description: registry?.tools.get(key)?.description || key, input: {}, invoke: async (p, ctx) => registry.nodes.get(key)([p], { params: p }, ctx.signal || new AbortController().signal, ctx) })
   const all = () => { const m = new Map(caps); if (registry) for (const key of registry.nodes.keys()) if (!m.has(key)) m.set(key, nodeCap(key)); return m }
 
   return {

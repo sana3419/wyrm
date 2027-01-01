@@ -46,7 +46,7 @@ import { EnvironmentManager } from '../env/bridge-manager.mjs'
 import { readEnvironments, getEnvironment, addEnvironment, updateEnvironment, removeEnvironment, touchEnvironment, LOCAL_ENV_ID } from '../env/environments.mjs'
 import { ensureWorkspace, recentWorkspaces, migrateLegacyProjects, workspaceKey, readWorkspaces, renameWorkspace, removeWorkspaceByPath } from '../env/workspaces.mjs'
 import { nextPlanApproval, structuralVersion } from '@wyrm/agent-core/runtime'
-import { registry } from '../business/registry.mjs'
+import { registry, flowToolKey } from '../business/registry.mjs'
 import { searchSettingsView, readSearchConfig, applySearchPatch, runWebSearch, runWebFetch } from '../business/websearch.mjs'
 import { createManagementService, MANAGEMENT_CATALOG, MANAGEMENT_DENIED } from './management.mjs'
 const root = path.resolve(import.meta.dirname, '../../../../..'),
@@ -2295,7 +2295,15 @@ async function action(p) {
     }
     case 'capability_search': return flowService.capability.search(p.query)
     case 'capability_describe': return flowService.capability.describe(p.id)
-    case 'capability_invoke': return flowService.capability.invoke(p.id, p.params, { provider: await providerFor(real || s), cwd: (real || s).cwd, runId: p.runId, signal: new AbortController().signal })
+    case 'capability_invoke': {
+      const environmentId = p.environmentId || envIdOf(real || s)
+      return flowService.capability.invoke(p.id, p.params, {
+        provider: await environments.getProvider(environmentId), environmentId,
+        cwd: p.cwd || (real || s).cwd, owner: (real || s).id,
+        model: p.model || real?.model || s.model || undefined,
+        runId: p.runId, signal: new AbortController().signal,
+      })
+    }
     case 'flow_list': return flowService.listFlows()
     case 'flow_run_list': return flowService.listRuns()
     case 'flow_run_get': return flowService.getRun(p.runId)
@@ -2344,13 +2352,25 @@ async function action(p) {
     }
     case 'flow_publish': {
       const wf = p.workflow || flowService.loadFlow(p.id)
-      flowService.saveFlow(wf)
-      const pubDir = home + '/extensions/wf-' + wf.id
+      const saved = flowService.saveFlow(wf)
+      const pubId = 'wf-' + saved.id
+      const key = flowToolKey(saved.id)
+      const pubDir = path.join(home, 'extensions', pubId)
+      const manifestFile = path.join(pubDir, 'manifest.json')
+      const previous = fs.existsSync(manifestFile) ? fs.readFileSync(manifestFile, 'utf8') : null
       fs.mkdirSync(pubDir, { recursive: true })
-      fs.writeFileSync(pubDir + '/manifest.json', JSON.stringify({ id: 'wf-' + wf.id, kind: 'tool', key: 'wf_' + wf.id, name: wf.name, description: wf.description || ('工作流 ' + wf.name), runtime: 'flow', workflow: wf.id, version: wf.version || 1 }))
-      plugins.discover()
+      fs.writeFileSync(manifestFile, JSON.stringify({ id: pubId, kind: 'tool', key, name: saved.name, description: saved.description || ('工作流 ' + saved.name), runtime: 'flow', workflow: saved.id, version: saved.version || 1 }))
+      const errors = plugins.discover() || []
+      const matches = plugins.entries.filter((entry) => entry.id === pubId)
+      const registrationError = matches.length === 1 ? matches[0].error : (matches.find((entry) => entry.error)?.error || (matches.length ? '扩展 ID 重复' : '未注册'))
+      if (matches.length !== 1 || registrationError || errors.some((entry) => entry.id === pubId)) {
+        if (previous === null) fs.rmSync(pubDir, { recursive: true, force: true })
+        else fs.writeFileSync(manifestFile, previous)
+        plugins.discover()
+        throw Error('工作流发布注册失败：' + (registrationError || '未注册'))
+      }
       changed('extensions_updated')
-      return { published: 'wf_' + wf.id }
+      return { published: key }
     }
     case 'search_sessions': {
       const q = String(p.query || '').trim().toLowerCase()
