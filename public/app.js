@@ -3994,6 +3994,7 @@ document.onclick = async (e) => {
     case 'savemodel': {
       const model = providerDraftModels.find((m) => m.id === providerEditingModel)
       if (!model) return
+      const before = { ...model }
       const input = []
       if (modal.querySelector('[name=modelInputText]').checked) input.push('text')
       if (modal.querySelector('[name=modelInputImage]').checked) input.push('image')
@@ -4019,6 +4020,10 @@ document.onclick = async (e) => {
         thinkingLevelMap: effortCustomized ? effortMap : undefined,
         ...(sampling ? { samplingParams: sampling } : {}),
       })
+      // 仅把用户实际改动的能力字段标记为手动覆盖，其余仍自动刷新。
+      const capFields = ['name', 'contextWindow', 'maxTokens', 'reasoning', 'input', 'thinkingLevelMap']
+      const changedFields = capFields.filter((f) => JSON.stringify(model[f]) !== JSON.stringify(before[f]))
+      model.manualFields = [...new Set([...(model.manualFields || []), ...changedFields])]
       providerEditingModel = null
       modal.querySelector('#providerModelArea').innerHTML = providerModelRows()
       toast('模型详情已更新，保存供应商后生效')
@@ -4092,7 +4097,7 @@ document.onclick = async (e) => {
         const id = typeof d === 'string' ? d : d.id
         const meta = typeof d === 'object' && d ? d : {}
         const ex = known.get(id)
-        if (!ex) { const m = { id }; for (const f of ['name', 'contextWindow', 'maxTokens', 'reasoning', 'input']) if (meta[f] != null) m[f] = meta[f]; providerDraftModels.push(m); known.set(id, m) }
+        if (!ex) { const m = { id }; for (const f of ['name', 'contextWindow', 'maxTokens', 'reasoning', 'input', 'provider', 'upstreamModel']) if (meta[f] != null) m[f] = meta[f]; m.capabilitySources = {}; for (const f of ['name', 'contextWindow', 'maxTokens', 'reasoning', 'input']) if (meta[f] != null) m.capabilitySources[f] = 'gateway'; providerDraftModels.push(m); known.set(id, m) }
         else for (const f of ['name', 'contextWindow', 'maxTokens', 'reasoning', 'input']) if (ex[f] == null && meta[f] != null) ex[f] = meta[f]
       }
       modal.querySelector('#providerModelArea').innerHTML = providerModelRows()

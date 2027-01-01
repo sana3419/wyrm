@@ -37,6 +37,7 @@ export type {
 	OAuthSelectPrompt,
 } from "./compat/extension-oauth-types.ts";
 export * from "./models.ts";
+export * from "./catalog-lookup.ts";
 export * from "./models-store.ts";
 export * from "./providers/faux.ts";
 export * from "./session-resources.ts";

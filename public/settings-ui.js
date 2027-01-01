@@ -363,8 +363,16 @@ function providerModelRows() {
 function providerModelList() {
   const q = providerModelQuery.trim().toLowerCase()
   const list = providerDraftModels.filter((m) => !q || m.id.toLowerCase().includes(q) || String(m.name || '').toLowerCase().includes(q))
-  const rows = list.map((m) => '<div class="model-picker-row"><span class="grow"><b>' + esc(m.id) + '</b>' + (m.name && m.name !== m.id ? '<small>' + esc(m.name) + '</small>' : '') + '<small>' + esc([m.reasoning ? '推理' : '', m.contextWindow ? m.contextWindow + ' ctx' : '', m.maxTokens ? m.maxTokens + ' out' : ''].filter(Boolean).join(' · ')) + '</small></span>' +
-    btn('editmodel', '详情', 'outline tiny', m.id) + btn('removemodel', '移除', 'outline tiny danger', m.id) + '</div>').join('')
+  const srcName = { gateway: '网关', catalog: '内置库', library: '内置库', 'models.dev': 'models.dev', user: '手动' }
+  const rows = list.map((m) => {
+    const identified = m.contextWindow != null
+    const srcs = [...new Set(Object.values(m.capabilitySources || {}).filter((x) => x !== 'user'))].map((x) => srcName[x] || x)
+    const manual = Object.values(m.capabilitySources || {}).includes('user')
+    return '<div class="model-picker-row"><span class="grow"><b>' + esc(m.id) + '</b>' + (m.name && m.name !== m.id ? '<small>' + esc(m.name) + '</small>' : '') +
+      (identified ? '<span class="tag ok-tag">✓ 已识别</span>' : '<span class="tag">未确认</span>') +
+      '<small>' + esc([srcs.join('/') || (identified ? '自动' : ''), m.contextWindow ? Math.round(m.contextWindow / 1000) + 'K ctx' : '', m.maxTokens ? Math.round(m.maxTokens / 1000) + 'K out' : '', manual ? '含手动覆盖' : ''].filter(Boolean).join(' · ')) + '</small></span>' +
+      btn('editmodel', '详情', 'outline tiny', m.id) + btn('removemodel', '移除', 'outline tiny danger', m.id) + '</div>'
+  }).join('')
   return rows || '<p class="hint">没有匹配的模型</p>'
 }
 function providerModelEditor() {

@@ -1762,6 +1762,7 @@ async function action(p) {
     case 'provider_refresh_capabilities': {
       const result = await backend.refreshCapabilities(p.id)
       changed('providers_updated')
+      if (result?.mappingChanged?.length) emit('providers_updated', null, { mappingChanged: result.mappingChanged })
       return result
     }
     case 'provider_test':
@@ -2866,3 +2867,9 @@ http
     }
   })
   .listen(port, '127.0.0.1', () => console.log('Wyrm  http://127.0.0.1:' + port))
+// 启动后台刷新模型映射/能力；定期复查；映射变化通知用户（自动来源更新、用户覆盖保留）。
+const refreshModelCapabilities = () => backend.refreshAllCapabilities().then((notices) => {
+  if (notices?.length) { changed('providers_updated'); emit('providers_updated', null, { mappingChanged: notices }) }
+}).catch(() => {})
+setTimeout(refreshModelCapabilities, 3000).unref?.()
+setInterval(refreshModelCapabilities, 30 * 60 * 1000).unref?.()

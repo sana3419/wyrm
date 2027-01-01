@@ -3463,3 +3463,4 @@ button.att-body:hover, .msg-att:hover { background: var(--soft) }
 :root[data-theme="dark"] :is(.inspector-tab.active, .terminal-tab.active > button:first-child) { color: var(--ink) }
 :root[data-theme="dark"] .ins-plus { color: #78e2ac }
 :root[data-theme="dark"] .ins-minus { color: #ff9da8 }
+.ok-tag { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 40%, transparent); }

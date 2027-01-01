@@ -50,7 +50,7 @@ function jsonObject(value, label, allowScalars = false) {
   if (typeof value === 'string') {
     try { value = JSON.parse(value) } catch { throw Error(label + ' 必须是有效 JSON 对象') }
   }
-  if (!value || typeof value !== 'object' || Array.isArray(value)) throw Error(label + ' 必须是 JSON 对象')
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw Error(label + ' 必须是有效 JSON 对象')
   const out = {}
   for (const [k, v] of Object.entries(value)) {
     if (allowScalars && ['string', 'number', 'boolean'].includes(typeof v)) { out[k] = v; continue }
@@ -63,9 +63,6 @@ function jsonObject(value, label, allowScalars = false) {
 export function providerExtras(input, saved) {
   const custom = jsonObject(input.headers, '自定义请求头')
   if (custom) return { headers: custom }
-  // No new headers supplied: only keep saved headers when both the endpoint
-  // origin and protocol are unchanged, so a previous provider's auth headers
-  // can never leak to a different address (mirrors the API-key origin guard).
   if (!saved?.headers) return { headers: undefined }
   let unchanged = false
   try {
@@ -77,14 +74,17 @@ export function providerExtras(input, saved) {
 }
 
 // ── Unified model capability discovery ─────────────────────────────────────
-// Priority: user override > upstream declaration > local capability library >
-// conservative default (left undefined / marked unconfirmed, never fabricated).
+// 字段级优先级：用户手动覆盖 > 网关明确声明 > provider+upstream_model 精确匹配(内置库)
+// > 内置保守库 > models.dev 在线 > 保守默认。逐字段记录来源；自动来源可更新，用户覆盖保留。
+import { catalogModel } from '@wyrm/ai'
+import fs from 'node:fs'
+import path from 'node:path'
+
 const CONTEXT_FIELDS = ['max_input_tokens', 'context_window', 'context_length', 'max_context_length', 'input_token_limit', 'inputTokenLimit', 'max_input_context', 'context_size']
 const OUTPUT_FIELDS = ['max_output_tokens', 'max_tokens', 'output_token_limit', 'outputTokenLimit', 'max_completion_tokens']
+const CAP_FIELDS = ['name', 'contextWindow', 'maxTokens', 'reasoning', 'thinkingLevelMap', 'input']
 const positive = (v) => (typeof v === 'number' && v > 0 ? v : typeof v === 'string' && /^\d+$/.test(v) ? Number(v) : undefined)
 
-// Read whatever capability metadata the upstream /models row declares. Different
-// protocols expose different fields; absent fields stay undefined (not guessed).
 export function extractModelMeta(row) {
   if (!row || typeof row !== 'object') return {}
   const meta = {}
@@ -97,19 +97,20 @@ export function extractModelMeta(row) {
   const thinkingMap = row.thinkingLevelMap || row.thinking_level_map
   if (thinkingMap && typeof thinkingMap === 'object' && !Array.isArray(thinkingMap)) {
     const normalized = {}
-    for (const [level, value] of Object.entries(thinkingMap)) {
-      if (value === null || typeof value === 'string') normalized[level] = value
-    }
+    for (const [level, value] of Object.entries(thinkingMap)) if (value === null || typeof value === 'string') normalized[level] = value
     if (Object.keys(normalized).length) meta.thinkingLevelMap = normalized
   }
   const modalities = row.input_modalities || row.capabilities?.input_modalities || row.modalities
   if (Array.isArray(modalities)) meta.input = modalities.includes('image') ? ['text', 'image'] : ['text']
   if (row.supports_vision === true || row.capabilities?.vision === true) meta.input = ['text', 'image']
+  // 网关身份字段：真实供应商与上游模型，比 display_name 可靠。
+  if (typeof row.provider === 'string' && row.provider) meta.provider = row.provider
+  const up = row.upstream_model || row.upstreamModel
+  if (typeof up === 'string' && up) meta.upstreamModel = up
+  if (row.supports_1m === true || row.supports1m === true) meta.supports1m = true
   return meta
 }
 
-// Conservative local library for well-known context windows, used only when the
-// upstream is silent. Reasoning support and effort mappings are never inferred.
 const CAPABILITY_LIBRARY = [
   [/^claude-/, { contextWindow: 200000 }],
   [/^gpt-4o|^gpt-4\.1|^gpt-4-turbo|^chatgpt-4o/, { contextWindow: 128000 }],
@@ -126,16 +127,87 @@ export function libraryCapabilities(id) {
   return {}
 }
 
-// Merge a saved model with discovered capabilities. Explicit user-set fields on
-// the saved model always win; otherwise upstream, then library.
-export function mergeModelCapabilities(saved, discovered) {
-  const out = { ...saved }
-  const lib = libraryCapabilities(saved.id)
-  const src = { ...lib, ...discovered }
-  for (const field of ['name', 'contextWindow', 'maxTokens', 'reasoning', 'thinkingLevelMap', 'input']) {
-    if (out[field] == null && src[field] != null) out[field] = src[field]
+// ── models.dev 在线补充（缓存 + TTL，失败不阻塞）──
+let modelsDevCache = null
+export async function loadModelsDev(home, { ttlMs = 24 * 3600 * 1000, force = false } = {}) {
+  const file = path.join(home, 'models-dev.json')
+  if (!force && modelsDevCache && Date.now() - modelsDevCache.at < ttlMs) return modelsDevCache.data
+  try {
+    const st = fs.statSync(file)
+    if (!force && Date.now() - st.mtimeMs < ttlMs) { modelsDevCache = { at: st.mtimeMs, data: JSON.parse(fs.readFileSync(file, 'utf8')) }; return modelsDevCache.data }
+  } catch {}
+  try {
+    const r = await fetch('https://models.dev/api.json', { signal: AbortSignal.timeout(15000), redirect: 'error' })
+    if (r.ok) {
+      const data = await r.json()
+      try { fs.writeFileSync(file, JSON.stringify(data)) } catch {}
+      modelsDevCache = { at: Date.now(), data }
+      return data
+    }
+  } catch {}
+  try { modelsDevCache = { at: Date.now(), data: JSON.parse(fs.readFileSync(file, 'utf8')) }; return modelsDevCache.data } catch {}
+  return null
+}
+export function modelsDevCapabilities(data, provider, id) {
+  if (!data || typeof data !== 'object') return {}
+  const want = String(id || '').toLowerCase()
+  const provs = provider && data[provider] ? [provider] : Object.keys(data)
+  for (const p of provs) {
+    const models = data[p]?.models || {}
+    for (const [mid, m] of Object.entries(models)) {
+      if (mid.toLowerCase() !== want) continue
+      const out = {}
+      if (m.limit?.context > 0) out.contextWindow = m.limit.context
+      if (m.limit?.output > 0) out.maxTokens = m.limit.output
+      if (typeof m.reasoning === 'boolean') out.reasoning = m.reasoning
+      if (Array.isArray(m.modalities?.input)) out.input = m.modalities.input.includes('image') ? ['text', 'image'] : ['text']
+      if (typeof m.name === 'string') out.name = m.name
+      return out
+    }
   }
-  return out
+  return {}
+}
+
+// 字段级解析：返回 {model, sources, changed, mappingChanged}。用户覆盖保留，自动来源可更新。
+export function resolveModelCapabilities(saved, gatewayMeta = {}, { modelsDev = null } = {}) {
+  const id = saved.id
+  const gwUp = gatewayMeta.upstreamModel || gatewayMeta.upstream_model
+  const gwProv = gatewayMeta.provider
+  const provider = gwProv || saved.provider
+  const upstream = gwUp || saved.upstreamModel || id
+  const sources = { ...(saved.capabilitySources || {}) }
+  const legacyUser = !saved.capabilitySources
+  const catalog = catalogModel(provider, upstream) || {}
+  const lib = libraryCapabilities(upstream)
+  const dev = modelsDevCapabilities(modelsDev, provider, upstream)
+  const gw = { ...gatewayMeta }
+  if (gw.supports1m && gw.contextWindow == null) gw.contextWindow = 1000000
+  const out = { ...saved }
+  const changed = []
+  const nextSources = {}
+  for (const f of CAP_FIELDS) {
+    const isUser = sources[f] === 'user' || (legacyUser && saved[f] != null)
+    if (isUser) { nextSources[f] = 'user'; continue }
+    const tiers = [['gateway', gw[f]], ['catalog', catalog[f]], ['library', lib[f]], ['models.dev', dev[f]]]
+    let val, src
+    for (const [sname, v] of tiers) if (v != null) { val = v; src = sname; break }
+    if (val != null) {
+      nextSources[f] = src
+      if (JSON.stringify(out[f]) !== JSON.stringify(val)) { out[f] = val; changed.push(f) }
+    } else if (sources[f] && sources[f] !== 'user') {
+      nextSources[f] = sources[f]
+    }
+  }
+  out.capabilitySources = nextSources
+  if (provider) out.provider = provider
+  if (gwUp) out.upstreamModel = gwUp
+  const mappingChanged = !!gwUp && !!saved.upstreamModel && gwUp !== saved.upstreamModel
+  return { model: out, sources: nextSources, changed, mappingChanged }
+}
+
+// 兼容入口：合并保存模型与发现能力（自动字段可更新，用户覆盖保留）。
+export function mergeModelCapabilities(saved, discovered) {
+  return resolveModelCapabilities(saved, discovered).model
 }
 
 export async function discoverProviderModels(input, saved) {
@@ -147,17 +219,13 @@ export async function discoverProviderModels(input, saved) {
   const gemini = api === 'google-generative-ai'
   const url = new URL(baseUrl + (anthropic ? '/v1/models' : '/models'))
   const headers = providerHeaders(api, key, providerExtras(input, saved).headers)
-
   const signal = AbortSignal.timeout(15000)
   const found = new Map()
   const pages = new Set()
   while (true) {
     let response
-    try {
-      response = await fetch(url, { headers, signal, redirect: 'error' })
-    } catch {
-      throw Error(signal.aborted ? '获取模型超时，请重试或手动添加' : '无法连接供应商，请检查地址、网络和协议')
-    }
+    try { response = await fetch(url, { headers, signal, redirect: 'error' }) }
+    catch { throw Error(signal.aborted ? '获取模型超时，请重试或手动添加' : '无法连接供应商，请检查地址、网络和协议') }
     if (response.status === 401 || response.status === 403) throw Error('供应商拒绝访问，请检查密钥与模型列表权限')
     if (!response.ok) throw Error('获取模型失败（HTTP ' + response.status + '），请检查协议和地址，或手动添加模型')
     let json
@@ -170,8 +238,7 @@ export async function discoverProviderModels(input, saved) {
       const id = gemini ? raw.trim().replace(/^models\//, '') : raw.trim()
       if (!id) continue
       const upstream = typeof row === 'object' ? extractModelMeta(row) : {}
-      const prev = found.get(id) || {}
-      found.set(id, { ...prev, ...upstream })
+      found.set(id, { ...(found.get(id) || {}), ...upstream })
     }
     const cursor = gemini ? json.nextPageToken : anthropic && json.has_more ? json.last_id : null
     if (!cursor) break
@@ -179,9 +246,6 @@ export async function discoverProviderModels(input, saved) {
     pages.add(cursor)
     url.searchParams.set(gemini ? 'pageToken' : 'after_id', cursor)
   }
-  // Cross-protocol supplement: OpenAI-style /models is often sparse. When the
-  // primary query declared no context window, best-effort re-query the same
-  // origin addressed as Anthropic, which exposes richer capability metadata.
   const hasContext = [...found.values()].some((m) => m.contextWindow)
   if (!hasContext && !anthropic && found.size) {
     try {
@@ -199,8 +263,7 @@ export async function discoverProviderModels(input, saved) {
       }
     } catch {}
   }
-  // Return rich capability objects: upstream declaration over local library.
-  return [...found.entries()].map(([id, meta]) => ({ id, ...libraryCapabilities(id), ...meta }))
+  return [...found.entries()].map(([id, meta]) => ({ id, ...meta }))
 }
 
 // A real minimal generation request, not just /models. Response bodies are

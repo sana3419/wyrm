@@ -9,7 +9,7 @@ import { businessFactories } from '../business/registry.mjs'
 import { createEnvironmentOperations, environmentContextText } from '../env/env-operations.mjs'
 import { getEnvironment, LOCAL_ENV_ID } from '../env/environments.mjs'
 
-import { discoverProviderModels, providerAddress, providerKey, providerExtras, testProviderConnection, mergeModelCapabilities } from './provider-catalog.mjs'
+import { discoverProviderModels, providerAddress, providerKey, providerExtras, testProviderConnection, mergeModelCapabilities, resolveModelCapabilities, loadModelsDev } from './provider-catalog.mjs'
 import { createWyrmManageTool, sanitizeResult } from './management.mjs'
 import { createHostTools } from './host-tools.mjs'
 import * as sdk from '@wyrm/coding-agent'
@@ -197,6 +197,9 @@ export async function engine(home, workflows, registry) {
         maxTokens: m.maxTokens,
         input: m.input,
         thinkingLevelMap: m.thinkingLevelMap,
+        capabilitySources: m.capabilitySources || null,
+        upstreamModel: m.upstreamModel || null,
+        provider: m.provider || null,
         hasSamplingParams: !!m.samplingParams && Object.keys(m.samplingParams).length > 0,
       })),
     }))
@@ -260,9 +263,11 @@ export async function engine(home, workflows, registry) {
       for (const key of ['description', 'contextLength', 'maxOutputTokens', 'defaultThinking', 'showInPicker', 'toolCall', 'selected'])
         delete entry[key]
       if (old?.api && old.api !== api && entry.api === old.api) delete entry.api
-      // Auto-fill missing capabilities from the local library (upstream values
-      // arrive via fetch/refresh and are already on the entry); user-set fields win.
-      models.set(modelId, mergeModelCapabilities(entry, {}))
+      // 用户手动覆盖标记（UI 高级编辑传 manualFields）；其余字段自动解析。
+      const manual = Array.isArray(m.manualFields) ? m.manualFields : []
+      entry.capabilitySources = { ...(oldModels.get(modelId)?.capabilitySources || {}) }
+      for (const f of manual) entry.capabilitySources[f] = 'user'
+      models.set(modelId, resolveModelCapabilities(entry, {}).model)
     }
     cfg.providers[id] = {
       ...old, name: String(input.name || '').trim() || id, baseUrl, api,
@@ -288,9 +293,36 @@ export async function engine(home, workflows, registry) {
     const p = cfg.providers[id]
     const discovered = await discoverProviderModels({ id, baseUrl: p.baseUrl, api: p.api, key: '' }, p)
     const byId = new Map(discovered.map((d) => [d.id, d]))
-    p.models = (p.models || []).map((m) => mergeModelCapabilities(m, byId.get(m.id) || {}))
+    const dev = await loadModelsDev(home).catch(() => null)
+    const mappingChanged = []
+    p.models = (p.models || []).map((m) => {
+      const r = resolveModelCapabilities(m, byId.get(m.id) || {}, { modelsDev: dev })
+      if (r.mappingChanged) mappingChanged.push({ id: m.id, from: m.upstreamModel, to: r.model.upstreamModel })
+      return r.model
+    })
     await commitProviders(previous, cfg, id)
-    return providerList().find((x) => x.id === id)
+    const view = providerList().find((x) => x.id === id)
+    return { ...view, mappingChanged }
+  }
+  // 启动/定期后台刷新：重新识别映射与能力，自动来源可更新、用户覆盖保留。
+  async function refreshAllCapabilities() {
+    const dev = await loadModelsDev(home).catch(() => null)
+    const previous = readProviderConfig()
+    const cfg = structuredClone(previous)
+    const notices = []
+    for (const [pid, p] of Object.entries(cfg.providers || {})) {
+      try {
+        const discovered = await discoverProviderModels({ id: pid, baseUrl: p.baseUrl, api: p.api, key: '' }, p)
+        const byId = new Map(discovered.map((d) => [d.id, d]))
+        p.models = (p.models || []).map((m) => {
+          const r = resolveModelCapabilities(m, byId.get(m.id) || {}, { modelsDev: dev })
+          if (r.mappingChanged) notices.push({ provider: pid, id: m.id, from: m.upstreamModel, to: r.model.upstreamModel })
+          return r.model
+        })
+      } catch {}
+    }
+    await commitProviders(previous, cfg, null).catch(() => {})
+    return notices
   }
   async function deleteProvider(id) {
     const previous = readProviderConfig()
@@ -538,6 +570,7 @@ export async function engine(home, workflows, registry) {
     saveProvider: (input) => serialize(() => saveProvider(input)),
     deleteProvider: (id) => serialize(() => deleteProvider(id)),
     refreshCapabilities: (id) => serialize(() => refreshCapabilities(id)),
+    refreshAllCapabilities: () => serialize(() => refreshAllCapabilities()),
     providerModels,
     testProvider,
     get models() {
