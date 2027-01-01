@@ -144,7 +144,7 @@ const REQUIRED_ACTIONS = [
   'attachment_add', 'attachment_list', 'attachment_read', 'attachment_remove',
 ]
 let compatWarned = false, recoveryShown = false, modelsRefreshSeq = 0, providersRefreshSeq = 0, snapshotSeq = 0, stateReloadSeq = 0
-const restoreAutoSeq = new Map() // providerId → 最近一次恢复自动识别序号
+const restoreAutoSeq = new Map() // providerId/modelId → 最近一次恢复自动识别序号
 // 已提交永久删除的会话 id：删除请求在途/刚完成时 SSE 可能先触发切走，禁止把其输入写回 drafts。
 const purgedSessions = new Set()
 function checkServerCompat(payload) {
@@ -243,6 +243,16 @@ function mergeServerModelsIntoDraft(serverModels) {
     if (m.samplingParams !== undefined) merged.samplingParams = m.samplingParams
     return merged
   })
+}
+// 恢复请求响应丢失但服务端可能仍在执行恢复：等下一次服务端快照/映射刷新到达后再权威同步草稿。
+const pendingRestoreSync = new Map() // restoreKey → { pid, mid, rseq }
+function reconcilePendingRestoreSync() {
+  if (!pendingRestoreSync.size) return
+  for (const [key, item] of [...pendingRestoreSync]) {
+    if (restoreAutoSeq.get(key) !== item.rseq) { pendingRestoreSync.delete(key); continue }
+    syncProviderDraftAfterExternalChange(item.pid, item.mid, { authoritative: true })
+    pendingRestoreSync.delete(key)
+  }
 }
 // 外部变化（映射刷新/另一窗口/删除）后按当前 data.providers 同步供应商草稿与界面：
 // 外部删除的模型从草稿移除（正在编辑则关闭编辑器），供应商被删则返回列表；其余模型合并最新自动字段。
@@ -2461,6 +2471,7 @@ function patch({ type, sessionId, payload: p }) {
       if (pseq !== providersRefreshSeq || !j.payload?.providers) return
       data.providers = j.payload.providers
       if (mseq === modelsRefreshSeq) data.models = j.payload.models
+      reconcilePendingRestoreSync()
       if (modal.open && modal.classList.contains('settings-modal') && settingsCategory === 'models') {
         if (settingsEditingProvider === null && !providerEditingModel) renderSettingsPanel()
         else {
@@ -2707,6 +2718,7 @@ events.onmessage = (e) => {
   providersRefreshSeq++
   snapshotSeq++
   data = event.payload
+  reconcilePendingRestoreSync()
   notifyApprovals()
   if (activeMailbox) void updateContacts(activeMailbox)
   if (!draft && previousId && !data.sessions.some((x) => x.id === previousId && !x.deletedAt && (showArchived || !x.archivedAt))) {
@@ -4415,6 +4427,7 @@ document.onclick = async (e) => {
       const restoreKey = pid + '/' + mid
       const rseq = (restoreAutoSeq.get(restoreKey) || 0) + 1
       restoreAutoSeq.set(restoreKey, rseq)
+      pendingRestoreSync.delete(restoreKey)
       const modelAtStart = JSON.stringify((data.providers || []).find((x) => x.id === pid)?.models?.find((m) => m.id === mid) ?? null)
       let updated
       try {
@@ -4435,7 +4448,11 @@ document.onclick = async (e) => {
           // 且序号仍最新，则以服务端为准同步；否则保留草稿里的未保存编辑，仅做外部删除清理与自动字段合并。
           const afterJson = JSON.stringify((data.providers || []).find((x) => x.id === pid)?.models?.find((m) => m.id === mid) ?? null)
           const serverChanged = afterJson !== modelAtStart
-          syncProviderDraftAfterExternalChange(pid, mid, { authoritative: serverChanged && restoreAutoSeq.get(restoreKey) === rseq })
+          const seqOk = restoreAutoSeq.get(restoreKey) === rseq
+          syncProviderDraftAfterExternalChange(pid, mid, { authoritative: serverChanged && seqOk })
+          // 响应丢失但服务端恢复可能仍在排队执行：服务端状态暂未变化时登记待同步，
+          // 等下一次服务端快照/映射刷新到达后再权威合并草稿（期间用户若保存详情则序号失效自动放弃）。
+          if (!serverChanged && seqOk) pendingRestoreSync.set(restoreKey, { pid, mid, rseq })
         }
         toast('恢复自动识别失败：' + (error.message || error))
         break

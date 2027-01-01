@@ -1617,6 +1617,8 @@ function restoreEdit(s, edit, reason) {
     // 前缀与恢复的原消息附件仍被 s.messages 引用，removeAttachment 会判 stillReferenced 不误删。
     // 本次重发尝试新上传的附件：客户端仍可能在其他待发送位置（草稿/暂存/其他会话）持有同 id，
     // 用编辑时记录的 keepAttachments（已排除本次编辑预填列表）保护；无其他引用时正常打墓碑。
+    // 注：编辑预填列表里的新附件在发送请求返回后即被前端清空，失败时打墓碑（24h 宽限期，
+    // 再次添加同内容会复活），避免无引用孤儿永久滞留。
     releaseMessageAttachments(home, discarded, sessions, state.pendingEdits, edit.keepAttachments ? new Set(edit.keepAttachments) : null)
   } catch (error) {
     console.error('回收重发消息附件失败:', error.message)
