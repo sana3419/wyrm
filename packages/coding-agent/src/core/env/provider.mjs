@@ -19,8 +19,8 @@
 //     grep(path, {pattern, glob?, maxResults?, context?}), // → {matches:[{path,line,text,context?}], truncated}
 //   },
 //   exec: {
-//     run({argv?|cmd?, cwd?, env?, timeoutMs?, owner?, onOutput?}), // → {code, signal, timeout?}
-//     spawn({argv?|cmd?, cwd?, env?, owner?, onOutput, onExit}),    // → {pid, write(data,close?), kill()}
+//     run({argv?|cmd?, cwd?, env?, envMode?:'merge'|'replace', timeoutMs?, owner?, signal?, onOutput?}), // → {code, signal, timeout?}
+//     spawn({argv?|cmd?, cwd?, env?, envMode?:'merge'|'replace', owner?, signal?, onOutput, onExit}),    // → {pid, write(data,close?), kill()}
 //     list(),                             // 运行中的执行通道
 //   },
 //   pty: {

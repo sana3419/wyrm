@@ -58,6 +58,7 @@ export class LocalProvider {
       home: os.homedir(), user: os.userInfo().username,
       shell: process.env.SHELL || (process.platform === "win32" ? "powershell.exe" : "/bin/bash"),
       hostname: os.hostname(), pathSep: path.sep, tmpdir: os.tmpdir(),
+      path: process.env.PATH || '',
     };
     this.paths = pathRules(this.info.os);
     this._execs = new Map();
@@ -233,19 +234,19 @@ export class LocalProvider {
   get exec() {
     const self = this;
     return {
-      spawn({ argv, cmd, cwd, env, owner, onOutput, onExit }) {
+      spawn({ argv, cmd, cwd, env, envMode, owner, signal, onOutput, onExit }) {
         const file = argv?.file || (process.platform === "win32" ? "cmd.exe" : "sh");
         const args = argv?.args || (process.platform === "win32" ? ["/C", cmd] : ["-c", cmd]);
         const child = spawn(file, args, {
           cwd: cwd || undefined,
-          env: env ? { ...process.env, ...env } : process.env,
+          env: envMode === "replace" ? (env || {}) : (env ? { ...process.env, ...env } : process.env),
           stdio: ["pipe", "pipe", "pipe"],
           detached: process.platform !== "win32",
           windowsHide: true,
         });
         const id = "lx-" + (++self._seq);
         const decoders = { stdout: new StringDecoder("utf8"), stderr: new StringDecoder("utf8") };
-        let exited = false;
+        let exited = false, onAbort = null;
         const handle = {
           id, pid: child.pid, owner, child,
           write(data, close) { try { child.stdin.write(data); if (close) child.stdin.end(); } catch {} },
@@ -261,27 +262,42 @@ export class LocalProvider {
         child.stdout.on("data", (d) => { const t = decoders.stdout.write(d); if (t) onOutput?.("stdout", t); });
         child.stderr.on("data", (d) => { const t = decoders.stderr.write(d); if (t) onOutput?.("stderr", t); });
         child.stdin.on("error", () => {});
-        const finish = (code, signal) => {
+        const finish = (code, exitSignal) => {
           if (exited) return;
           exited = true;
+          if (onAbort) signal?.removeEventListener("abort", onAbort);
           self._execs.delete(id);
           const tail = decoders.stdout.end() + decoders.stderr.end();
           if (tail) onOutput?.("stdout", tail);
-          onExit?.({ code, signal });
+          onExit?.({ code, signal: exitSignal });
         };
         child.on("exit", (code, signal) => finish(code, signal));
         child.on("error", (e) => { onOutput?.("stderr", String(e.message || e)); finish(-1, null); });
+        if (signal) {
+          onAbort = () => handle.kill();
+          signal.addEventListener("abort", onAbort, { once: true });
+          if (signal.aborted) onAbort();
+        }
         return handle;
       },
-      async run({ argv, cmd, cwd, env, timeoutMs, owner, onOutput, stdin }) {
+      async run({ argv, cmd, cwd, env, envMode, timeoutMs, owner, signal, onOutput, stdin }) {
         return new Promise((resolve, reject) => {
-          let timer = null, timedOut = false;
-          const handle = self.exec.spawn({
-            argv, cmd, cwd, env, owner, onOutput,
+          let timer = null, timedOut = false, settled = false, handle = null, onAbort = null;
+          const cleanup = () => {
+            if (timer) clearTimeout(timer);
+            if (onAbort) signal?.removeEventListener("abort", onAbort);
+          };
+          const finish = (value) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            resolve(value);
+          };
+          handle = self.exec.spawn({
+            argv, cmd, cwd, env, envMode, owner, onOutput,
             onExit: ({ code, signal }) => {
-              if (timer) clearTimeout(timer);
-              if (timedOut) resolve({ code: code ?? -1, signal, timeout: true });
-              else resolve({ code: code ?? -1, signal });
+              if (timedOut) finish({ code: code ?? -1, signal, timeout: true });
+              else finish({ code: code ?? -1, signal });
             },
           });
           if (stdin != null) handle.write(stdin, true);
@@ -289,7 +305,17 @@ export class LocalProvider {
             timer = setTimeout(() => { timedOut = true; handle.kill(); }, timeoutMs);
             timer.unref?.();
           }
-          handle.onCancel = () => { if (timer) clearTimeout(timer); reject(envError("ECANCELLED", "已取消")); };
+          if (signal) {
+            onAbort = () => {
+              if (settled) return;
+              settled = true;
+              cleanup();
+              handle.kill();
+              reject(envError("ECANCELLED", "已取消"));
+            };
+            signal.addEventListener("abort", onAbort, { once: true });
+            if (signal.aborted) onAbort();
+          }
         });
       },
       list() {

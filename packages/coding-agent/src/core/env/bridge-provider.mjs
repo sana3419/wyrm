@@ -120,52 +120,76 @@ export class BridgeProvider {
   get exec() {
     const self = this;
     return {
-      spawn({ argv, cmd, cwd, env, owner, onOutput, onExit }) {
+      spawn({ argv, cmd, cwd, env, envMode, owner, signal, onOutput, onExit }) {
         const ch = newChannelId("x");
-        let exited = false;
+        let exited = false, onAbort = null;
+        const detach = () => { if (onAbort) signal?.removeEventListener("abort", onAbort); };
         self.conn.registerChannel(ch, (ev, data) => {
           if (ev === "exec.out") onOutput?.(data.stream, unb64(data.data).toString("utf8"));
           else if (ev === "exec.exit") {
             if (exited) return;
             exited = true;
+            detach();
             self.conn.unregisterChannel(ch);
             onExit?.({ code: data.code, signal: data.signal, timeout: data.timeout });
           } else if (ev === "connection_lost") {
             if (exited) return;
             exited = true;
+            detach();
             onExit?.({ code: -1, signal: null, lost: true });
           }
         }, owner);
-        const started = self.req("exec.run", { ch, argv, cmd, cwd, env }, { owner });
+        const started = self.req("exec.run", { ch, argv, cmd, cwd, env, envMode }, { owner });
         started.catch((e) => {
-          if (!exited) { exited = true; self.conn.unregisterChannel(ch); onOutput?.("stderr", e.message); onExit?.({ code: -1, signal: null, error: e }); }
+          if (!exited) { exited = true; detach(); self.conn.unregisterChannel(ch); onOutput?.("stderr", e.message); onExit?.({ code: -1, signal: null, error: e }); }
         });
-        return {
+        const handle = {
           id: ch, pid: null, owner, started,
           write(data, close) { self.req("exec.stdin", { ch, data: b64(data), close: !!close }).catch(() => {}); },
           kill() { self.conn.cancel(ch); },
         };
+        if (signal) {
+          onAbort = () => handle.kill();
+          signal.addEventListener("abort", onAbort, { once: true });
+          if (signal.aborted) onAbort();
+        }
+        return handle;
       },
-      async run({ argv, cmd, cwd, env, timeoutMs, owner, onOutput, stdin }) {
+      async run({ argv, cmd, cwd, env, envMode, timeoutMs, owner, signal, onOutput, stdin }) {
         return new Promise((resolve, reject) => {
           const ch = newChannelId("x");
-          let settled = false;
+          let settled = false, onAbort = null;
+          const detach = () => { if (onAbort) signal?.removeEventListener("abort", onAbort); };
           self.conn.registerChannel(ch, (ev, data) => {
             if (ev === "exec.out") onOutput?.(data.stream, unb64(data.data).toString("utf8"));
             else if (ev === "exec.exit") {
               if (settled) return;
               settled = true;
+              detach();
               self.conn.unregisterChannel(ch);
               resolve({ code: data.code ?? -1, signal: data.signal, timeout: data.timeout });
             } else if (ev === "connection_lost") {
               if (settled) return;
               settled = true;
+              detach();
               reject(envError("ECONNLOST", "连接断开，执行结果未知（不自动重发）"));
             }
           }, owner);
-          self.req("exec.run", { ch, argv, cmd, cwd, env, timeoutMs }, { owner, timeoutMs: (timeoutMs || 0) + 3600000 })
+          onAbort = () => {
+            if (settled) return;
+            settled = true;
+            detach();
+            self.conn.cancel(ch);
+            reject(envError("ECANCELLED", "已取消"));
+          };
+          if (signal) {
+            signal.addEventListener("abort", onAbort, { once: true });
+            if (signal.aborted) onAbort();
+          }
+          if (settled) return;
+          self.req("exec.run", { ch, argv, cmd, cwd, env, envMode, timeoutMs }, { owner, timeoutMs: (timeoutMs || 0) + 3600000 })
             .then((r) => { if (stdin != null) self.req("exec.stdin", { ch, data: b64(stdin), close: true }).catch(() => {}); return r; })
-            .catch((e) => { if (!settled) { settled = true; self.conn.unregisterChannel(ch); reject(e); } });
+            .catch((e) => { if (!settled) { settled = true; detach(); self.conn.unregisterChannel(ch); reject(e); } });
         });
       },
       async list() { return self.req("exec.list", {}); },
