@@ -220,10 +220,12 @@ function mergeServerModelsIntoDraft(serverModels) {
     const fetched = new Set(m._gatewayFilled || [])
     for (const k of CAPS) {
       if (manual.has(k)) continue
-      if (sm[k] != null) merged[k] = sm[k]
+      if (sm[k] != null) { merged[k] = sm[k]; fetched.delete(k) }
       else if (fetched.has(k) && m[k] != null) merged[k] = m[k]
-      else delete merged[k]
+      else { delete merged[k]; fetched.delete(k) }
     }
+    if (fetched.size) merged._gatewayFilled = [...fetched]
+    else delete merged._gatewayFilled
     for (const [k, v] of Object.entries(sm)) {
       if (k === 'manualFields' || k === 'samplingParams' || CAPS.includes(k) || manual.has(k)) continue
       if (v != null) merged[k] = v
@@ -2422,11 +2424,13 @@ function patch({ type, sessionId, payload: p }) {
           const sp = (data.providers || []).find((x) => x.id === settingsEditingProvider)
           if (sp) {
             const editingMid = providerEditingModel
+            const oldMid = editingMid ? { ...(providerDraftModels.find((m) => m.id === editingMid) || {}) } : null
             mergeServerModelsIntoDraft(sp.models || [])
-            if (editingMid === null || providerModelEditorDirty) {
-              // 未开编辑器或用户正在输入：整体重绘模型区域（列表行与编辑器提示同步刷新），
-              // renderProviderModelArea 会保留用户已输入的控件值，只更新未改动的自动字段。
-              renderProviderModelArea()
+            if (editingMid === null) renderProviderModelArea()
+            else if (providerModelEditorDirty) {
+              // 用户正在输入：整体重绘模型区域（列表行与提示同步刷新），
+              // 传入旧基线后只保留用户已改动的控件，未改动的自动字段采用服务端新值。
+              renderProviderModelArea(oldMid)
             } else renderProviderModelEditor(modal.querySelector('#providerModelEditor'))
           }
         }

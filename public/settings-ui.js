@@ -449,39 +449,53 @@ function renderProviderModelEditor(editor) {
 }
 // 模型区域（列表+编辑器）统一重绘：若编辑器里有未保存输入则按控件名保留并在重绘后恢复，
 // 同时为新编辑器重新绑定脏标记监听。
-// 后台映射刷新合并草稿后：只更新编辑器中「用户尚未改动」的自动字段控件，
-// 避免保存模型详情时把旧的自动值当作用户改动写回并标成手动覆盖。
-function syncProviderModelEditorAutoFields(oldModel, newModel) {
-  const editor = modal.querySelector('#providerModelEditor')
-  if (!editor || !oldModel || !newModel) return
-  const setInput = (name, oldVal, newVal, isCheckbox = false) => {
-    const el = editor.querySelector('[name="' + name + '"]')
-    if (!el) return
-    const cur = isCheckbox ? el.checked : el.value
-    if (String(cur) !== String(oldVal)) return
-    if (isCheckbox) el.checked = !!newVal
-    else el.value = newVal ?? ''
+// 模型控件在给定基线模型下的预期值（用于判断用户是否改动过该控件）。
+function editorControlBaseline(baseline, el) {
+  if (!baseline) return undefined
+  const map = baseline.thinkingLevelMap || {}
+  const effSupported = (level) => (map[level] === undefined ? !['xhigh', 'max'].includes(level) : map[level] !== null)
+  const effVal = (level) => (typeof map[level] === 'string' ? map[level] : '')
+  switch (el.name) {
+    case 'modelName': return baseline.name || ''
+    case 'modelContext': return String(baseline.contextWindow ?? '')
+    case 'modelMaxOutput': return String(baseline.maxTokens ?? '')
+    case 'modelReasoning': return !!baseline.reasoning
+    case 'modelInputText': return (baseline.input || ['text']).includes('text')
+    case 'modelInputImage': return (baseline.input || ['text']).includes('image')
   }
-  setInput('modelName', oldModel.name || '', newModel.name || '')
-  setInput('modelContext', oldModel.contextWindow ?? '', newModel.contextWindow ?? '')
-  setInput('modelMaxOutput', oldModel.maxTokens ?? '', newModel.maxTokens ?? '')
-  setInput('modelReasoning', !!oldModel.reasoning, !!newModel.reasoning, true)
-  const oldIn = oldModel.input || ['text'], newIn = newModel.input || ['text']
-  setInput('modelInputText', oldIn.includes('text'), newIn.includes('text'), true)
-  setInput('modelInputImage', oldIn.includes('image'), newIn.includes('image'), true)
+  if (el.name.startsWith('effort_')) return effSupported(el.name.slice(7))
+  if (el.name.startsWith('effortmap_')) return effVal(el.name.slice(10))
+  return undefined
 }
-function renderProviderModelArea() {
+// 模型区域（列表+编辑器）统一重绘：
+// - 编辑器有未保存输入时按控件名保留；传入 baseline 时只保留「相对基线已改动」的控件，
+//   未改动的自动字段采用合并后的新值（后台映射刷新用）；
+// - 保留 details 展开态与编辑器内焦点/光标位置。
+function renderProviderModelArea(baseline = null) {
   const area = modal.querySelector('#providerModelArea')
   if (!area) return
   const oldEditor = area.querySelector('#providerModelEditor')
+  const openDetails = [...area.querySelectorAll('details')].map((d) => d.open)
   let preserved = null
+  let focusInfo = null
   if (oldEditor && providerEditingModel && providerModelEditorDirty) {
     preserved = new Map()
     for (const el of oldEditor.querySelectorAll('input[name],select[name],textarea[name]')) {
-      preserved.set(el.name, el.type === 'checkbox' ? { checked: el.checked } : { value: el.value })
+      const saved = el.type === 'checkbox' ? { checked: el.checked } : { value: el.value, selStart: el.selectionStart, selEnd: el.selectionEnd }
+      if (baseline) {
+        const base = editorControlBaseline(baseline, el)
+        const cur = 'checked' in saved ? saved.checked : saved.value
+        if (base !== undefined && String(cur) === String(base)) continue // 未改动：让合并后的新值显示
+      }
+      preserved.set(el.name, saved)
+    }
+    const active = document.activeElement
+    if (active && oldEditor.contains(active) && active.name) {
+      focusInfo = { name: active.name, selStart: active.selectionStart, selEnd: active.selectionEnd }
     }
   }
   area.innerHTML = providerModelRows()
+  ;[...area.querySelectorAll('details')].forEach((d, i) => { if (openDetails[i]) d.open = true })
   const editor = area.querySelector('#providerModelEditor')
   if (!editor) return
   if (preserved) {
@@ -492,8 +506,17 @@ function renderProviderModelArea() {
       else el.value = saved.value
     }
   }
-  providerModelEditorDirty = !!preserved
+  providerModelEditorDirty = !!preserved && preserved.size > 0
   editor.oninput = () => { providerModelEditorDirty = true }
+  if (focusInfo) {
+    const el = editor.querySelector('[name="' + focusInfo.name + '"]')
+    if (el) {
+      el.focus({ preventScroll: true })
+      if (typeof el.setSelectionRange === 'function' && focusInfo.selStart != null) {
+        try { el.setSelectionRange(focusInfo.selStart, focusInfo.selEnd) } catch {}
+      }
+    }
+  }
 }
 function providerModelEditor() {
   const m = providerDraftModels.find((x) => x.id === providerEditingModel)
