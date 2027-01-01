@@ -269,18 +269,21 @@ export async function engine(home, workflows, registry) {
         delete entry[key]
       if (old?.api && old.api !== api && entry.api === old.api) delete entry.api
       // 用户手动覆盖标记（UI 高级编辑传 manualFields）；其余字段自动解析。
-      entry.capabilitySources = { ...(oldModels.get(modelId)?.capabilitySources || {}), ...(m.capabilitySources || {}) }
+      // 没有任何来源时不要写入空对象：旧配置（缺少 capabilitySources）才能保持 legacy 识别。
+      const mergedSources = { ...(oldModels.get(modelId)?.capabilitySources || {}), ...(m.capabilitySources || {}) }
       for (const f of manual) {
-        if (entry[f] != null) entry.capabilitySources[f] = 'user'
-        else delete entry.capabilitySources[f]
+        if (entry[f] != null) mergedSources[f] = 'user'
+        else delete mergedSources[f]
       }
+      if (Object.keys(mergedSources).length) entry.capabilitySources = mergedSources
+      else delete entry.capabilitySources
       // 网关原始声明单独作为 gateway 层输入，首次保存不被目录/默认覆盖；
       // 手动覆盖/清空的字段沿用旧 declared 里的网关基线（刷新时会按网关当前声明裁剪），
       // 以便清空或恢复自动时能回到网关声明值。
       const oldDeclared = oldModels.get(modelId)?.declared || {}
       const declared = {}
       for (const f of ['name', 'contextWindow', 'maxTokens', 'reasoning', 'input', 'thinkingLevelMap']) {
-        if (entry.capabilitySources[f] === 'gateway' && entry[f] != null) declared[f] = entry[f]
+        if (mergedSources[f] === 'gateway' && entry[f] != null) declared[f] = entry[f]
         else if (oldDeclared[f] != null) declared[f] = oldDeclared[f]
       }
       if (entry.provider) declared.provider = entry.provider
@@ -310,6 +313,22 @@ export async function engine(home, workflows, registry) {
   }
   // Re-discover upstream capabilities for an existing provider and update its
   // 网关当前声明的能力字段：只保留网关实际提供的键，刷新时据此裁剪过期的旧 declared。
+  // 连续两次刷新都未返回的模型视为已从网关移除：清理网关来源字段与 declared 基线。
+  const missingModelCounts = new Map()
+  function clearMissingGatewayModel(m) {
+    const cleaned = { ...m }
+    for (const f of ['name', 'contextWindow', 'maxTokens', 'reasoning', 'input', 'thinkingLevelMap']) {
+      if (cleaned.capabilitySources?.[f] === 'gateway') {
+        delete cleaned[f]
+        if (cleaned.capabilitySources) {
+          cleaned.capabilitySources = { ...cleaned.capabilitySources }
+          delete cleaned.capabilitySources[f]
+        }
+      }
+    }
+    delete cleaned.declared
+    return cleaned
+  }
   function gatewayDeclared(gw) {
     const decl = {}
     for (const f of ['name', 'contextWindow', 'maxTokens', 'reasoning', 'input', 'thinkingLevelMap']) if (gw?.[f] != null) decl[f] = gw[f]
@@ -330,8 +349,14 @@ export async function engine(home, workflows, registry) {
     const dev = await loadModelsDev(home).catch(() => null)
     const mappingChanged = []
     p.models = (p.models || []).map((m) => {
-      // 网关本次未返回该模型（列表暂缺/临时省略）：保持原样，不清空网关声明基线。
-      if (!byId.has(m.id)) return m
+      // 网关本次未返回该模型：首次（可能列表暂缺/临时省略）保持原样；连续两次未返回则清理网关来源与声明基线。
+      if (!byId.has(m.id)) {
+        const key = id + '/' + m.id
+        const n = (missingModelCounts.get(key) || 0) + 1
+        missingModelCounts.set(key, n)
+        return n < 2 ? m : clearMissingGatewayModel(m)
+      }
+      missingModelCounts.delete(id + '/' + m.id)
       const gw = byId.get(m.id)
       const r = resolveModelCapabilities(m, gw, { modelsDev: dev })
       if (r.mappingChanged) mappingChanged.push({ id: m.id, from: m.upstreamModel, to: r.model.upstreamModel })
@@ -354,7 +379,13 @@ export async function engine(home, workflows, registry) {
         const discovered = await discoverProviderModels({ id: pid, baseUrl: p.baseUrl, api: p.api, key: '' }, p)
         const byId = new Map(discovered.map((d) => [d.id, d]))
         p.models = (p.models || []).map((m) => {
-          if (!byId.has(m.id)) return m
+          if (!byId.has(m.id)) {
+            const key = pid + '/' + m.id
+            const n = (missingModelCounts.get(key) || 0) + 1
+            missingModelCounts.set(key, n)
+            return n < 2 ? m : clearMissingGatewayModel(m)
+          }
+          missingModelCounts.delete(pid + '/' + m.id)
           const gw = byId.get(m.id)
           const r = resolveModelCapabilities(m, gw, { modelsDev: dev })
           if (r.mappingChanged) notices.push({ provider: pid, id: m.id, from: m.upstreamModel, to: r.model.upstreamModel })
@@ -375,6 +406,8 @@ export async function engine(home, workflows, registry) {
     const dev = await loadModelsDev(home).catch(() => null)
     const resetFields = fields || 'all'
     const r = resolveModelCapabilities(mm, mm.declared || {}, { modelsDev: dev, resetFields })
+    // 先移除 resolve 结果里已不存在的键（reset 后无自动来源的字段要真正清掉），再合并。
+    for (const k of Object.keys(mm)) if (!Object.hasOwn(r.model, k)) delete mm[k]
     Object.assign(mm, r.model)
     // 恢复自动后同步移除对应字段的手动覆盖标记（否则下次保存供应商会把它们重新标回 user）。
     if (Array.isArray(mm.manualFields)) {

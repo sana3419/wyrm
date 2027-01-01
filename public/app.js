@@ -4524,14 +4524,33 @@ document.onclick = async (e) => {
       })
       if (seq !== providerFetchSeq || settingsEditingProvider !== editing || !modal.open) return
       const known = new Map(providerDraftModels.map((m) => [m.id, m]))
+      const CAP = ['name', 'contextWindow', 'maxTokens', 'reasoning', 'input', 'thinkingLevelMap']
       // Discovery now returns capability objects; auto-fill missing fields while
       // preserving any user-set values (user override > upstream > library).
+      // 从网关补入/填充的字段标记 capabilitySources='gateway'（否则保存时会被当成 legacy 冻结）。
       for (const d of list) {
         const id = typeof d === 'string' ? d : d.id
         const meta = typeof d === 'object' && d ? d : {}
+        const fields = {}
+        for (const f of [...CAP, 'provider', 'upstreamModel']) if (meta[f] != null) fields[f] = meta[f]
+        if (fields.contextWindow == null && meta.supports1m) fields.contextWindow = 1000000
         const ex = known.get(id)
-        if (!ex) { const m = { id }; for (const f of ['name', 'contextWindow', 'maxTokens', 'reasoning', 'input', 'provider', 'upstreamModel']) if (meta[f] != null) m[f] = meta[f]; m.capabilitySources = {}; for (const f of ['name', 'contextWindow', 'maxTokens', 'reasoning', 'input']) if (meta[f] != null) m.capabilitySources[f] = 'gateway'; providerDraftModels.push(m); known.set(id, m) }
-        else for (const f of ['name', 'contextWindow', 'maxTokens', 'reasoning', 'input']) if (ex[f] == null && meta[f] != null) ex[f] = meta[f]
+        if (!ex) {
+          const m = { id, ...fields, capabilitySources: {} }
+          for (const f of CAP) if (fields[f] != null) m.capabilitySources[f] = 'gateway'
+          providerDraftModels.push(m)
+          known.set(id, m)
+        } else {
+          ex.capabilitySources ??= {}
+          for (const f of CAP) {
+            if (ex[f] == null && fields[f] != null) {
+              ex[f] = fields[f]
+              ex.capabilitySources[f] = 'gateway'
+            }
+          }
+          if (fields.provider != null) ex.provider = fields.provider
+          if (fields.upstreamModel != null) ex.upstreamModel = fields.upstreamModel
+        }
       }
       renderProviderModelArea()
       toast('获取到 ' + list.length + ' 个模型，能力已自动填充')

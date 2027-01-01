@@ -194,12 +194,11 @@ export function resolveModelCapabilities(saved, gatewayMeta = {}, { modelsDev = 
   if (gw.supports1m && gw.contextWindow == null) gw.contextWindow = 1000000
   const changed = []
   const nextSources = {}
-  const noSources = !saved.capabilitySources || Object.keys(saved.capabilitySources).length === 0
   for (const f of CAP_FIELDS) {
     if (sources[f] === 'user') { nextSources[f] = 'user'; continue }
     const resetHit = resetAll || (resetSet && resetSet.has(f))
     // legacy（旧配置来源不明）保留原始值，不被自动覆盖；恢复自动（resetFields 命中）时不再按 legacy 保留。
-    const isLegacy = !resetHit && (sources[f] === 'legacy' || (noSources && saved[f] != null))
+    const isLegacy = !resetHit && (sources[f] === 'legacy' || (saved.capabilitySources == null && saved[f] != null))
     // 映射变更后值已被删的 legacy 字段不再保留来源，交给自动层重新识别。
     if (isLegacy && out[f] != null) { nextSources[f] = 'legacy'; continue }
     // 来源仍是 gateway 但网关当前未声明该字段：旧声明已过期，不保留旧值与来源。
@@ -213,7 +212,7 @@ export function resolveModelCapabilities(saved, gatewayMeta = {}, { modelsDev = 
     } else if (staleGateway || resetHit) {
       delete out[f]
       delete nextSources[f]
-    } else if (sources[f]) {
+    } else if (sources[f] && out[f] != null) {
       nextSources[f] = sources[f]
     }
   }
