@@ -2326,11 +2326,33 @@ select {
 .setting-row {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr);
-  gap: 24px;
+  gap: var(--space-7);
   align-items: center;
-  padding: 12px 0;
+  padding: var(--space-4) 0;
   border-bottom: 1px solid var(--rule);
 }
+.settings-group {
+  margin: var(--space-3) 0;
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-md);
+  padding: 0 var(--space-4);
+}
+.settings-group > summary {
+  padding: var(--space-3) 0;
+  font-size: var(--font-control);
+  font-weight: 600;
+  cursor: pointer;
+}
+.settings-group .setting-row:last-child { border-bottom: 0; }
+.empty-state {
+  padding: var(--space-6) var(--space-4);
+  border: 1px dashed var(--rule);
+  border-radius: var(--radius-md);
+  color: var(--muted);
+  text-align: center;
+}
+.empty-state p { color: var(--ink); font-weight: 600; margin-bottom: var(--space-1); }
+.empty-state small { display: block; }
 .search-module { padding: 6px 0 10px; border-bottom: 1px solid var(--rule); margin-bottom: 10px; }
 .search-module h4 { font-size: 14px; font-weight: 600; margin: 6px 0 4px; }
 .search-module .setting-row { border-bottom: none; padding: 7px 0; }

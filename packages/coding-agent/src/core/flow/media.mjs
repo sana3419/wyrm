@@ -160,13 +160,19 @@ function resolveConfig(home, kind, cfg, params, ctx) {
     preset = presetStore(home).get(safePresetId(params.preset))
     if (!preset) notConfigured('指定的媒体预设不存在：' + params.preset)
   }
+  const defaultChoice = cleanString(ctx.modelDefaults?.[kind])
+  if (!preset && defaultChoice.startsWith('preset:')) {
+    preset = presetStore(home).get(safePresetId(defaultChoice.slice(7)))
+    if (!preset) notConfigured('默认媒体预设不存在：' + defaultChoice.slice(7))
+  }
+  if (preset && preset.kind !== kind) notConfigured('媒体预设类型与当前用途不匹配')
   const direct = {}
   for (const key of CONTROL_KEYS) if (key !== 'preset' && key !== 'config' && Object.hasOwn(params, key)) direct[key] = params[key]
   const config = { ...(preset || {}), ...inline, ...direct, kind }
   config.protocol ||= 'openai'
   config.provider = cleanString(config.provider)
   config.baseUrl = cleanString(config.baseUrl)
-  config.model = cleanString(config.model) || cleanString(ctx.modelDefaults?.[kind]) || cleanString(ctx.modelDefaults?.chat) || cleanString(ctx.defaultModel)
+  config.model = cleanString(config.model) || (defaultChoice && !defaultChoice.startsWith('preset:') ? defaultChoice : '')
   config.credentialRef = cleanString(config.credentialRef)
   config.timeoutMs = numberOr(config.timeoutMs, 30000)
   config.costLimit = config.costLimit == null || config.costLimit === '' ? null : numberOr(config.costLimit, null)

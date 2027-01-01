@@ -62,7 +62,10 @@ function settingsSelect(name, value, options, autosave = '') {
   return '<select name="' + name + '"' + (autosave ? ' data-autosave="1"' : '') + '>' + options.map(([v, t]) => '<option value="' + esc(v) + '"' + (String(v) === String(value) ? ' selected' : '') + '>' + esc(t) + '</option>').join('') + '</select>'
 }
 function modelPurposeSelect(purpose, value) {
-  const options = [['', purpose === 'chat' ? '未设置' : '未设置（回退 chat）'], ...(data.models || []).map((m) => [m.key, m.label])]
+  const mediaKinds = ['image', 'video', 'tts', 'asr']
+  const options = mediaKinds.includes(purpose)
+    ? [['', '未设置'], ...(data.presets || []).filter((p) => p.kind === purpose).map((p) => ['preset:' + p.id, p.id + (p.provider ? ' · ' + p.provider : '')])]
+    : [['', purpose === 'chat' ? '未设置' : '未设置（回退 chat）'], ...(data.models || []).map((m) => [m.key, m.label])]
   return settingsSelect('modelDefault_' + purpose, value, options).replace('<select ', '<select data-model-purpose="' + purpose + '" ')
 }
 function applyAppearance() {
@@ -172,10 +175,15 @@ function settingsCategoryContent() {
   if (settingsCategory === 'models') {
     if (settingsEditingProvider) return providerEditForm(settingsEditingProvider)
     const defaults = st.modelDefaults || {}
-    return '<h3>用途默认模型</h3><p class="hint">模型节点按「节点覆盖 → 用途默认 → chat 默认」解析；媒体服务未指定 model 时使用对应用途默认。</p>' +
+    const otherPurposes = MODEL_PURPOSES.filter(([purpose]) => ['flow', 'title', 'summary'].includes(purpose))
+    const mediaPurposes = MODEL_PURPOSES.filter(([purpose]) => ['image', 'video', 'tts', 'asr'].includes(purpose))
+    return '<h3>用途默认模型</h3><p class="hint">模型节点按「节点覆盖 → 用途默认 → chat 默认」解析；媒体用途从已配置的媒体预设中选择。</p>' +
       settingsRow('对话默认（chat）', modelPurposeSelect('chat', defaults.chat || st.defaultModel || '')) +
-      MODEL_PURPOSES.slice(1).map(([purpose, label]) => settingsRow(label + '默认（' + purpose + '）', modelPurposeSelect(purpose, defaults[purpose] || ''))).join('') +
       settingsRow('默认推理力度', settingsSelect('defaultThinking', st.defaultThinking || 'medium', defaultThinkingOptions(), 'autosave')) +
+      '<details class="settings-group"><summary>其他用途</summary>' +
+      otherPurposes.map(([purpose, label]) => settingsRow(label + '默认（' + purpose + '）', modelPurposeSelect(purpose, defaults[purpose] || ''))).join('') + '</details>' +
+      '<details class="settings-group"><summary>媒体用途</summary>' +
+      mediaPurposes.map(([purpose, label]) => settingsRow(label + '默认（' + purpose + '）', modelPurposeSelect(purpose, defaults[purpose] || ''))).join('') + '</details>' +
       '<div class="row prov-head"><span class="grow">供应商</span>' + btn('addprovider', icon('plus') + '添加', 'outline tiny') + '</div>' +
       (data.providers || []).map((p) => {
         const identified = p.models.every((m) => m.contextWindow != null && m.maxTokens != null && Array.isArray(m.input))
@@ -240,16 +248,15 @@ function mediaPresetsHtml() {
   if (mediaPresetDraft) return mediaPresetForm()
   const presets = data.presets || []
   return '<div class="row"><h3 class="grow">媒体预设</h3>' + btn('presetnew', icon('plus') + '添加预设', 'primary') + '</div>' +
-    '<p class="hint">正式模式缺少 baseUrl、model 或凭据引用时返回 MEDIA_NOT_CONFIGURED，不会自动模拟。凭据仅保存 provider:供应商ID / env:环境变量 / auth:认证ID 引用，不保存明文。</p>' +
+    '<p class="hint">配置图片、视频或语音服务后，即可在聊天和工作流中使用。</p>' +
     (presets.length ? presets.map((p) => {
-      const effectiveModel = p.model || data.settings?.modelDefaults?.[p.kind] || data.settings?.modelDefaults?.chat || data.settings?.defaultModel
-      const missing = [!p.baseUrl && 'baseUrl', !effectiveModel && 'model', !p.credentialRef && 'credentialRef'].filter(Boolean)
-      return '<div class="provider-row"><div class="grow"><b>' + esc(p.id) + '</b> <small>' + esc(p.kind) + ' · ' + esc(p.protocol || 'openai') + '</small>' +
-        '<small>' + esc([p.provider, p.model, p.baseUrl, p.credentialRef].filter(Boolean).join(' · ')) + '</small>' +
-        (missing.length ? '<small class="env-error">未配置：' + esc(missing.join(', ')) + '</small>' : '<small>timeout ' + esc(p.timeoutMs || 30000) + 'ms' + (p.costLimit != null ? ' · costLimit ' + esc(p.costLimit) : '') + '</small>') + '</div>' +
+      const selected = data.settings?.modelDefaults?.[p.kind] || ''
+      const effectiveModel = p.model || (selected.startsWith('preset:') ? '' : selected)
+      const missing = [!p.baseUrl && '服务地址', !effectiveModel && '模型', !p.credentialRef && '凭据'].filter(Boolean)
+      return '<div class="provider-row"><div class="grow"><b>' + esc(p.id) + '</b> <small>' + esc(p.kind) + ' · ' + (missing.length ? '待完善' : '已配置') + '</small>' +
+        '<small>' + esc([p.provider, p.model].filter(Boolean).join(' · ') || '未指定供应商') + '</small></div>' +
         btn('presettest', '测试', 'outline tiny', p.id) + btn('presetedit', '编辑', 'outline tiny', p.id) + btn('presetdelete', '删除', 'outline tiny danger', p.id) + '</div>'
-    }).join('') : '<p class="hint">尚未配置媒体预设。Flow 媒体节点可选择预设；空 config 不会遮蔽预设。</p>') +
-    '<p class="hint">仅开发调试可使用 WYRM_MEDIA_MOCK=1，或在单次节点 config 中显式设置 mode: "mock"。</p>'
+    }).join('') : '<div class="empty-state"><p>尚未配置媒体服务</p><small>添加图片生成、视频生成或语音服务后即可使用。</small></div>')
 }
 function mediaPresetForm() {
   const p = mediaPresetDraft
@@ -262,11 +269,13 @@ function mediaPresetForm() {
     '<label>Base URL</label><input name="presetBaseUrl" value="' + esc(p.baseUrl || '') + '" placeholder="https://api.example.com/v1">' +
     '<div class="grid2"><label>模型<input name="presetModel" value="' + esc(p.model || '') + '" placeholder="留空使用用途默认模型"></label>' +
     '<label>凭据引用<input name="presetCredentialRef" value="' + esc(p.credentialRef || '') + '" placeholder="provider:wyrm 或 env:MEDIA_API_KEY"></label></div>' +
+    '<details class="advanced-settings"><summary>高级设置</summary>' +
     '<label>默认参数（JSON）</label><textarea name="presetDefaults" rows="3">' + esc(json(p.defaults)) + '</textarea>' +
     '<label>参数 Schema（JSON，可含 required/properties/default）</label><textarea name="presetParamSchema" rows="4">' + esc(json(p.paramSchema)) + '</textarea>' +
     '<label>路径（JSON）</label><textarea name="presetPaths" rows="3" placeholder="{&quot;generate&quot;:&quot;/v1/images/generations&quot;}">' + esc(json(p.paths)) + '</textarea>' +
     '<div class="grid2"><label>超时（ms）<input type="number" name="presetTimeout" min="1" max="600000" value="' + esc(p.timeoutMs || 30000) + '"></label>' +
     '<label>费用上限<input type="number" name="presetCostLimit" min="0" step="0.01" value="' + esc(p.costLimit ?? '') + '" placeholder="未知"></label></div>' +
+    '<p class="hint">正式模式缺少配置时会明确失败，不会自动模拟。仅开发调试可使用 WYRM_MEDIA_MOCK=1，或在单次节点 config 中显式设置 mode: "mock"。</p></details>' +
     '<div class="row" style="justify-content:flex-end;margin-top:14px">' + btn('presetsave', '保存预设', 'primary') + '</div>'
 }
 // ── 运行环境设置页 ────────────────────────────────────────────────────────
@@ -287,21 +296,18 @@ function environmentsSettingsHtml() {
       if (e.bridge) detail.push('Bridge ' + e.bridge.version)
       if (e.info?.os) detail.push(e.info.os + '/' + e.info.arch + (e.info.hostname ? ' · ' + e.info.hostname : ''))
       if (e.defaultCwd) detail.push('默认目录 ' + e.defaultCwd)
+      const state = envStateOf(e.id)
       return '<div class="provider-row env-row"><div class="grow">' +
         '<b>' + envDot(e.id) + icon(envIcon(e.type)) + ' ' + esc(e.name) + (e.builtin ? ' <small class="env-inline">内置</small>' : '') + '</b>' +
         '<small>' + esc(detail.join(' · ')) + '</small>' +
         (e.error ? '<small class="env-error">' + esc(e.error) + '</small>' : '') + '</div>' +
         (e.type !== 'local'
-          ? btn('envtest', '检测连接', 'outline tiny', e.id) +
-            btn('envreconnect', '重连', 'outline tiny', e.id) +
-            btn('envredeploy', '更新 Bridge', 'outline tiny', e.id) +
-            btn('envclearbridge', '清理缓存', 'outline tiny', e.id) +
-            btn('envedit', '编辑', 'outline tiny', e.id) +
-            (e.builtin ? '' : btn('envdelete', '删除', 'outline tiny danger', e.id))
+          ? (state === 'connected' ? '' : btn('envreconnect', icon('refresh-cw') + '连接', 'outline tiny', e.id)) +
+            ib('envmore', 'ellipsis', '更多操作', e.id, 'tiny')
           : '') +
         '</div>'
     }).join('') +
-    (!envs.length ? '<p class="hint">正在读取环境列表…</p>' : '')
+    (!envs.length ? '<div class="empty-state"><p>暂无运行环境</p><small>添加远程机器后即可在这里管理。</small></div>' : '')
 }
 function environmentEditForm() {
   const isNew = !envEditing.id

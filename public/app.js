@@ -3734,6 +3734,20 @@ document.onclick = async (e) => {
       closeMenu()
       openSettingsPanel('environments')
       break
+    case 'envmore': {
+      const env = envOf(v)
+      if (!env) break
+      openMenu([
+        { label: '编辑', icon: 'pencil', action: 'envedit', value: v },
+        { label: '测试连接', icon: 'activity', action: 'envtest', value: v },
+        { label: '重新连接', icon: 'refresh-cw', action: 'envreconnect', value: v },
+        { divider: true },
+        { label: '更新 Bridge', icon: 'download', action: 'envredeploy', value: v },
+        { label: '清理缓存', icon: 'trash-2', action: 'envclearbridge', value: v },
+        ...(env.builtin ? [] : [{ divider: true }, { label: '移除环境', icon: 'trash-2', action: 'envdelete', value: v }]),
+      ], b, 'environment-menu')
+      break
+    }
     case 'envreconnect': {
       if (envBusy(v)) return toast('正在连接，请稍候…')
       toast('正在连接「' + envName(v) + '」…')
@@ -4012,15 +4026,6 @@ document.onclick = async (e) => {
     case 'settingsdefaultcwd':
       openLocalFolder(data.settings?.defaultCwd || data.projects[0]?.cwd || '~', 'default')
       break
-    case 'savedefaultmodel': {
-      const form = Object.fromEntries(new FormData(modal.querySelector('form')))
-      await api('settings_update', { defaultModel: form.defaultModel, defaultThinking: form.defaultThinking })
-      data = (await (await fetch('/state')).json()).payload
-      delete settingsDraft.models
-      renderSettingsPanel()
-      toast('默认模型已保存')
-      break
-    }
     case 'addprovider':
       providerDraftId = ''
       settingsEditingProvider = '__new__'
