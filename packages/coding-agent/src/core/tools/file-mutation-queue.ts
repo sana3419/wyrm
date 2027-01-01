@@ -1,6 +1,6 @@
 import { realpath } from "node:fs/promises";
 import { resolve } from "node:path";
-import { getPathComparisonKey } from "../../utils/paths.ts";
+import { getPathComparisonKey, inferPathApi } from "../../utils/paths.ts";
 
 const fileMutationQueues = new Map<string, Promise<void>>();
 let registrationQueue = Promise.resolve();
@@ -17,7 +17,15 @@ function isMissingPathError(error: unknown): boolean {
 
 // Platform casing too: a file that does not exist yet has no real path, so on
 // Windows `a.txt` and `A.txt` would otherwise get separate queues for one file.
-async function getMutationQueueKey(filePath: string): Promise<string> {
+async function getMutationQueueKey(filePath: string, scope?: string): Promise<string> {
+	if (scope) {
+		// Remote environment: never realpath on the host. Key by environment + lexical place
+		// with the target environment's path rules (symlink aliasing across spellings is not
+		// resolved remotely; the mutation itself still goes through the provider).
+		const api = inferPathApi(filePath);
+		const resolved = api.resolve(filePath);
+		return scope + "|" + (api === inferPathApi("C:\\") ? resolved.toLowerCase() : resolved);
+	}
 	const resolvedPath = resolve(filePath);
 	try {
 		return getPathComparisonKey(await realpath(resolvedPath));
@@ -32,9 +40,10 @@ async function getMutationQueueKey(filePath: string): Promise<string> {
 /**
  * Serialize file mutation operations targeting the same file.
  * Operations for different files still run in parallel.
+ * `scope` (environment id) keys remote files without touching the host filesystem.
  */
-export async function withFileMutationQueue<T>(filePath: string, fn: () => Promise<T>): Promise<T> {
-	return withFileMutationQueues([filePath], fn);
+export async function withFileMutationQueue<T>(filePath: string, fn: () => Promise<T>, scope?: string): Promise<T> {
+	return withFileMutationQueues([filePath], fn, scope);
 }
 
 /**
@@ -44,15 +53,15 @@ export async function withFileMutationQueue<T>(filePath: string, fn: () => Promi
  * lexical place, so it never fails the mutation: the lookup reports what is wrong with the place it picks. Operations
  * whose files share none of these still run in parallel.
  */
-export async function withFileMutationQueues<T>(filePaths: readonly string[], fn: () => Promise<T>): Promise<T> {
+export async function withFileMutationQueues<T>(filePaths: readonly string[], fn: () => Promise<T>, scope?: string): Promise<T> {
 	const registration = registrationQueue.then(async () => {
 		const [written, ...others] = filePaths;
 		const keys = [
 			...new Set(
 				await Promise.all([
-					getMutationQueueKey(written),
+					getMutationQueueKey(written, scope),
 					...others.map((filePath) =>
-						getMutationQueueKey(filePath).catch(() => getPathComparisonKey(resolve(filePath))),
+						getMutationQueueKey(filePath, scope).catch(() => scope ? scope + "|" + filePath : getPathComparisonKey(resolve(filePath))),
 					),
 				]),
 			),

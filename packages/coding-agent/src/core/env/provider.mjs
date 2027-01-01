@@ -49,6 +49,7 @@ export function pathRules(osName) {
     resolve: (...parts) => impl.resolve(...parts),
     dirname: (p) => impl.dirname(p),
     basename: (p) => impl.basename(p),
+    extname: (p) => impl.extname(p),
     normalize: (p) => impl.normalize(p),
     relative: (a, b) => impl.relative(a, b),
     // 越界检查：target 必须位于 root 内（按目标环境语义规范化后比较）

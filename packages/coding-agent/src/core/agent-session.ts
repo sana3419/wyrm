@@ -245,6 +245,9 @@ export class AgentSession {
         }
         this._excludedTools = config.excludedToolNames ? createToolNameMatcher(config.excludedToolNames) : undefined;
         this._baseToolsOverride = config.baseToolsOverride;
+        // 多运行环境：远端会话注入环境 operations 与真实环境上下文；本机缺省走内置本机实现。
+        this._toolsOptions = config.toolsOptions;
+        this._environmentContext = config.environmentContext;
         this._sessionStartEvent = config.sessionStartEvent ?? { type: "session_start", reason: "startup" };
         // Always subscribe to agent events for internal handling
         // (session persistence, extensions, auto-compaction, retry logic)
@@ -1459,7 +1462,10 @@ export class AgentSession {
             contextFiles: loadedContextFiles,
             customPrompt: loaderSystemPrompt,
             appendSystemPrompt,
-            sections: this._outputStyle ? { output_style: '输出风格（不覆盖工具、权限、计划与品牌约束）：' + this._outputStyle } : {},
+            sections: {
+                ...(this._outputStyle ? { output_style: '输出风格（不覆盖工具、权限、计划与品牌约束）：' + this._outputStyle } : {}),
+                ...(this._environmentContext ? { environment: this._environmentContext } : {}),
+            },
             selectedTools: validToolNames,
             hiddenTools: [...this._hiddenDeclarations],
             model: this._promptModel(),
@@ -3195,8 +3201,14 @@ export class AgentSession {
                 createToolDefinitionFromAgentTool(tool),
             ]))
             : createAllToolDefinitions(this._cwd, {
-                read: { autoResizeImages },
-                bash: { commandPrefix: shellCommandPrefix, shellPath },
+                read: { autoResizeImages, ...(this._toolsOptions?.read ?? {}) },
+                bash: { commandPrefix: shellCommandPrefix, shellPath, ...(this._toolsOptions?.bash ?? {}) },
+                ...(this._toolsOptions?.powershell ? { powershell: this._toolsOptions.powershell } : {}),
+                ...(this._toolsOptions?.write ? { write: this._toolsOptions.write } : {}),
+                ...(this._toolsOptions?.edit ? { edit: this._toolsOptions.edit } : {}),
+                ...(this._toolsOptions?.grep ? { grep: this._toolsOptions.grep } : {}),
+                ...(this._toolsOptions?.find ? { find: this._toolsOptions.find } : {}),
+                ...(this._toolsOptions?.ls ? { ls: this._toolsOptions.ls } : {}),
             });
         this._baseToolDefinitions = new Map(Object.entries(baseToolDefinitions).map(([name, tool]) => [name, tool]));
         for (const tool of this.runtime.tools)

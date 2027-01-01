@@ -203,6 +203,8 @@ export class AgentRuntime {
                 return { text: child.log, usage: child.usage, id: child.id };
             },
             authorize: (name, input, sig) => this.authorize(name, input, sig),
+            // 工作流文件节点经会话所属环境读取；本机缺省走内置 scan。
+            provider: this.options.provider,
         };
     }
     async run(id, params = {}, signal) {
@@ -218,6 +220,7 @@ export class AgentRuntime {
         }
         stop.throwIfAborted();
         const run = this.workflows.begin(id, this.options.cwd, structuredClone(params), template);
+        run.environmentId = this.options.environmentId || 'local';
         this.running++;
         try {
             this.emit('workflow_started', run);

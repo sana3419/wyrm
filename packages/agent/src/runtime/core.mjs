@@ -306,7 +306,13 @@ export function workflowStore(home, registry = { nodes: new Map() }) {
     const { snapshot } = history(run.id)
     const values = resumeValues ?? new Map()
     const handlers = {
-      files: () => scan(run.cwd).filter((x) => x.includes(run.params.filter || '')),
+      files: async () => {
+        if (host.provider) {
+          const r = await host.provider.fs.search(run.cwd, { glob: '*', type: 'file', maxResults: 1500 })
+          return r.matches.map((m) => host.provider.paths.relative(run.cwd, m.path)).filter((x) => x.includes(run.params.filter || ''))
+        }
+        return scan(run.cwd).filter((x) => x.includes(run.params.filter || ''))
+      },
       stats: (inputs) => stats(inputs.flat()),
       report: (inputs, n) =>
         '# ' +

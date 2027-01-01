@@ -339,6 +339,9 @@ export async function createAgentSession(options = {}) {
                     : writable ? [...readTools, "write", "edit", "bash"] : readTools,
                 business: info.web ? registry(agentDir) : false,
                 sessionManager: SessionManager.inMemory(cwd),
+                // 子 Agent 继承父会话的运行环境（operations 与环境上下文），不回落本机。
+                toolsOptions: options.toolsOptions,
+                environmentContext: options.environmentContext,
                 runtimeOptions: {
                     workflows: runtime.workflows,
                     scheduler: runtime.scheduler,
@@ -428,6 +431,8 @@ export async function createAgentSession(options = {}) {
         excludedToolNames,
         extensionRunnerRef,
         sessionStartEvent: options.sessionStartEvent,
+        toolsOptions: options.toolsOptions,
+        environmentContext: options.environmentContext,
     });
     const extensionsResult = resourceLoader.getExtensions();
     return {

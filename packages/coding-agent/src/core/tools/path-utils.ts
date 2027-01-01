@@ -16,12 +16,21 @@ export function expandPath(filePath: string): string {
 	return normalizePath(filePath);
 }
 
+/** Per-session target-environment path context (remote home for `~`; flavor is inferred from cwd). */
+export interface ToolPathContext {
+	/** Home directory of the target environment (remote sessions). */
+	home?: string;
+	/** Environment id; scopes the file mutation queue so same-named paths in different environments never share a lock. */
+	environmentId?: string;
+}
+
 /**
  * Resolve a path relative to the given cwd, as written: what `write` creates.
- * Handles ~ expansion and absolute paths.
+ * Handles ~ expansion and absolute paths. Path rules follow the target environment
+ * (inferred from cwd), never the host platform alone.
  */
-export function resolveToCwd(filePath: string, cwd: string): string {
-	return resolvePath(filePath, cwd);
+export function resolveToCwd(filePath: string, cwd: string, pathCtx?: ToolPathContext): string {
+	return resolvePath(filePath, cwd, pathCtx?.home ? { homeDir: pathCtx.home } : {});
 }
 
 /** One spelling of a path a tool was given, and where it places. */
@@ -39,10 +48,10 @@ export interface PathCandidate {
  * U+3000 or U+00A0 is found as written; a model that typed a plain space where the name has U+202F, or the reverse,
  * still finds the file.
  */
-export function readCandidates(filePath: string, cwd: string): PathCandidate[] {
+export function readCandidates(filePath: string, cwd: string, pathCtx?: ToolPathContext): PathCandidate[] {
 	const candidates = new Map<string, PathCandidate>();
 	for (const spelling of spellings(filePath)) {
-		const absolutePath = resolveToCwd(spelling, cwd);
+		const absolutePath = resolveToCwd(spelling, cwd, pathCtx);
 		if (!candidates.has(absolutePath)) candidates.set(absolutePath, { spelling, absolutePath });
 	}
 	return [...candidates.values()];

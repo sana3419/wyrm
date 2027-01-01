@@ -6,6 +6,8 @@ import path from 'node:path'
 import { branchPlan, readPlan, persistPlan, applyPlanUpdate, normalizePlanInput, PlanConflictError, save, load, check } from '@wyrm/agent-core/runtime'
 export { risk } from '@wyrm/agent-core/runtime'
 import { businessFactories } from '../business/registry.mjs'
+import { createEnvironmentOperations, environmentContextText } from '../env/env-operations.mjs'
+import { getEnvironment, LOCAL_ENV_ID } from '../env/environments.mjs'
 
 import { discoverProviderModels, providerAddress, providerKey, providerExtras, testProviderConnection, mergeModelCapabilities } from './provider-catalog.mjs'
 import * as sdk from '@wyrm/coding-agent'
@@ -393,7 +395,7 @@ export async function engine(home, workflows, registry) {
       measured: estimate.lastUsageIndex !== null,
       afterCompaction: estimate.lastUsageIndex === null && !!sdk.getLatestCompactionEntry(branch) }
   }
-  async function open(s, { changed, ask, config, scheduler, onEvent, hooks, turnMessage, mailbox, createBranch }, readonly = false) {
+  async function open(s, { changed, ask, config, scheduler, onEvent, hooks, turnMessage, mailbox, createBranch, environments }, readonly = false) {
     const cwd = s.cwd
     // 'web' keeps the session read-only but adds the open web research contract.
     const web = readonly === 'web'
@@ -402,6 +404,16 @@ export async function engine(home, workflows, registry) {
     const readTools = ['read', 'grep', 'find', 'ls', 'search_workflows', ...mailTools]
     const model = runtime.getModel(s.model.split('/')[0], s.model.split('/').slice(1).join('/'))
     check(model, '请选择已配置的模型')
+    // 多运行环境：远端会话的工具全部经 Environment Provider；连接失败抛错，绝不静默回退本机。
+    const envId = s.environmentId || LOCAL_ENV_ID
+    let toolsOptions, environmentContext
+    if (envId !== LOCAL_ENV_ID) {
+      check(environments, '运行环境管理器不可用')
+      const provider = await environments.getProvider(envId)
+      const envRecord = getEnvironment(home, envId)
+      toolsOptions = createEnvironmentOperations(provider, { owner: s.id })
+      environmentContext = environmentContextText(provider, envRecord?.name || envId)
+    }
     const settingsManager = SettingsManager.create(cwd, home, { projectTrusted: false })
     // Children (read-only or writable) are disposable: keep their transcripts in
     // memory so months of subagent runs do not accumulate orphan session files.
@@ -443,6 +455,8 @@ export async function engine(home, workflows, registry) {
       readOnly: ro,
       runtimeOptions: {
         workflows,
+        provider: envId !== LOCAL_ENV_ID ? await environments.getProvider(envId) : undefined,
+        environmentId: envId,
         policy: config,
         ask,
         scheduler,
@@ -461,6 +475,8 @@ export async function engine(home, workflows, registry) {
       sessionManager,
       settingsManager,
       resourceLoader: loader,
+      toolsOptions,
+      environmentContext,
       ...(ro ? { tools: web ? ['ext_web_search', 'ext_web_fetch', 'search_workflows', ...mailTools] : readTools }
         : collaboration.length ? { tools: collaboration.map(name => '+' + name) } : {}),
     })

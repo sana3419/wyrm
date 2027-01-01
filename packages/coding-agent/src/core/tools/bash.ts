@@ -272,6 +272,11 @@ export interface BashToolOptions {
 	exposeSessionEnvironment?: boolean;
 	/** Hook to adjust command, cwd, or env before execution */
 	spawnHook?: BashSpawnHook;
+	/** Where truncated full output is persisted/read. Default: host temp dir; remote sessions use the target environment. */
+	outputFiles?: {
+		createFileStream: (prefix: string, extension: string) => import("../../utils/output-files.ts").OutputFileStream;
+		readOutputFile: (path: string, maxBytes: number) => Promise<import("./output-accumulator.ts").FullOutput>;
+	};
 }
 
 export type BashRenderState = {
@@ -323,7 +328,7 @@ export function createShellToolDefinition(
 				exposeSessionEnvironment,
 				ctx,
 			);
-			const output = new OutputAccumulator({ tempFilePrefix: config.tempFilePrefix });
+			const output = new OutputAccumulator({ tempFilePrefix: config.tempFilePrefix, ...(options?.outputFiles ?? {}) });
 			let acceptingOutput = true;
 			let updateTimer: NodeJS.Timeout | undefined;
 			let updateDirty = false;

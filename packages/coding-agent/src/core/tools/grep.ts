@@ -5,7 +5,8 @@ import path from "path";
 import { type Static, Type } from "typebox";
 import { ensureTool } from "../../utils/tools-manager.ts";
 import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
-import { findExisting, isAbsence, localEntry, lookupFailure, readCandidates } from "./path-utils.ts";
+import { findExisting, isAbsence, localEntry, lookupFailure, readCandidates, type ToolPathContext } from "./path-utils.ts";
+import { inferPathApi } from "../../utils/paths.ts";
 import { grepRenderers } from "./renderers/grep.ts";
 import { type TypeBoxAgentTool, wrapToolDefinition } from "./tool-definition-wrapper.ts";
 import {
@@ -62,9 +63,25 @@ export interface GrepOperations {
 	 */
 	isDirectory: (absolutePath: string) => Promise<boolean> | boolean;
 	/**
+	 * Launch ripgrep with the tool's arguments in the target environment. When present, the tool streams
+	 * this process's JSON output instead of spawning a local rg — remote search keeps the exact same
+	 * parsing, truncation and limits. The returned object mirrors the child-process surface the tool uses.
+	 */
+	launch?: (args: string[], cwd: string | undefined) => GrepChildProcess;
+	/**
 	 * @deprecated Ignored. Context lines come directly from ripgrep. Override the tool's execute() for remote search.
 	 */
 	readFile?: (absolutePath: string) => Promise<string> | string;
+}
+
+/** The child-process surface grep's streaming parser needs (local spawn or a remote exec channel). */
+export interface GrepChildProcess {
+	stdout: import("node:stream").Readable;
+	stderr: import("node:stream").Readable;
+	killed: boolean;
+	kill(): void;
+	on(event: "error", cb: (error: Error) => void): void;
+	on(event: "close", cb: (code: number | null) => void): void;
 }
 
 const defaultGrepOperations: GrepOperations = {
@@ -81,6 +98,8 @@ function decodeRgText(data: { text?: string; bytes?: string } | undefined): stri
 export interface GrepToolOptions {
 	/** Custom operations for grep. Default: local filesystem plus ripgrep */
 	operations?: GrepOperations;
+	/** Target-environment path context (remote home / environment id). */
+	pathContext?: ToolPathContext;
 }
 
 export function createGrepToolDefinition(
@@ -138,19 +157,21 @@ export function createGrepToolDefinition(
 
 				(async () => {
 					try {
-						const rgPath = await ensureTool("rg");
-						if (!rgPath) {
-							settle(() => reject(new Error("ripgrep (rg) is not available and could not be downloaded")));
-							return;
+						const ops = customOps ?? defaultGrepOperations;
+						let rgPath: string | undefined;
+						if (!ops.launch) {
+							rgPath = await ensureTool("rg");
+							if (!rgPath) {
+								settle(() => reject(new Error("ripgrep (rg) is not available and could not be downloaded")));
+								return;
+							}
 						}
 
 						if (stoppedByAbort()) return;
-
-						const ops = customOps ?? defaultGrepOperations;
 						// Custom `isDirectory` rejects with ENOENT for a path that names nothing; the lookup keeps its
 						// answer. Locally the entry is found by lstat and then asked.
 						const lookup = await findExisting<boolean | "entry">(
-							readCandidates(searchDir || ".", ctx?.cwd || cwd),
+							readCandidates(searchDir || ".", ctx?.cwd || cwd, options?.pathContext),
 							customOps ? (candidate) => ops.isDirectory(candidate) : localEntry,
 							signal,
 						);
@@ -187,14 +208,15 @@ export function createGrepToolDefinition(
 						const contextValue =
 							context && context > 0 ? Math.min(Math.floor(context), Number.MAX_SAFE_INTEGER) : 0;
 						const effectiveLimit = Math.max(1, Math.floor(limit ?? DEFAULT_LIMIT));
+						const pathApi = inferPathApi(searchPath);
 						const formatPath = (filePath: string): string => {
 							if (isDirectory) {
-								const relative = path.relative(searchPath, path.resolve(searchPath, filePath));
+								const relative = pathApi.relative(searchPath, pathApi.resolve(searchPath, filePath));
 								if (relative && !relative.startsWith("..")) {
 									return relative.replace(/\\/g, "/");
 								}
 							}
-							return path.basename(filePath);
+							return pathApi.basename(filePath);
 						};
 
 						// --no-config: the tool contract (literal, glob, limit, ...) must not depend on
@@ -211,10 +233,12 @@ export function createGrepToolDefinition(
 						// searchPath (macOS /tmp) would no longer lie under the glob root.
 						args.push("--", pattern, isDirectory ? "." : searchPath);
 
-						const child = spawn(rgPath, args, {
-							cwd: isDirectory ? searchPath : undefined,
-							stdio: ["ignore", "pipe", "pipe"],
-						});
+						const child: GrepChildProcess = ops.launch
+							? ops.launch(args, isDirectory ? searchPath : undefined)
+							: spawn(rgPath!, args, {
+								cwd: isDirectory ? searchPath : undefined,
+								stdio: ["ignore", "pipe", "pipe"],
+							});
 						const rl = createInterface({ input: child.stdout });
 						let stderr = "";
 						let matchCount = 0;

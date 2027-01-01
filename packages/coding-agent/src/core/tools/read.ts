@@ -6,7 +6,7 @@ import { TextDecoder } from "util";
 import { processImage } from "../../utils/image-process.ts";
 import { detectSupportedImageMimeTypeFromFile } from "../../utils/mime.ts";
 import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
-import { findFile, readCandidates } from "./path-utils.ts";
+import { findFile, readCandidates, type ToolPathContext } from "./path-utils.ts";
 import { readRenderers } from "./renderers/read.ts";
 import { type TypeBoxAgentTool, wrapToolDefinition } from "./tool-definition-wrapper.ts";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, type TruncationResult, truncateHead } from "./truncate.ts";
@@ -102,6 +102,8 @@ export interface ReadToolOptions {
 	resizeOptions?: ModelImageResizeOptions;
 	/** Custom operations for file reading. Default: local filesystem */
 	operations?: ReadOperations;
+	/** Target-environment path context (remote home / environment id). */
+	pathContext?: ToolPathContext;
 }
 
 /** The image block and its note, or the text for text files and images that could not be processed. */
@@ -270,7 +272,7 @@ export function createReadToolDefinition(
 						try {
 							// Find the file and check it exists and is readable.
 							const lookup = await findFile(
-								readCandidates(path, ctx?.cwd || cwd),
+								readCandidates(path, ctx?.cwd || cwd, options?.pathContext),
 								(candidate) => ops.access(candidate),
 								options?.operations ? "custom" : "local",
 								signal,

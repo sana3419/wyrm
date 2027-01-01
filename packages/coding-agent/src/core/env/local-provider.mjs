@@ -77,7 +77,7 @@ export class LocalProvider {
           const type = st.isFile() ? "file" : st.isDirectory() ? "dir" : st.isSymbolicLink() ? "symlink" : "other";
           let symlinkTarget;
           if (st.isSymbolicLink()) { try { symlinkTarget = await fsp.readlink(p); } catch {} }
-          return { type, size: st.size, mode: st.mode, mtime: st.mtimeMs, symlinkTarget };
+          return { type, size: st.size, mode: st.mode, mtime: st.mtimeMs, nlink: st.nlink, symlinkTarget };
         } catch (e) { throw mapErr(e); }
       },
       async read(p, { offset = 0, length = MAX_READ_CHUNK } = {}) {
@@ -156,6 +156,7 @@ export class LocalProvider {
           else await fsp.rm(p, { recursive, force: false });
         } catch (e) { throw mapErr(e); }
       },
+      async chmod(p, mode) { try { await fsp.chmod(p, mode); } catch (e) { throw mapErr(e); } },
       async rename(src, dst) { try { await fsp.rename(src, dst); } catch (e) { throw mapErr(e); } },
       async copy(src, dst, { recursive = false } = {}) {
         try { await fsp.cp(src, dst, { recursive, errorOnExist: true, force: false }); }

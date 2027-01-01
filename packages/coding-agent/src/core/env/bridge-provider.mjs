@@ -85,6 +85,7 @@ export class BridgeProvider {
       list: (p, { showHidden = false } = {}) => call("fs.list", { path: p, showHidden }),
       mkdir: (p, { recursive = true } = {}) => call("fs.mkdir", { path: p, recursive }),
       remove: (p, { recursive = false } = {}) => call("fs.remove", { path: p, recursive }),
+      chmod: (p, mode) => call("fs.chmod", { path: p, mode }),
       rename: (src, dst) => call("fs.rename", { src, dst }),
       copy: (src, dst, { recursive = false } = {}) => call("fs.copy", { src, dst, recursive }),
       realpath: (p) => call("fs.realpath", { path: p }),

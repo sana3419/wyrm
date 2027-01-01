@@ -6,6 +6,10 @@ export interface OutputAccumulatorOptions {
 	maxLines?: number;
 	maxBytes?: number;
 	tempFilePrefix?: string;
+	/** Where the full output is persisted. Default: host temp dir. Remote sessions persist into the target environment. */
+	createFileStream?: (prefix: string, extension: string) => OutputFileStream;
+	/** Read a persisted full output back. Default: host filesystem. */
+	readOutputFile?: (path: string, maxBytes: number) => Promise<FullOutput>;
 }
 
 export interface OutputSnapshot {
@@ -37,6 +41,8 @@ export class OutputAccumulator {
 	private readonly maxBytes: number;
 	private readonly maxRollingBytes: number;
 	private readonly tempFilePrefix: string;
+	private readonly createFileStream: (prefix: string, extension: string) => OutputFileStream;
+	private readonly readOutputFile?: (path: string, maxBytes: number) => Promise<FullOutput>;
 	private readonly decoder = new TextDecoder();
 
 	private rawChunks: Buffer[] = [];
@@ -58,6 +64,8 @@ export class OutputAccumulator {
 		this.maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;
 		this.maxRollingBytes = Math.max(this.maxBytes * 2, 1);
 		this.tempFilePrefix = options.tempFilePrefix ?? "pi-output";
+		this.createFileStream = options.createFileStream ?? createOutputFileStream;
+		this.readOutputFile = options.readOutputFile;
 	}
 
 	append(data: Buffer): void {
@@ -131,6 +139,9 @@ export class OutputAccumulator {
 		}
 		if (fullOutputFile.kind === "failed") {
 			return this.readRetainedOutput(maxBytes);
+		}
+		if (this.readOutputFile) {
+			return this.readOutputFile(fullOutputFile.path, maxBytes);
 		}
 		const file = await open(fullOutputFile.path, "r");
 		try {
@@ -254,7 +265,7 @@ export class OutputAccumulator {
 		if (this.tempFile) {
 			return this.tempFile;
 		}
-		const tempFile = createOutputFileStream(this.tempFilePrefix, ".log");
+		const tempFile = this.createFileStream(this.tempFilePrefix, ".log");
 		this.tempFile = tempFile;
 		for (const chunk of this.rawChunks) {
 			tempFile.write(chunk);

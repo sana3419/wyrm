@@ -1,10 +1,10 @@
 import { mkdir as fsMkdir } from "fs/promises";
-import { dirname } from "path";
+import { inferPathApi } from "../../utils/paths.ts";
 import { type Static, Type } from "typebox";
 import { recordedWrite } from "./file-history.mjs";
 import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
 import { withFileMutationQueue } from "./file-mutation-queue.ts";
-import { resolveToCwd } from "./path-utils.ts";
+import { resolveToCwd, type ToolPathContext } from "./path-utils.ts";
 import { writeRenderers } from "./renderers/write.ts";
 import { type TypeBoxAgentTool, wrapToolDefinition } from "./tool-definition-wrapper.ts";
 
@@ -40,6 +40,8 @@ const defaultWriteOperations: WriteOperations = {
 export interface WriteToolOptions {
 	/** Custom operations for file writing. Default: local filesystem */
 	operations?: WriteOperations;
+	/** Target-environment path context (remote home / environment id). */
+	pathContext?: ToolPathContext;
 }
 
 export function createWriteToolDefinition(
@@ -63,8 +65,8 @@ export function createWriteToolDefinition(
 			_onUpdate?,
 			ctx?: ExtensionContext,
 		) {
-			const absolutePath = resolveToCwd(path, ctx?.cwd || cwd);
-			const dir = dirname(absolutePath);
+			const absolutePath = resolveToCwd(path, ctx?.cwd || cwd, options?.pathContext);
+			const dir = inferPathApi(absolutePath).dirname(absolutePath);
 			return withFileMutationQueue(absolutePath, async () => {
 				// Do not reject from an abort event listener here: that would release the
 				// mutation queue while an in-flight filesystem operation may still finish.
@@ -87,7 +89,7 @@ export function createWriteToolDefinition(
 					content: [{ type: "text", text: `Successfully wrote to ${path}` }],
 					details: undefined,
 				};
-			});
+			}, options?.pathContext?.environmentId);
 		},
 		...writeRenderers,
 	};

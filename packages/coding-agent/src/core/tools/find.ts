@@ -5,7 +5,7 @@ import path from "path";
 import { type Static, Type } from "typebox";
 import { ensureTool } from "../../utils/tools-manager.ts";
 import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
-import { existing, findExisting, localEntry, lookupFailure, pathExists, readCandidates } from "./path-utils.ts";
+import { existing, findExisting, localEntry, lookupFailure, pathExists, readCandidates, type ToolPathContext } from "./path-utils.ts";
 import { findRenderers } from "./renderers/find.ts";
 import { type TypeBoxAgentTool, wrapToolDefinition } from "./tool-definition-wrapper.ts";
 import { DEFAULT_MAX_BYTES, formatSize, type TruncationResult, truncateHead } from "./truncate.ts";
@@ -67,6 +67,8 @@ const defaultFindOperations: FindOperations = {
 export interface FindToolOptions {
 	/** Custom operations for find. Default: local filesystem plus fd */
 	operations?: FindOperations;
+	/** Target-environment path context (remote home / environment id). */
+	pathContext?: ToolPathContext;
 }
 
 export function createFindToolDefinition(
@@ -112,7 +114,7 @@ export function createFindToolDefinition(
 					try {
 						const ops = customOps ?? defaultFindOperations;
 						const lookup = await findExisting(
-							readCandidates(searchDir || ".", ctx?.cwd || cwd),
+							readCandidates(searchDir || ".", ctx?.cwd || cwd, options?.pathContext),
 							customOps ? existing((candidate) => ops.exists(candidate)) : localEntry,
 							signal,
 						);

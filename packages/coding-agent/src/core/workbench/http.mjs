@@ -37,6 +37,9 @@ import { withFileHistory, prepareRewind, releaseHistory, restoreFiles } from '..
 import { resolveSessionOptions, validateSessionPatch, permissionModes } from './session-options.mjs'
 import { probeMcp } from './mcp-probe.mjs'
 import { TerminalManager } from './terminal.mjs'
+import { EnvironmentManager } from '../env/bridge-manager.mjs'
+import { readEnvironments, getEnvironment, addEnvironment, updateEnvironment, removeEnvironment, touchEnvironment, LOCAL_ENV_ID } from '../env/environments.mjs'
+import { ensureWorkspace, recentWorkspaces, migrateLegacyProjects, workspaceKey, readWorkspaces } from '../env/workspaces.mjs'
 import { nextPlanApproval, structuralVersion } from '@wyrm/agent-core/runtime'
 import { registry } from '../business/registry.mjs'
 import { searchSettingsView, readSearchConfig, applySearchPatch, runWebSearch, runWebFetch } from '../business/websearch.mjs'
@@ -144,6 +147,24 @@ state.sections ||= []
 state.ui ||= { groupBy: 'workspace', sortBy: 'activity', showTime: false, showModel: false, showBranch: false, showStatus: true, showArchived: false, showEmpty: false }
 state.settings ||= { outputStyle: '', concurrency: 0, maxDepth: 3, autoTitle: true, defaultModel: '', defaultThinking: 'medium', notifications: { completion: true, approval: true, failure: true } }
 state.workspacePreferences ||= {}
+// 环境标识懒迁移：旧会话归属 local（当前 Host 即本机，语义正确，不会把 WSL 项目误判为 Windows 项目）。
+// 迁移前备份一次 workspace.json；可重复执行，不破坏原数据。
+if (sessions.some((x) => !x.environmentId) || Object.keys(state.workspacePreferences).some((k) => !k.includes('::'))) {
+  try {
+    const backupDir = path.join(home, 'backups', 'env-migration-' + Date.now())
+    fs.mkdirSync(backupDir, { recursive: true, mode: 0o700 })
+    if (fs.existsSync(file)) fs.copyFileSync(file, path.join(backupDir, 'workspace.json'))
+  } catch (e) { console.error('环境迁移备份失败:', e.message) }
+}
+for (const x of sessions) x.environmentId ??= LOCAL_ENV_ID
+for (const k of Object.keys(state.workspacePreferences)) {
+  if (!k.includes('::')) {
+    const nk = workspaceKey(LOCAL_ENV_ID, k)
+    state.workspacePreferences[nk] = { ...(state.workspacePreferences[nk] || {}), ...state.workspacePreferences[k] }
+    delete state.workspacePreferences[k]
+  }
+}
+migrateLegacyProjects(home, projects)
 store.setDefaultRetry(Number(state.settings.retry ?? 2))
 for (const s of sessions) {
   if (s.parent) s.rootId ??= conversationRoot(s, sessions)
@@ -300,6 +321,12 @@ function emitTerminals(sessionId) {
   emit('terminal_updated', sessionId, { terminals: terminalList() })
 }
 const terminals = new TerminalManager(emitTerminals)
+const environments = new EnvironmentManager(home, {
+  onState: () => emit('environments_updated', null, { environments: environments.views() }),
+})
+const envIdOf = (x) => x?.environmentId || LOCAL_ENV_ID
+async function providerFor(x) { return environments.getProvider(envIdOf(x)) }
+function envNameOf(id) { return getEnvironment(home, id || LOCAL_ENV_ID)?.name || '本机' }
 process.on('exit', () => terminals.closeAll())
 process.on('SIGTERM', () => {
   terminals.closeAll()
@@ -361,6 +388,8 @@ function snapshot() {
     catalog: { ...catalog, mcp: catalog.mcp.map((item) => ({ ...item, status: mcpStatus.get(item.name) || 'registered' })) },
     extensions: plugins.entries,
     hookSelection,
+    environments: environments.views(),
+    workspaces: readWorkspaces(home),
   }
 }
 const events = new EventBus()
@@ -538,12 +567,23 @@ function updatePlan(s, steps, expectedRevision) {
   }
   changed('plan_updated', s.id, result)
 }
-function gitOutput(cwd, args) {
-  return execFileSync('git', args, { cwd, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 }).trim()
+// Git 一律在代码仓库实际所在的环境执行（本机/远端同一逻辑）。
+async function gitOutput(provider, cwd, args) {
+  let stdout = '', stderr = ''
+  const r = await provider.exec.run({
+    argv: { file: 'git', args }, cwd, timeoutMs: 30000,
+    onOutput: (stream, text) => { if (stream === 'stderr') stderr += text; else stdout += text },
+  })
+  if (r.code !== 0) {
+    const e = Error((stderr || stdout || 'git 执行失败').trim().slice(0, 800))
+    e.stderr = stderr
+    throw e
+  }
+  return stdout.trim()
 }
-function gitRootOf(cwd) {
+async function gitRootOf(provider, cwd) {
   try {
-    return fs.realpathSync(gitOutput(cwd, ['rev-parse', '--show-toplevel']))
+    return await provider.fs.realpath(await gitOutput(provider, cwd, ['rev-parse', '--show-toplevel']))
   } catch {
     return null
   }
@@ -552,71 +592,79 @@ function gitRootOf(cwd) {
 // Git worktree, so compare resolved repository roots, not cwd strings. Any
 // session running or queued in this worktree blocks the mutation — including
 // the initiating session itself. Reads and views are never blocked.
-function assertGitIdle(cwd) {
-  const root = gitRootOf(cwd)
+async function assertGitIdle(provider, cwd, envId) {
+  const root = await gitRootOf(provider, cwd)
   if (!root) return
   for (const other of sessions) {
     if (!jobs.has(other.id) && !runQueue.get(other.id)?.length) continue
-    if (gitRootOf(jobs.get(other.id)?.cwd || other.cwd) === root)
+    if (envIdOf(other) !== (envId || LOCAL_ENV_ID)) continue
+    if ((await gitRootOf(provider, jobs.get(other.id)?.cwd || other.cwd)) === root)
       throw Error('同一 Git 工作目录中还有会话正在执行或排队任务，暂时不能切换分支或变更工作目录')
   }
 }
 const protectedBranches = () => state.settings.protectedBranches || ['main', 'master']
-function setupWorktree(s, requestedBranch) {
+async function setupWorktree(s, requestedBranch) {
   check(!s.worktree, '当前会话已关联独立工作目录，请先返回原目录处理。')
   check(!jobs.has(s.id) && !runQueue.get(s.id)?.length, '请等待当前任务和队列完成。')
-  assertGitIdle(s.cwd)
-  const root = fs.realpathSync(gitOutput(s.cwd, ['rev-parse', '--show-toplevel']))
-  const baseCommit = gitOutput(root, ['rev-parse', 'HEAD'])
+  const provider = await providerFor(s)
+  const paths = provider.paths
+  await assertGitIdle(provider, s.cwd, envIdOf(s))
+  const root = await provider.fs.realpath(await gitOutput(provider, s.cwd, ['rev-parse', '--show-toplevel']))
+  const baseCommit = await gitOutput(provider, root, ['rev-parse', 'HEAD'])
   const id = s.id.replace(/[^a-z0-9-]/gi, '').slice(0, 12)
   const branch = requestedBranch || (state.settings.branchPrefix || 'wyrm') + '/' + id
   check(/^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,80}$/.test(branch), '分支名无效')
   const worktreeRoot = state.settings.worktreeRoot || '.wyrm/worktrees'
-  check(!path.isAbsolute(worktreeRoot) && !worktreeRoot.split(/[\\/]/).includes('..'), 'Worktree 必须是仓库内的相对目录')
-  const dir = path.join(root, worktreeRoot, id)
-  check(!fs.existsSync(dir), '独立工作目录已存在')
-  fs.mkdirSync(path.dirname(dir), { recursive: true })
+  check(!paths.isAbsolute(worktreeRoot) && !worktreeRoot.split(/[\\/]/).includes('..'), 'Worktree 必须是仓库内的相对目录')
+  const dir = paths.join(root, worktreeRoot, id)
+  const exists = await provider.fs.stat(dir).then(() => true, () => false)
+  check(!exists, '独立工作目录已存在')
+  await provider.fs.mkdir(paths.dirname(dir), { recursive: true })
   try {
-    gitOutput(root, ['worktree', 'add', '-b', branch, dir, baseCommit])
+    await gitOutput(provider, root, ['worktree', 'add', '-b', branch, dir, baseCommit])
   } catch (e) {
     throw Error('创建 worktree 失败：' + String(e.stderr || e.message).slice(0, 500))
   }
   s.cwd = dir
-  s.worktree = { root, path: dir, branch, baseCommit, creatorSessionId: s.id, createdAt: Date.now() }
-  if (!projects.some((p) => p.cwd === dir)) projects.push({ name: path.basename(dir), cwd: dir, parentRoot: root, worktree: true })
+  s.worktree = { root, path: dir, branch, baseCommit, creatorSessionId: s.id, createdAt: Date.now(), environmentId: envIdOf(s) }
+  if (!projects.some((p) => p.cwd === dir && envIdOf(p) === envIdOf(s))) projects.push({ name: paths.basename(dir), cwd: dir, environmentId: envIdOf(s), parentRoot: root, worktree: true })
+  ensureWorkspace(home, envIdOf(s), dir, paths.basename(dir))
   return s.worktree
 }
-function cleanupWorktree(s, expectedPath) {
+async function cleanupWorktree(s, expectedPath) {
   const w = s.worktree
   check(w?.creatorSessionId === s.id, '只能清理当前会话创建的工作目录')
   check(expectedPath == null || expectedPath === w.path, '独立工作目录已经变化，请重新确认。')
   check(!jobs.has(s.id) && !runQueue.get(s.id)?.length, '请等待当前任务和队列完成。')
-  check(s.cwd === w.path && gitRootOf(w.path) === w.path && gitRootOf(w.root) === w.root && w.path !== w.root,
+  const provider = await providerFor(s)
+  const paths = provider.paths
+  const envId = envIdOf(s)
+  check(s.cwd === w.path && (await gitRootOf(provider, w.path)) === w.path && (await gitRootOf(provider, w.root)) === w.root && w.path !== w.root,
     '工作目录已变化，请先返回原独立工作目录再清理。')
-  check(gitOutput(w.path, ['branch', '--show-current']) === w.branch, '当前分支已变化，请切回创建工作目录时的分支再清理。')
-  const under = (cwd) => cwd === w.path || cwd.startsWith(w.path + path.sep)
-  check(!sessions.some((x) => x.id !== s.id && under(x.cwd)), '其他会话仍在使用该目录或其子目录')
-  check(!terminals.usesDirectory(under), '该目录中仍有终端在运行，请先关闭相关终端')
-  assertGitIdle(w.path)
-  check(!gitOutput(w.path, ['status', '--porcelain', '--untracked-files=normal', '--ignored']),
+  check((await gitOutput(provider, w.path, ['branch', '--show-current'])) === w.branch, '当前分支已变化，请切回创建工作目录时的分支再清理。')
+  const under = (cwd) => cwd === w.path || cwd.startsWith(w.path + paths.sep)
+  check(!sessions.some((x) => x.id !== s.id && envIdOf(x) === envId && under(x.cwd)), '其他会话仍在使用该目录或其子目录')
+  check(!(await terminals.usesDirectory(under)), '该目录中仍有终端在运行，请先关闭相关终端')
+  await assertGitIdle(provider, w.path, envId)
+  check(!(await gitOutput(provider, w.path, ['status', '--porcelain', '--untracked-files=normal', '--ignored'])),
     '工作目录有未提交或被忽略的本地文件，拒绝清理。')
-  gitOutput(w.root, ['worktree', 'remove', w.path])
+  await gitOutput(provider, w.root, ['worktree', 'remove', w.path])
   // Protected branches are never deleted by Wyrm; switching/viewing stays free.
   if (!protectedBranches().includes(w.branch)) {
     try {
-      gitOutput(w.root, ['branch', '-d', w.branch])
+      await gitOutput(provider, w.root, ['branch', '-d', w.branch])
     } catch {}
   }
   s.cwd = w.root
   delete s.worktree
   for (const other of sessions) {
-    if (other.worktree?.path !== w.path) continue
+    if (other.worktree?.path !== w.path || envIdOf(other) !== envId) continue
     delete other.worktree
     changed('session_updated', other.id, { worktree: null })
   }
   // Drop the stale worktree project entry when no session references it anymore.
-  if (!sessions.some((x) => under(x.cwd))) {
-    const i = projects.findIndex((p) => p.cwd === w.path)
+  if (!sessions.some((x) => envIdOf(x) === envId && under(x.cwd))) {
+    const i = projects.findIndex((p) => p.cwd === w.path && envIdOf(p) === envId)
     if (i >= 0) projects.splice(i, 1)
   }
   changed('session_updated', s.id, { cwd: s.cwd, worktree: null })
@@ -625,22 +673,25 @@ function cleanupWorktree(s, expectedPath) {
 function hasFullAccess(s) {
   return !!s.id && !s.parentAgent && resolveSessionOptions(s, config).mode === 'full'
 }
-function safeWorkspacePath(s, relative = '.') {
+async function safeWorkspacePath(s, relative = '.') {
+  const provider = await providerFor(s)
+  const paths = provider.paths
+  const homeDir = provider.info.home
   if (hasFullAccess(s)) {
     const name = String(relative || '.')
-    return fs.realpathSync(name === '~' || name.startsWith('~/')
-      ? path.resolve(os.homedir(), name.slice(2)) : path.resolve(s.cwd, name))
+    return provider.fs.realpath(name === '~' || name.startsWith('~/')
+      ? paths.resolve(homeDir, name.slice(2)) : paths.resolve(s.cwd, name))
   }
-  check(!path.isAbsolute(String(relative)), '请使用工作区相对路径')
-  const root = fs.realpathSync(s.cwd)
-  const resolved = path.resolve(root, String(relative || '.'))
-  check(resolved === root || resolved.startsWith(root + path.sep), '路径越出工作区')
-  const target = fs.realpathSync(resolved)
-  check(target === root || target.startsWith(root + path.sep), '路径越出工作区')
+  check(!paths.isAbsolute(String(relative)), '请使用工作区相对路径')
+  const root = await provider.fs.realpath(s.cwd)
+  const resolved = paths.resolve(root, String(relative || '.'))
+  check(paths.within(root, resolved), '路径越出工作区')
+  const target = await provider.fs.realpath(resolved)
+  check(paths.within(root, target), '路径越出工作区')
   return target
 }
-function mimeFor(file) {
-  const base = path.basename(file).toLowerCase()
+function mimeFor(file, paths = path) {
+  const base = paths.basename(file).toLowerCase()
   const byName = {
     dockerfile: 'text/x-dockerfile', makefile: 'text/x-makefile', 'cmakelists.txt': 'text/plain',
     '.gitignore': 'text/plain', '.gitattributes': 'text/plain', '.editorconfig': 'text/plain',
@@ -648,7 +699,7 @@ function mimeFor(file) {
     '.prettierrc': 'application/json', '.eslintrc': 'application/json', license: 'text/plain',
   }
   if (byName[base]) return byName[base]
-  const ext = path.extname(file).toLowerCase()
+  const ext = paths.extname(file).toLowerCase()
   return (
     {
       '.md': 'text/markdown', '.markdown': 'text/markdown', '.txt': 'text/plain', '.log': 'text/plain',
@@ -833,9 +884,10 @@ function bindings(s, job) {
     },
     ask: (e, signal) => (job.controller.signal.aborted ? false : ask(s, e, signal)),
     onEvent: (e) => projectEvent(s, job, e),
+    environments,
   }
 }
-function localRuntime(s, job, cwdOverride) {
+function localRuntime(s, job, cwdOverride, provider) {
   const cwd = cwdOverride || s.cwd
   const manager =
     s.file && fs.existsSync(s.file)
@@ -862,6 +914,8 @@ function localRuntime(s, job, cwdOverride) {
     workflows: store,
     nodes: plugins.nodes,
     hooks: hooksConfig,
+    provider,
+    environmentId: envIdOf(s),
     // Workflow nodes spawn real model-backed subagents through ctx; offline
     // sessions keep the built-in scan fallback. The executor mirrors the SDK
     // child path: info.permission is already the effective permission computed
@@ -874,6 +928,7 @@ function localRuntime(s, job, cwdOverride) {
           const childS = {
             id: info.id,
             cwd,
+            environmentId: envIdOf(s),
             model: s.model,
             parentAgent: s.id,
             plan: [],
@@ -921,7 +976,7 @@ async function run(s, input, delegated = false, reviewOptions = {}, woken = fals
       s.title = input.slice(0, 24)
     delete s.freshBranch
     turnMessage = message(s, input, 'user', turnId)
-    turnMessage.fileHistory = { cwd: s.cwd, files: [] }
+    turnMessage.fileHistory = { cwd: s.cwd, environmentId: envIdOf(s), files: [] }
     // Local commands may change a plan without ever opening an SDK session.
     // Model turns capture their checkpoint on the already-open manager.
     if (input.startsWith('/') || !s.model) turnMessage.checkpoint = turnCheckpoint(s)
@@ -930,17 +985,20 @@ async function run(s, input, delegated = false, reviewOptions = {}, woken = fals
     const cmd = delegated ? '' : input.split(/\s+/)[0],
       arg = input.slice(cmd.length).trim()
     if (cmd === '/scan' || cmd === '/ls') {
-      const files = scan(s.cwd)
-      const note = files.truncated ? '\n\n> ⚠ 已达 1500 文件扫描上限，结果为部分样本。' : ''
+      const provider = await providerFor(s)
+      const r = await provider.fs.search(s.cwd, { glob: '*', type: 'file', maxResults: 1500 })
+      const files = r.matches.map((x) => provider.paths.relative(s.cwd, x.path))
+      const note = r.truncated ? '\n\n> ⚠ 已达 1500 文件扫描上限，结果为部分样本。' : ''
       const summary = '找到 **' + files.length + '** 个文件。\n\n' + stats(files) + note
       const m = message(s, cmd === '/ls' ? files.join('\n') + note : summary)
       m.tools = [{ name: 'files', args: { cwd: s.cwd }, output: files.join('\n'), done: true }]
     } else if (cmd === '/read') {
-      const name = hasFullAccess(s) ? safeWorkspacePath(s, arg) : projectFile(s.cwd, arg)
-      check(fs.statSync(name).isFile(), '请选择普通文件')
-      const r = await createReadTool(s.cwd).execute(uid(), { path: name }, signal)
+      const provider = await providerFor(s)
+      const name = hasFullAccess(s) ? await safeWorkspacePath(s, arg) : provider.paths.resolve(s.cwd, arg)
+      check((await provider.fs.stat(name)).type === 'file', '请选择普通文件')
+      const r = await provider.fs.readText(name, { maxBytes: 512 * 1024 })
       const m = message(s, '已读取文件。', 'assistant', turnId)
-      m.artifact = { id: uid(), type: 'text/plain', content: extract(r), meta: { name: arg } }
+      m.artifact = { id: uid(), type: 'text/plain', content: r.text, meta: { name: arg } }
     } else if (cmd === '/plan') {
       updatePlan(
         s,
@@ -969,7 +1027,7 @@ async function run(s, input, delegated = false, reviewOptions = {}, woken = fals
       const runtime = job.agent?.runtime ?? (job.offline = localRuntime(s, job))
       // Manual subagent launches record their file writes into this turn's
       // history too, so rewind covers them exactly like model-driven turns.
-      await withFileHistory(home, turnMessage, () => runtime.review(arg || '检查工作区结构', undefined, signal, reviewOptions))
+      await withFileHistory(home, turnMessage, () => runtime.review(arg || '检查工作区结构', undefined, signal, reviewOptions), environments.peekProvider(envIdOf(s)))
       message(s, '「' + runtime.children.at(-1).name + '」已完成，可在会话消息或右栏查看结果。', 'assistant', turnId)
     } else {
       check(s.model, '尚未连接模型。请在设置中添加模型，或输入 /scan 检查项目、/read 文件名 查看文件。')
@@ -1038,7 +1096,7 @@ async function run(s, input, delegated = false, reviewOptions = {}, woken = fals
         }
       })
       await withFileHistory(home, turnMessage, () => agent.prompt(delegated
-        ? '主对话委派给本分支的任务（完成后通过 send_message 向所属主对话汇报）：\n' + input : input))
+        ? '主对话委派给本分支的任务（完成后通过 send_message 向所属主对话汇报）：\n' + input : input), environments.peekProvider(envIdOf(s)))
       if (resolveSessionOptions(s, config).mode === 'plan' && agent.runtime.planApproval?.state === 'approved')
         agent.runtime.closePlan()
     }
@@ -1086,7 +1144,7 @@ async function startRun(s, p) {
     const command = p.action === 'resume' ? '/resume ' + p.run : '/run ' + p.workflow
     const turn = message(s, command, 'user', job.turnId)
     turn.checkpoint = checkpoint
-    turn.fileHistory = { cwd: s.cwd, files: [] }
+    turn.fileHistory = { cwd: s.cwd, environmentId: envIdOf(s), files: [] }
     emitRunState('run_started', s, turnStart)
     return await execute(s, p, turn)
   } catch (error) {
@@ -1111,20 +1169,25 @@ function drainQueue(s) {
   if (!q.length) runQueue.delete(s.id)
   void startRun(s, next).catch((error) => console.error('队列工作流执行失败:', error.message))
 }
-function resumeDirectory(s, runId) {
+async function resumeDirectory(s, runId) {
   check(s.runs.some((r) => (r.id ?? r) === runId), '运行不存在')
   const prior = store.history(runId)
-  check(prior?.id === runId && prior.cwd && fs.statSync(prior.cwd).isDirectory(), '原工作目录不存在，无法续跑。')
+  check(prior?.id === runId && prior.cwd, '运行记录缺少工作目录，无法续跑。')
+  check((prior.environmentId || 'local') === envIdOf(s), '该运行属于其他运行环境，请在原环境会话中续跑。')
+  const provider = await providerFor(s)
+  const st = await provider.fs.stat(prior.cwd).catch(() => null)
+  check(st?.type === 'dir', '原工作目录不存在，无法续跑。')
   check(prior.status !== 'completed', '运行已完成，无需续跑。')
   return prior.cwd
 }
 async function execute(s, p, turn) {
   const job = jobs.get(s.id)
   const resume = p.action === 'resume'
-  job.cwd = resume ? resumeDirectory(s, p.run) : s.cwd
+  job.cwd = resume ? await resumeDirectory(s, p.run) : s.cwd
   job.workflowTurn = turn
   turn.fileHistory.cwd = job.cwd
-  const runtime = localRuntime(s, job, job.cwd)
+  const provider = await providerFor(s)
+  const runtime = localRuntime(s, job, job.cwd, provider)
   job.offline = runtime
   try {
     // Only writes using the SDK edit/write tools participate. A subprocess,
@@ -1132,7 +1195,7 @@ async function execute(s, p, turn) {
     const signal = job.controller.signal
     const result = await withFileHistory(home, turn, () => resume
       ? runtime.resume(p.run, signal)
-      : runtime.run(p.workflow, { ...p.params, filter: p.filter || '' }, signal))
+      : runtime.run(p.workflow, { ...p.params, filter: p.filter || '' }, signal), environments.peekProvider(envIdOf(s)))
     return result.id
   } finally {
     runtime.dispose()
@@ -1147,6 +1210,7 @@ const GLOBAL_ACTIONS = new Set([
   'git_branches', 'git_create_branch', 'provider_list', 'provider_save', 'provider_delete', 'provider_models', 'provider_test', 'provider_refresh_capabilities',
   'settings_update', 'workspace_settings', 'extension_toggle', 'backup_config', 'empty_trash',
   'search_settings', 'search_test', 'research_tools', 'create_and_run',
+  'environment_list', 'environment_save', 'environment_delete', 'environment_test', 'environment_reconnect', 'environment_redeploy', 'environment_clear_bridge', 'wsl_distros',
 ])
 // The capability contract the frontend checks against. Every name here must
 // have a case in action(); unknown names are rejected before any state change.
@@ -1157,6 +1221,7 @@ const SERVER_ACTIONS = new Set([
   'list_peers', 'send_message', 'mail_seen', 'rewind_preview', 'rewind', 'export_session', 'approve_plan', 'reject_plan', 'child_log',
   'session_settings', 'pin', 'archive', 'delete_session', 'trash_session', 'restore_session', 'purge_session', 'clear_session',
   'move_session', 'history', 'start_child', 'prompt', 'plan', 'rename', 'fork', 'edit_message', 'fork_at', 'model', 'run', 'resume',
+  'session_environment',
 ])
 function releaseSessionResources(s) {
   stop(s, { scope: 'session' })
@@ -1243,7 +1308,7 @@ function createConversationBranch(source, mode = 'full', title) {
   if (title != null) check(typeof title === 'string' && title.trim() && title.trim().length <= 100, '分支标题需为 1 至 100 个字符')
   const branch = mode === 'blank'
     ? fork({ ...blank(source.cwd), id: source.id, rootId: conversationRoot(source, sessions),
-        model: source.model, preferences: source.preferences, worktree: source.worktree })
+        model: source.model, preferences: source.preferences, worktree: source.worktree, environmentId: envIdOf(source) })
     : fork(source)
   branch.branchMode = mode
   branch.failed = branch.stopped = false
@@ -1289,7 +1354,7 @@ function resetBranchApproval(branch) {
 }
 // Keep the old projection and SDK leaf until the replacement succeeds.
 // pendingEdits is persisted privately and excluded from SSE snapshots.
-function beginEdit(s, index) {
+async function beginEdit(s, index) {
   const edit = {
     index, leaf: turnCheckpoint(s).leaf, file: s.file, messages: s.messages.slice(index),
     cards: structuredClone(s.messages.slice(0, index).filter((m) => m.role === 'plan')),
@@ -1300,7 +1365,7 @@ function beginEdit(s, index) {
   state.pendingEdits[s.id] = edit
   try {
     flushState(true)
-    rewind(s, { messageId: s.messages[index].id, mode: 'conversation' }, true)
+    await rewind(s, { messageId: s.messages[index].id, mode: 'conversation' }, true)
     return edit
   } catch (error) {
     delete state.pendingEdits[s.id]
@@ -1354,7 +1419,7 @@ function finishEdit(s, edit, aborted) {
   delete state.pendingEdits[s.id]
   changed('session_rewound', s.id)
 }
-function rewind(s, p, editing = false) {
+async function rewind(s, p, editing = false) {
   check(!jobs.has(s.id) && !runQueue.get(s.id)?.length, '请先等待本轮和排队任务结束')
   const index = s.messages.findIndex((m) => m.role === 'user' && !m.steering && m.id === p.messageId)
   check(index >= 0, '原消息已不存在')
@@ -1363,8 +1428,8 @@ function rewind(s, p, editing = false) {
   let prepared
   if (preview || p.mode !== 'conversation') {
     try {
-      check(!sessions.some((other) => other.cwd === s.cwd && jobs.has(other.id)), '同一目录还有任务在运行，暂时不能恢复文件。')
-      prepared = prepareRewind(home, s, index)
+      check(!sessions.some((other) => other.cwd === s.cwd && envIdOf(other) === envIdOf(s) && jobs.has(other.id)), '同一目录还有任务在运行，暂时不能恢复文件。')
+      prepared = await prepareRewind(home, s, index, environments.peekProvider(envIdOf(s)))
     } catch (error) {
       if (preview) return { files: [], reason: error.message }
       throw error
@@ -1383,7 +1448,7 @@ function rewind(s, p, editing = false) {
       point.revision = readPlan(point.manager).revision
     } else persistPlanApproval(point.manager, null)
   }
-  if (prepared) restoreFiles(home, prepared, p, commit)
+  if (prepared) await restoreFiles(home, prepared, p, commit, environments.peekProvider(envIdOf(s)))
   else commit()
   if (point) {
     const removed = s.messages.splice(index)
@@ -1448,38 +1513,46 @@ async function action(p) {
   }
   switch (p.action) {
     case 'git_branches': {
-      const cwd = fs.realpathSync(p.cwd || s.cwd)
+      const envId = p.environmentId || envIdOf(real)
+      const provider = await environments.getProvider(envId)
+      const cwd = await provider.fs.realpath(p.cwd || s.cwd)
       let current = '', local = [], root = ''
       try {
-        root = gitOutput(cwd, ['rev-parse', '--show-toplevel'])
-        current = gitOutput(cwd, ['branch', '--show-current'])
-        local = gitOutput(cwd, ['for-each-ref', '--format=%(refname:short)', 'refs/heads']).split('\n').filter(Boolean)
+        root = await gitOutput(provider, cwd, ['rev-parse', '--show-toplevel'])
+        current = await gitOutput(provider, cwd, ['branch', '--show-current'])
+        local = (await gitOutput(provider, cwd, ['for-each-ref', '--format=%(refname:short)', 'refs/heads'])).split('\n').filter(Boolean)
       } catch {}
-      return { current, local, root }
+      return { current, local, root, environmentId: envId }
     }
     case 'git_create_branch': {
-      const cwd = fs.realpathSync(p.cwd || s.cwd)
+      const envId = p.environmentId || envIdOf(real)
+      const provider = await environments.getProvider(envId)
+      const cwd = await provider.fs.realpath(p.cwd || s.cwd)
       const name = String(p.name || '').trim()
       check(/^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,80}$/.test(name), '分支名无效')
-      assertGitIdle(cwd)
-      gitOutput(cwd, ['checkout', '-b', name])
+      await assertGitIdle(provider, cwd, envId)
+      await gitOutput(provider, cwd, ['checkout', '-b', name])
       return { current: name }
     }
     case 'git_checkout': {
       check(real && !jobs.has(real.id), '运行中的会话不能切换分支')
       const name = String(p.name || '').trim()
       check(/^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,80}$/.test(name), '分支名无效')
-      assertGitIdle(real.cwd)
-      gitOutput(real.cwd, ['checkout', name])
+      const provider = await providerFor(real)
+      await assertGitIdle(provider, real.cwd, envIdOf(real))
+      await gitOutput(provider, real.cwd, ['checkout', name])
       changed('session_updated', real.id, { cwd: real.cwd })
       return { current: name }
     }
     case 'session_cwd': {
       check(real && !jobs.has(real.id) && !runQueue.get(real.id)?.length, '运行中或有排队任务的会话不能切换工作目录')
-      const cwd = fs.realpathSync(p.cwd)
-      check(fs.statSync(cwd).isDirectory(), '工作目录不存在')
+      const provider = await providerFor(real)
+      const cwd = await provider.fs.realpath(p.cwd)
+      check((await provider.fs.stat(cwd)).type === 'dir', '工作目录不存在')
       real.cwd = cwd
-      if (!projects.some((x) => x.cwd === cwd)) projects.push({ name: path.basename(cwd), cwd })
+      const envId = envIdOf(real)
+      if (!projects.some((x) => x.cwd === cwd && envIdOf(x) === envId)) projects.push({ name: provider.paths.basename(cwd), cwd, environmentId: envId })
+      ensureWorkspace(home, envId, cwd, provider.paths.basename(cwd))
       changed('session_updated', real.id, { cwd })
       return { cwd }
     }
@@ -1557,22 +1630,28 @@ async function action(p) {
         const existing = sessions.find((x) => x.draftId === p.draftId && !x.deletedAt)
         if (existing) return { id: existing.id, duplicated: true }
       }
-      if (p.cwd === scratchCwd) fs.mkdirSync(scratchCwd, { recursive: true })
-      const cwd = fs.realpathSync(p.cwd || projects[0]?.cwd || process.cwd())
-      check(fs.statSync(cwd).isDirectory(), '工作目录不存在')
+      const envId = p.environmentId || LOCAL_ENV_ID
+      if (!getEnvironment(home, envId)) throw Error('运行环境不存在，请重新选择')
+      const provider = await environments.getProvider(envId)
+      if (p.cwd === scratchCwd && envId === LOCAL_ENV_ID) fs.mkdirSync(scratchCwd, { recursive: true })
+      const cwd = await provider.fs.realpath(p.cwd || projects.find((x) => envIdOf(x) === envId)?.cwd || provider.info.home)
+      check((await provider.fs.stat(cwd)).type === 'dir', '工作目录不存在')
       const item = blank(cwd)
+      item.environmentId = envId
       item.draftId = p.draftId || uid()
       item.model = p.model || state.settings.defaultModel || ''
-      item.preferences = { ...(state.workspacePreferences[cwd] || {}), ...structuredClone(p.preferences || {}) }
+      item.preferences = { ...(state.workspacePreferences[workspaceKey(envId, cwd)] || {}), ...structuredClone(p.preferences || {}) }
       if (item.preferences.permissionMode != null) check(permissionModes.includes(item.preferences.permissionMode), '权限模式无效')
       normalizeEffort(item)
-      if (p.independent) setupWorktree(item, p.branch)
+      if (p.independent) await setupWorktree(item, p.branch)
       else if (p.branch) {
         check(/^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,80}$/.test(p.branch), '分支名无效')
-        assertGitIdle(cwd)
-        gitOutput(cwd, p.createBranch ? ['switch', '-c', p.branch] : ['switch', '--no-guess', p.branch])
+        await assertGitIdle(provider, cwd, envId)
+        await gitOutput(provider, cwd, p.createBranch ? ['switch', '-c', p.branch] : ['switch', '--no-guess', p.branch])
       }
-      if (!projects.some((x) => x.cwd === item.cwd)) projects.push({ name: item.cwd === scratchCwd ? '临时工作区' : path.basename(item.cwd), cwd: item.cwd, ...(item.worktree ? { parentRoot: item.worktree.root, worktree: true } : {}) })
+      if (!projects.some((x) => x.cwd === item.cwd && envIdOf(x) === envId)) projects.push({ name: item.cwd === scratchCwd ? '临时工作区' : provider.paths.basename(item.cwd), cwd: item.cwd, environmentId: envId, ...(item.worktree ? { parentRoot: item.worktree.root, worktree: true } : {}) })
+      ensureWorkspace(home, envId, item.cwd)
+      touchEnvironment(home, envId)
       sessions.unshift(item)
       changed('session_created', item.id)
       if (workflow) {
@@ -1582,52 +1661,127 @@ async function action(p) {
       return { id: item.id }
     }
     case 'new': {
+      const envId = p.environmentId || envIdOf(real)
       const cwd = p.cwd || s.cwd
-      check(projects.some((x) => x.cwd === cwd))
+      check(projects.some((x) => x.cwd === cwd && envIdOf(x) === envId), '请先选择该运行环境中的工作文件夹')
       const item = blank(cwd)
+      item.environmentId = envId
       item.model = s.model
-      if (p.independent) setupWorktree(item, p.branch)
+      if (p.independent) await setupWorktree(item, p.branch)
+      ensureWorkspace(home, envId, cwd)
       return add(item)
     }
     case 'create_worktree':
-      setupWorktree(s, p.branch)
+      await setupWorktree(s, p.branch)
       changed('session_updated', s.id, { cwd: s.cwd, worktree: s.worktree })
       return s.worktree
     case 'cleanup_worktree':
-      return cleanupWorktree(s, p.expectedPath)
+      return await cleanupWorktree(s, p.expectedPath)
     case 'folder_list': {
-      const raw = String(p.path || '~').replace(/^~(?=\/|$)/, os.homedir())
-      check(path.isAbsolute(raw), '请填写绝对路径')
-      const cwd = await fs.promises.realpath(raw)
+      const envId = p.environmentId || envIdOf(real)
+      const provider = await environments.getProvider(envId)
+      const paths = provider.paths
+      const raw = String(p.path || '~').replace(/^~(?=\/|$)/, provider.info.home)
+      check(paths.isAbsolute(raw), '请填写绝对路径')
+      const cwd = await provider.fs.realpath(raw)
       const query = String(p.query || '').trim().toLowerCase()
       const dirs = [], queue = ['']
       let truncated = false
-      // Search beneath the folder the user actually opened. Do not follow
-      // links or walk a whole volume for each keystroke.
+      // Search beneath the folder the user actually opened, in the selected environment.
       for (let i = 0; i < queue.length; i++) {
         if (i >= 1500 || dirs.length >= 150) { truncated = true; break }
         const relative = queue[i]
         let entries
-        try { entries = await fs.promises.readdir(path.join(cwd, relative), { withFileTypes: true }) }
+        try { entries = (await provider.fs.list(paths.join(cwd, relative), { showHidden: true })).entries }
         catch (e) { if (!relative) throw e; continue }
         for (const entry of entries) {
-          if (!entry.isDirectory() || (!p.hidden && entry.name.startsWith('.'))) continue
-          const dir = path.join(relative, entry.name)
+          if (entry.type !== 'dir' || (!p.hidden && entry.name.startsWith('.'))) continue
+          const dir = relative ? paths.join(relative, entry.name) : entry.name
           if (!query || entry.name.toLowerCase().includes(query)) dirs.push(dir)
           if (query && dirs.length >= 150) { truncated = true; break }
           if (query && !['node_modules', '.git', 'vendor', '.cache'].includes(entry.name)) queue.push(dir)
         }
       }
       dirs.sort((a, b) => a.localeCompare(b, 'zh-CN', { numeric: true }))
-      return { cwd, parent: path.dirname(cwd) === cwd ? null : path.dirname(cwd), dirs, truncated }
+      return { cwd, parent: paths.dirname(cwd) === cwd ? null : paths.dirname(cwd), dirs, truncated, environmentId: envId, home: provider.info.home }
     }
     case 'project': {
-      const cwd = fs.realpathSync(path.resolve(p.path.replace(/^~(?=\/|$)/, os.homedir())))
-      check(fs.statSync(cwd).isDirectory(), '请输入本地目录')
-      if (!projects.some((x) => x.cwd === cwd)) projects.push({ name: path.basename(cwd) || cwd, cwd })
+      const envId = p.environmentId || LOCAL_ENV_ID
+      const provider = await environments.getProvider(envId)
+      const cwd = await provider.fs.realpath(provider.paths.resolve(p.path.replace(/^~(?=\/|$)/, provider.info.home)))
+      check((await provider.fs.stat(cwd)).type === 'dir', '请输入该运行环境中存在的目录')
+      if (!projects.some((x) => x.cwd === cwd && envIdOf(x) === envId)) projects.push({ name: provider.paths.basename(cwd) || cwd, cwd, environmentId: envId })
+      ensureWorkspace(home, envId, cwd)
       if (p.setDefault) state.settings.defaultCwd = cwd
       changed('projects_updated')
-      return { cwd }
+      return { cwd, environmentId: envId }
+    }
+    case 'environment_list':
+      return { environments: environments.views(), hostPlatform: process.platform === 'win32' ? 'windows' : process.platform, wslAvailable: process.platform === 'win32' }
+    case 'environment_save': {
+      const input = { type: p.type, name: p.name, config: p.config || {}, defaultCwd: p.defaultCwd }
+      const env = p.id ? updateEnvironment(home, p.id, input) : addEnvironment(home, input)
+      emit('environments_updated', null, { environments: environments.views() })
+      return env
+    }
+    case 'environment_delete': {
+      // 删除环境配置 ≠ 删除会话：历史会话保留，离线仍可查看/搜索/管理。
+      const env = removeEnvironment(home, p.id)
+      environments.disconnect(p.id)
+      emit('environments_updated', null, { environments: environments.views() })
+      return { ok: true, id: env.id }
+    }
+    case 'environment_test': {
+      const provider = await environments.connect(p.id)
+      return { ok: true, info: provider.info, bridge: provider.status().bridge || null }
+    }
+    case 'environment_reconnect': {
+      const provider = await environments.reconnect(p.id)
+      return { ok: true, info: provider.info }
+    }
+    case 'environment_redeploy': {
+      const provider = await environments.redeploy(p.id)
+      return { ok: true, info: provider.info, bridge: provider.status().bridge || null }
+    }
+    case 'environment_clear_bridge':
+      return environments.clearBridge(p.id)
+    case 'wsl_distros':
+      return { distros: await environments.wslDistros() }
+    case 'session_environment': {
+      check(real, '会话不存在')
+      check(!jobs.has(real.id) && !runQueue.get(real.id)?.length, '运行中或有排队任务的会话不能切换运行环境')
+      const target = String(p.environmentId || '')
+      check(getEnvironment(home, target), '目标运行环境不存在')
+      check(!real.worktree, '已关联独立工作目录的会话请先清理 worktree 再切换环境')
+      const mode = ['current', 'branch', 'new'].includes(p.mode) ? p.mode : 'current'
+      const provider = await environments.getProvider(target)
+      const cwd = p.cwd ? await provider.fs.realpath(p.cwd) : real.cwd
+      const st = await provider.fs.stat(cwd).catch(() => null)
+      check(st?.type === 'dir', '目标环境中不存在该工作目录，请指定新目录')
+      ensureWorkspace(home, target, cwd)
+      touchEnvironment(home, target)
+      if (mode === 'new') {
+        const item = blank(cwd)
+        item.environmentId = target
+        item.model = real.model
+        return { id: add(item), mode }
+      }
+      if (mode === 'branch') {
+        const branch = createConversationBranch(real, 'full')
+        branch.environmentId = target
+        branch.cwd = cwd
+        message(branch, '──────── 运行环境已切换 ────────\n' + envNameOf(envIdOf(real)) + ' → ' + envNameOf(target) + '\n' + real.cwd + ' → ' + cwd, 'assistant')
+        changed('session_updated', branch.id, { environmentId: target, cwd })
+        return { id: branch.id, mode }
+      }
+      const fromName = envNameOf(envIdOf(real)), fromCwd = real.cwd
+      terminals.closeSession(real.id)
+      real.environmentId = target
+      real.cwd = cwd
+      message(real, '──────── 运行环境已切换 ────────\n' + fromName + ' → ' + envNameOf(target) + '\n' + fromCwd + ' → ' + cwd, 'assistant')
+      if (!projects.some((x) => x.cwd === cwd && envIdOf(x) === target)) projects.push({ name: provider.paths.basename(cwd), cwd, environmentId: target })
+      changed('session_updated', real.id, { environmentId: target, cwd })
+      return { id: real.id, mode }
     }
     case 'stop':
       stop(s, p)
@@ -1704,13 +1858,14 @@ async function action(p) {
       return backend.contextUsage(s, jobs.get(s.id)?.agent?.sessionManager)
     case 'terminal_open': {
       check(!p.expectedCwd || p.expectedCwd === s.cwd, '工作目录已变化，请重新确认')
-      const terminal = terminals.open(s.id, s.cwd, (terminalId, data, sequence) => emit('terminal_output', s.id, { terminalId, data, sequence }))
+      const provider = await providerFor(s)
+      const terminal = terminals.open(s.id, s.cwd, (terminalId, data, sequence) => emit('terminal_output', s.id, { terminalId, data, sequence }), provider)
       emitTerminals(s.id)
       return terminal
     }
     case 'terminal_input': {
       check(typeof p.data === 'string' && p.data.length < 100000, '终端输入无效')
-      if (p.expectedCwd) check(terminals.currentDirectory(p.terminalId, s.id) === p.expectedCwd, '终端目录已变化，请重新确认')
+      if (p.expectedCwd) check((await terminals.currentDirectory(p.terminalId, s.id)) === p.expectedCwd, '终端目录已变化，请重新确认')
       terminals.input(p.terminalId, s.id, p.data)
       return { ok: true }
     }
@@ -1722,50 +1877,58 @@ async function action(p) {
       emitTerminals(s.id)
       return { ok: true }
     case 'terminal_read':
-      return { output: terminals.read(p.terminalId, s.id, p.lines), currentCwd: terminals.currentDirectory(p.terminalId, s.id), sequence: terminals.get(p.terminalId, s.id).sequence || 0 }
+      return { output: terminals.read(p.terminalId, s.id, p.lines), currentCwd: await terminals.currentDirectory(p.terminalId, s.id), sequence: terminals.get(p.terminalId, s.id).sequence || 0 }
     case 'terminal_list':
       return { items: [...terminals.terminals.values()].filter((t) => t.sessionId === s.id).map((t) => ({ terminalId: t.id, cwd: t.cwd })) }
     case 'list_files': {
       const full = hasFullAccess(s)
-      const dir = safeWorkspacePath(s, p.relativePath || '.')
-      check(fs.statSync(dir).isDirectory(), '目标不是目录')
+      const provider = await providerFor(s)
+      const paths = provider.paths
+      const dir = await safeWorkspacePath(s, p.relativePath || '.')
+      check((await provider.fs.stat(dir)).type === 'dir', '目标不是目录')
       const skip = new Set(['node_modules', 'dist', 'target', 'build', '__pycache__', 'vendor', '.git'])
-      const entries = fs
-        .readdirSync(dir, { withFileTypes: true })
+      const listed = (await provider.fs.list(dir, { showHidden: true })).entries
+      const entries = listed
         .filter((e) => full || (!e.name.startsWith('.') && !skip.has(e.name)))
         .map((e) => ({
           name: e.name,
-          path: full ? path.join(dir, e.name) : path.relative(s.cwd, path.join(dir, e.name)),
-          kind: e.isDirectory() ? 'directory' : 'file',
-          size: e.isFile() ? fs.statSync(path.join(dir, e.name)).size : undefined,
+          path: full ? paths.join(dir, e.name) : paths.relative(s.cwd, paths.join(dir, e.name)),
+          kind: e.type === 'dir' ? 'directory' : 'file',
+          size: e.type === 'file' ? e.size : undefined,
         }))
         .sort((a, b) => (a.kind === b.kind ? a.name.localeCompare(b.name) : a.kind === 'directory' ? -1 : 1))
       const offset = Math.max(Number(p.cursor) || 0, 0)
-      return { directory: full ? dir : path.relative(s.cwd, dir),
-        parent: full ? (dir === path.dirname(dir) ? null : path.dirname(dir)) :
-          (dir === fs.realpathSync(s.cwd) ? null : path.relative(s.cwd, path.dirname(dir))),
-        items: entries.slice(offset, offset + 200), nextCursor: offset + 200 < entries.length ? String(offset + 200) : null }
+      const root = await provider.fs.realpath(s.cwd)
+      return { directory: full ? dir : paths.relative(s.cwd, dir),
+        parent: full ? (dir === paths.dirname(dir) ? null : paths.dirname(dir)) :
+          (dir === root ? null : paths.relative(s.cwd, paths.dirname(dir))),
+        items: entries.slice(offset, offset + 200), nextCursor: offset + 200 < entries.length ? String(offset + 200) : null,
+        environmentId: envIdOf(s) }
     }
     case 'preview_file': {
-      const file = safeWorkspacePath(s, p.relativePath)
-      const stat = fs.statSync(file)
-      check(stat.isFile(), '目标不是普通文件')
-      let mime = mimeFor(file)
+      const provider = await providerFor(s)
+      const file = await safeWorkspacePath(s, p.relativePath)
+      const stat = await provider.fs.stat(file)
+      check(stat.type === 'file', '目标不是普通文件')
+      let mime = mimeFor(file, provider.paths)
       const explicitlyBinary = /^(image\/(?!svg\+xml)|application\/(pdf|zip))/.test(mime)
-      const fd = fs.openSync(file, 'r')
-      const buffer = Buffer.alloc(Math.min(stat.size, 2 * 1024 * 1024))
-      try {
-        fs.readSync(fd, buffer, 0, buffer.length, Math.max(Number(p.offset) || 0, 0))
-      } finally {
-        fs.closeSync(fd)
+      const want = Math.min(stat.size, 2 * 1024 * 1024)
+      const offset = Math.max(Number(p.offset) || 0, 0)
+      const chunks = []
+      let got = 0
+      while (got < want) {
+        const r = await provider.fs.read(file, { offset: offset + got, length: Math.min(256 * 1024, want - got) })
+        if (!r.data.length) break
+        chunks.push(r.data)
+        got += r.data.length
+        if (r.eof) break
       }
-      // Content-based fallback: an unknown extension with no NUL bytes is text,
-      // so code/config files beyond the known map still preview correctly.
+      const buffer = Buffer.concat(chunks)
       const hasNull = buffer.includes(0)
       if (explicitlyBinary || hasNull) return { path: p.relativePath, mime, size: stat.size, binary: true }
       if (mime === 'application/octet-stream') mime = 'text/plain'
       const content = buffer.toString('utf8')
-      return { path: p.relativePath, mime, size: stat.size, content, truncated: stat.size > buffer.length, binary: false }
+      return { path: p.relativePath, mime, size: stat.size, content, truncated: offset + buffer.length < stat.size, binary: false }
     }
     case 'list_peers':
       return mailbox.peers(s.id)
@@ -1788,16 +1951,17 @@ async function action(p) {
       return
     case 'rewind_preview':
     case 'rewind':
-      return rewind(s, p)
+      return await rewind(s, p)
     case 'git_changes':
-      return gitChanges(s, p)
+      return gitChanges(s, p, await providerFor(s))
     case 'list_artifacts':
       return { items: sessionArtifacts(s) }
     case 'attach_file': {
-      const file = safeWorkspacePath(s, p.relativePath)
-      const stat = fs.statSync(file)
-      check(stat.isFile(), '目标不是普通文件')
-      return { path: p.relativePath, name: path.basename(file), size: stat.size, mime: mimeFor(file) }
+      const provider = await providerFor(s)
+      const file = await safeWorkspacePath(s, p.relativePath)
+      const stat = await provider.fs.stat(file)
+      check(stat.type === 'file', '目标不是普通文件')
+      return { path: p.relativePath, name: provider.paths.basename(file), size: stat.size, mime: mimeFor(file, provider.paths), environmentId: envIdOf(s) }
     }
     case 'search_sessions': {
       const q = String(p.query || '').trim().toLowerCase()
@@ -1807,6 +1971,7 @@ async function action(p) {
       const results = []
       for (const s of sessions) {
         if (p.cwd && s.cwd !== p.cwd) continue
+        if (p.environmentId && envIdOf(s) !== p.environmentId) continue
         if (s.deletedAt || (!p.includeArchived && s.archivedAt)) continue
         if (String(s.title || '').toLowerCase().includes(q)) {
           const first = s.messages?.find((m) => m.role === 'user') || s.messages?.[0]
@@ -1814,7 +1979,7 @@ async function action(p) {
             sessionId: s.id,
             messageId: first?.id || s.id,
             title: s.title,
-            project: projects.find((x) => x.cwd === s.cwd)?.name || s.cwd,
+            project: projects.find((x) => x.cwd === s.cwd && envIdOf(x) === envIdOf(s))?.name || s.cwd,
             snippet: '标题匹配：' + s.title,
             time: s.activityAt || s.updated,
           })
@@ -1830,7 +1995,7 @@ async function action(p) {
             sessionId: s.id,
             messageId: m.id,
             title: s.title,
-            project: projects.find((x) => x.cwd === s.cwd)?.name || s.cwd,
+            project: projects.find((x) => x.cwd === s.cwd && envIdOf(x) === envIdOf(s))?.name || s.cwd,
             snippet: (start ? '…' : '') + text.slice(start, end) + (end < text.length ? '…' : ''),
             time: m.time || s.updated,
           })
@@ -2103,10 +2268,13 @@ async function action(p) {
     }
     case 'workspace_settings': {
       if (p.patch?.permissionMode != null) check(permissionModes.includes(p.patch.permissionMode), '权限模式无效')
-      const cwd = fs.realpathSync(p.cwd)
-      state.workspacePreferences[cwd] = { ...(state.workspacePreferences[cwd] || {}), ...p.patch }
+      const envId = p.environmentId || envIdOf(real)
+      const provider = await environments.getProvider(envId)
+      const cwd = await provider.fs.realpath(p.cwd)
+      const key = workspaceKey(envId, cwd)
+      state.workspacePreferences[key] = { ...(state.workspacePreferences[key] || {}), ...p.patch }
       changed('workspace_settings_updated')
-      return state.workspacePreferences[cwd]
+      return state.workspacePreferences[key]
     }
     case 'settings': {
       check(permissionModes.includes(p.mode), '权限模式无效')
@@ -2272,17 +2440,18 @@ async function action(p) {
           const cmd = text.split(/\s+/, 1)[0]
           const arg = text.slice(cmd.length).trim()
           if (cmd === '/run') check(store.search('').some((w) => w.id === arg || w.name === arg), '未找到工作流，原对话未改动。')
-          if (cmd === '/resume') resumeDirectory(s, arg)
+          if (cmd === '/resume') await resumeDirectory(s, arg)
           if (cmd === '/read') {
-            const file = hasFullAccess(s) ? safeWorkspacePath(s, arg) : projectFile(s.cwd, arg)
-            check(fs.statSync(file).isFile(), '请选择普通文件，原对话未改动。')
+            const provider = await providerFor(s)
+            const file = hasFullAccess(s) ? await safeWorkspacePath(s, arg) : provider.paths.resolve(s.cwd, arg)
+            check((await provider.fs.stat(file)).type === 'file', '请选择普通文件，原对话未改动。')
           }
           if (!['/scan', '/ls', '/read', '/plan', '/search', '/run', '/resume', '/review'].includes(cmd) ||
               (cmd === '/review' && s.model)) {
             check(s.model, '尚未连接模型，无法重新发送；原对话未改动。请先选择模型。')
             check(backend.models.some((m) => m.key === s.model), '当前模型已失效，无法重新发送；原对话未改动。请先重选模型。')
           }
-          const edit = beginEdit(s, index)
+          const edit = await beginEdit(s, index)
           void run(s, text, false, {}, false, edit)
           return s.id
         }

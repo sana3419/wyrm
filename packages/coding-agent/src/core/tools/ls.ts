@@ -1,8 +1,9 @@
 import { readdir as fsReaddir, stat as fsStat } from "node:fs/promises";
 import nodePath from "path";
+import { inferPathApi } from "../../utils/paths.ts";
 import { type Static, Type } from "typebox";
 import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
-import { existing, findExisting, localEntry, lookupFailure, pathExists, readCandidates } from "./path-utils.ts";
+import { existing, findExisting, localEntry, lookupFailure, pathExists, readCandidates, type ToolPathContext } from "./path-utils.ts";
 import { lsRenderers } from "./renderers/ls.ts";
 import { type TypeBoxAgentTool, wrapToolDefinition } from "./tool-definition-wrapper.ts";
 import { DEFAULT_MAX_BYTES, formatSize, type TruncationResult, truncateHead } from "./truncate.ts";
@@ -49,6 +50,8 @@ const defaultLsOperations: LsOperations = {
 export interface LsToolOptions {
 	/** Custom operations for directory listing. Default: local filesystem */
 	operations?: LsOperations;
+	/** Target-environment path context (remote home / environment id). */
+	pathContext?: ToolPathContext;
 }
 
 export function createLsToolDefinition(
@@ -81,7 +84,7 @@ export function createLsToolDefinition(
 				(async () => {
 					try {
 						const lookup = await findExisting(
-							readCandidates(path || ".", ctx?.cwd || cwd),
+							readCandidates(path || ".", ctx?.cwd || cwd, options?.pathContext),
 							options?.operations ? existing((candidate) => ops.exists(candidate)) : localEntry,
 							signal,
 						);
@@ -131,7 +134,7 @@ export function createLsToolDefinition(
 								break;
 							}
 
-							const fullPath = nodePath.join(dirPath, entry);
+							const fullPath = inferPathApi(dirPath).join(dirPath, entry);
 							let suffix = "";
 							try {
 								const entryStat = await ops.stat(fullPath);

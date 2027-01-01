@@ -13,7 +13,7 @@ import {
 	normalizeToLF,
 } from "./edit-diff.ts";
 import { withFileMutationQueues } from "./file-mutation-queue.ts";
-import { findFile, readCandidates } from "./path-utils.ts";
+import { findFile, readCandidates, type ToolPathContext } from "./path-utils.ts";
 import { type EditRenderState, editRenderers } from "./renderers/edit.ts";
 import { type TypeBoxAgentTool, wrapToolDefinition } from "./tool-definition-wrapper.ts";
 
@@ -99,6 +99,8 @@ const defaultEditOperations: EditOperations = {
 export interface EditToolOptions {
 	/** Custom operations for file editing. Default: local filesystem */
 	operations?: EditOperations;
+	/** Target-environment path context (remote home / environment id). */
+	pathContext?: ToolPathContext;
 }
 
 function prepareEditArguments(input: unknown): EditToolInput {
@@ -159,7 +161,7 @@ export function createEditToolDefinition(
 		prepareArguments: prepareEditArguments,
 		async execute(_toolCallId, input: EditToolInput, signal?: AbortSignal, _onUpdate?, ctx?: ExtensionContext) {
 			const { path, edits } = validateEditInput(input);
-			const candidates = readCandidates(path, ctx?.cwd || cwd);
+			const candidates = readCandidates(path, ctx?.cwd || cwd, options?.pathContext);
 
 			// Queued on every place the path may name, in request order: the lookup runs inside, so an edit and a
 			// later write of one file never swap, and other files' mutations don't wait for it.
@@ -223,6 +225,7 @@ export function createEditToolDefinition(
 						details: editDiff,
 					};
 				},
+				options?.pathContext?.environmentId,
 			);
 		},
 		...editRenderers,

@@ -1,8 +1,4 @@
-import { execFile } from 'node:child_process'
-import { realpath } from 'node:fs/promises'
-import { promisify } from 'node:util'
-
-const run = promisify(execFile)
+// Git 变更读取：全部 git 命令经会话所属环境的 Provider 执行（本机/远端同一逻辑）。
 const split = (raw) => raw.split('\0').filter(Boolean)
 
 function parseStatus(raw, prefix) {
@@ -36,25 +32,35 @@ function parseNames(raw) {
   return items
 }
 
-export async function gitChanges(session, request) {
-  const cwd = await realpath(session.cwd).catch(() => null)
+export async function gitChanges(session, request, provider) {
+  if (!provider) throw Error('Git 变更需要运行环境')
+  const cwd = await provider.fs.realpath(session.cwd).catch(() => null)
   if (!cwd) throw Error('工作目录已移走或无法访问，请重新选择目录。')
   const git = async (args) => {
+    let stdout = '', stderr = ''
+    let result
     try {
-      const { stdout } = await run('git', ['--no-optional-locks', '--literal-pathspecs', '-c', 'core.quotePath=false', ...args], {
-        cwd, timeout: 12000, maxBuffer: 8 * 1024 * 1024, encoding: 'utf8', env: { ...process.env, LC_ALL: 'C' },
+      result = await provider.exec.run({
+        argv: { file: 'git', args: ['--no-optional-locks', '--literal-pathspecs', '-c', 'core.quotePath=false', ...args] },
+        cwd, timeoutMs: 12000, env: { LC_ALL: 'C' }, owner: session.id,
+        onOutput: (stream, text) => { if (stream === 'stderr') stderr += text; else stdout += text },
       })
-      return stdout
     } catch (error) {
-      if (error.code === 'ENOENT') throw Error('未找到 Git，请检查本机安装。')
-      if (error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') throw Error('变更内容过大，请缩小工作目录或在编辑器中查看。')
-      if (error.killed) throw Error('读取 Git 超时，请稍后刷新。')
-      if (/not a git repository/.test(error.stderr)) throw Error('当前目录不在 Git 仓库中。')
-      if (/dubious ownership/.test(error.stderr)) throw Error('Git 无法确认仓库所有权，请检查目录权限。')
-      if (/unknown revision|bad object|bad revision|invalid object|ambiguous argument|needed a single revision/i.test(error.stderr))
+      if (error.code === 'ECONNLOST') throw Error('运行环境连接断开，Git 状态未知，请重连后刷新。')
+      if (error.code === 'ENOENT') throw Error('未找到 Git，请检查该运行环境的安装。')
+      throw Error('无法读取 Git 变更：' + (error.message || error))
+    }
+    if (result.timeout) throw Error('读取 Git 超时，请稍后刷新。')
+    if (result.code !== 0) {
+      if (result.code === 127 || /not found|command not found/i.test(stderr)) throw Error('未找到 Git，请检查该运行环境的安装。')
+      if (/not a git repository/.test(stderr)) throw Error('当前目录不在 Git 仓库中。')
+      if (/dubious ownership/.test(stderr)) throw Error('Git 无法确认仓库所有权，请检查目录权限。')
+      if (/unknown revision|bad object|bad revision|invalid object|ambiguous argument|needed a single revision/i.test(stderr))
         throw Error('找不到该提交，请检查提交哈希和当前仓库。')
       throw Error('无法读取 Git 变更，请检查仓库状态和访问权限。')
     }
+    if (stdout.length > 8 * 1024 * 1024) throw Error('变更内容过大，请缩小工作目录或在编辑器中查看。')
+    return stdout
   }
 
   const scope = request.scope || 'uncommitted'

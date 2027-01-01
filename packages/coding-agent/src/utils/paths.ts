@@ -11,6 +11,19 @@ export interface PathInputOptions {
 	expandTilde?: boolean;
 	/** Home directory used for `~` expansion. Defaults to `os.homedir()`. */
 	homeDir?: string;
+	/**
+	 * Path rules of the target environment. When omitted, inferred from the base directory
+	 * (Windows drive/UNC → win32, otherwise the host platform), so a Windows host can resolve
+	 * Linux workspace paths and vice versa without any global state.
+	 */
+	pathApi?: "posix" | "win32";
+}
+
+/** Infer path rules from a path string: Windows drive/UNC paths use win32, else the host platform. */
+export function inferPathApi(p: string | undefined): typeof win32 {
+	if (p && (/^[A-Za-z]:[\\/]/.test(p) || p.startsWith("\\\\"))) return win32;
+	if (p && p.startsWith("/") && process.platform === "win32") return posix;
+	return getPlatformPathApi();
 }
 
 /**
@@ -113,15 +126,16 @@ export function normalizeWindowsShellPath(filePath: string): string {
 
 export function normalizePath(input: string, options: PathInputOptions = {}): string {
 	let normalized = options.trim ? input.trim() : input;
-	if (process.platform === "win32") {
+	const api = options.pathApi ? (options.pathApi === "win32" ? win32 : posix) : inferPathApi(normalized);
+	if (api === win32) {
 		normalized = normalizeWindowsShellPath(normalized);
 	}
 
 	if (options.expandTilde ?? true) {
 		const home = options.homeDir ?? homedir();
 		if (normalized === "~") return home;
-		if (normalized.startsWith("~/") || (process.platform === "win32" && normalized.startsWith("~\\"))) {
-			return join(home, normalized.slice(2));
+		if (normalized.startsWith("~/") || (api === win32 && normalized.startsWith("~\\"))) {
+			return api.join(home, normalized.slice(2));
 		}
 	}
 
@@ -133,9 +147,17 @@ export function normalizePath(input: string, options: PathInputOptions = {}): st
 }
 
 export function resolvePath(input: string, baseDir: string = process.cwd(), options: PathInputOptions = {}): string {
-	const normalized = normalizePath(input, options);
-	const normalizedBaseDir = normalizePath(baseDir);
-	return isAbsolute(normalized) ? nodeResolvePath(normalized) : nodeResolvePath(normalizedBaseDir, normalized);
+	// Flavor priority: explicit option > the input's own absolute form > base dir > host platform.
+	const looksWin = (p: string) => /^[A-Za-z]:[\\/]/.test(p) || p.startsWith("\\\\");
+	const api = options.pathApi
+		? (options.pathApi === "win32" ? win32 : posix)
+		: looksWin(input) ? win32
+		: (process.platform === "win32" && input.startsWith("/")) ? posix
+		: inferPathApi(baseDir);
+	const flavor = api === win32 ? "win32" as const : "posix" as const;
+	const normalized = normalizePath(input, { ...options, pathApi: flavor });
+	const normalizedBaseDir = normalizePath(baseDir, { ...options, pathApi: flavor });
+	return api.isAbsolute(normalized) ? api.resolve(normalized) : api.resolve(normalizedBaseDir, normalized);
 }
 
 export function getCwdRelativePath(filePath: string, cwd: string): string | undefined {
