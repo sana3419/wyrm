@@ -4399,13 +4399,9 @@ document.onclick = async (e) => {
         // 只合并被恢复的模型且仅当它仍在草稿列表（等待期间被移除的不复活）；
         // 其他模型的草稿编辑与编辑表单输入不受影响。
         if (freshModel && di >= 0) providerDraftModels[di] = { ...freshModel }
-        if (providerEditingModel === mid) {
-          // 用户正在该编辑器里输入未保存内容时不重绘（只合并草稿），避免清掉输入。
-          if (!providerModelEditorDirty) renderProviderModelEditor(modal.querySelector('#providerModelEditor'))
-        } else if (providerEditingModel === null) {
-          const area = modal.querySelector('#providerModelArea')
-          if (area) area.innerHTML = providerModelRows()
-        }
+        // 统一走区域重绘：行标签/提示同步刷新并保留 details/焦点；用户有未保存输入时
+        // 按编辑器最近渲染基线只保留已改动控件，其余自动字段采用恢复后的新值。
+        renderProviderModelArea(providerModelEditorDirty ? providerModelEditorBaseline : null)
         toast('已恢复自动识别')
       }
       break
