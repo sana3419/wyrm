@@ -3007,7 +3007,9 @@ document.onclick = async (e) => {
       try { startDraft(undefined, true) } catch (error) {
         try {
           const restored = draftStash().filter((x) => x.draftId !== v)
-          restored.splice(Math.min(targetIndex, restored.length), 0, d)
+          // startDraft 若已把当前草稿压入栈首（unshift），原位置整体后移一位。
+          const shift = restored.length > prevStash.length - 1 ? 1 : 0
+          restored.splice(Math.min(targetIndex + shift, restored.length), 0, d)
           const kept = restored.slice(0, 20), dropped = restored.slice(20)
           localStorage.wyrmDraftStash = JSON.stringify(kept)
           if (dropped.length && typeof attReleaseEntries === 'function')
