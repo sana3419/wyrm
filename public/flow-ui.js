@@ -23,7 +23,7 @@
   const KINDS = {
     start: { label: '开始', icon: 'play', group: '逻辑', noIn: true, hint: '工作流入口，原样输出运行参数。', fields: [] },
     input: { label: '输入', icon: 'log-in', group: '逻辑', noIn: true, hint: '读取运行参数，下游用 {{input.字段}} 引用。', fields: [] },
-    output: { label: '输出', icon: 'log-out', group: '逻辑', noOut: true, hint: '输出 value；留空透传上游结果。', fields: [J('value', '输出值', '{{nodes.x.outputs}} 或 JSON')] },
+    output: { label: '输出', icon: 'log-out', group: '逻辑', noOut: true, hint: '工作流出口：输出 value 作为本次运行结果；留空透传上游结果。要落库文件请用「保存产物」节点。', fields: [J('value', '输出值', '{{nodes.x.outputs}} 或 JSON')] },
     end: { label: '结束', icon: 'flag', group: '逻辑', noOut: true, hint: '工作流出口；value 留空透传上游结果。', fields: [J('value', '输出值')] },
     set: { label: '设变量', icon: 'variable', group: '逻辑', hint: '把 value 作为本节点输出，供 {{nodes.本ID.outputs}} 引用。', fields: [J('value', '值', 'JSON 或 {{表达式}}')] },
     if: { label: '条件', icon: 'git-branch', group: '逻辑', hint: 'cond 为真走「满足」分支，否则走「不满足」。', fields: [T('cond', '条件', '{{nodes.check.outputs.ok}}')], branches: 'fixed' },
@@ -44,12 +44,34 @@
     video: { label: '视频生成', icon: 'video', group: '模型', hint: '异步任务：提交后在任务中心跟踪。需在设置 → 媒体预设配置服务；未配置不会创建任务。', fields: [A('prompt', '提示词', 3)], adv: [N('duration', '时长秒', '4'), T('ratio', '画幅', '16:9'), T('resolution', '分辨率', '720p'), T('preset', '服务预设 ID'), J('config', '服务配置（空对象不遮蔽预设）')] },
     tts: { label: '语音合成', icon: 'volume-2', group: '模型', hint: '文本转语音，产物入资源库。需在设置 → 媒体预设配置服务与凭据引用。', fields: [A('text', '文本', 4)], adv: [T('voice', '音色', 'default'), T('language', '语言', 'zh'), N('speed', '语速', '1'), T('format', '格式', 'wav'), T('preset', '服务预设 ID'), J('config', '服务配置（空对象不遮蔽预设）')] },
     asr: { label: '语音识别', icon: 'mic', group: '模型', hint: '音频转文字。需在设置 → 媒体预设配置服务与凭据引用。', fields: [T('audio', '音频路径或资源 ID')], adv: [T('language', '语言', 'zh'), T('preset', '服务预设 ID'), J('config', '服务配置（空对象不遮蔽预设）')] },
-    artifact: { label: '保存产物', icon: 'package', group: '工具', hint: '将文本或结构化输出保存到 Host 资源库，带 runId/sourceNode。', fields: [T('name', '文件名', 'report.md'), T('mimeType', 'MIME', 'text/markdown'), J('value', '内容', '{{nodes.report.outputs.text}}')] },
+    artifact: { label: '保存产物', icon: 'package', group: '工具', hint: '把文本或结构化输出保存到 Host 资源库，带 runId/sourceNode。职责是落库文件，不改变工作流输出（输出请用「输出/结束」节点）。', fields: [T('name', '文件名', 'report.md'), T('mimeType', 'MIME', 'text/markdown'), J('value', '内容', '{{nodes.report.outputs.text}}')] },
     subflow: { label: '子流程', icon: 'workflow', group: '逻辑', hint: '调用另一个已保存的工作流。', fields: [T('workflow', '工作流 ID')], adv: [J('params', '传入参数')] },
   }
   // 嵌套子图的简化编辑只放叶子节点（容器嵌套请用外层图或子流程）。
   const LEAF_KINDS = ['set', 'wait', 'human', 'code', 'search', 'fetch', 'http', 'model', 'image', 'video', 'tts', 'asr', 'artifact', 'subflow', 'output']
   const metaOf = (kind) => KINDS[kind] || { label: kind, icon: 'puzzle', group: '插件', generic: true, hint: '插件能力节点，参数按能力契约填写。', fields: [] }
+
+  // 节点库收敛展示：入口(开始/输入)、出口(输出/结束)、循环模式(Loop/While/For)。
+  // 只收敛库入口的展示与选择；落盘 kind 仍是旧值（start/input/output/end/loop/while/for），旧工作流完全兼容。
+  const LIB_MODES = {
+    entry: {
+      label: '入口', icon: 'log-in', group: '逻辑',
+      hint: '工作流入口：开始=原样输出运行参数；输入=读取运行参数 {{input.字段}}。',
+      modes: [['start', '开始'], ['input', '输入']],
+    },
+    exit: {
+      label: '出口', icon: 'log-out', group: '逻辑',
+      hint: '工作流出口：输出=输出 value；结束=value 留空透传上游结果。保存文件请用「保存产物」节点。',
+      modes: [['output', '输出'], ['end', '结束']],
+    },
+    loop: {
+      label: '循环', icon: 'repeat', group: '逻辑',
+      hint: '循环模式：Loop=按上限/停止条件；While=until 满足即停；For=按次数，{{loop.index}} 从 0 起。',
+      modes: [['loop', 'Loop'], ['while', 'While'], ['for', 'For']],
+    },
+  }
+  const CONVERGED_KINDS = new Set(Object.values(LIB_MODES).flatMap((g) => g.modes.map(([k]) => k)))
+  let libMode = { entry: 'start', exit: 'end', loop: 'loop' }
 
   // —— 模块级状态（单实例对话框，跨开关保留运行/快照） ——
   let dlg = null
@@ -354,7 +376,7 @@
     const run = q('[data-a="fc-run"]')
     if (run) {
       run.disabled = running
-      run.innerHTML = running ? icon('loader-circle') + '运行中' : icon('play') + '运行'
+      run.innerHTML = running ? icon('loader-circle') + '<span class="fx-btn-label">运行中</span>' : icon('play') + '<span class="fx-btn-label">运行</span>'
       icons(run)
     }
     const dbg = q('[data-a="fc-debug"]')
@@ -364,22 +386,46 @@
     const el = q('.fx-saved')
     if (!el) return
     const dirty = isDirty()
-    el.innerHTML = `<b class="fx-dot ${dirty ? 'fx-dot-warn' : 'fx-dot-ok'}"></b>` + esc(dirty ? '未保存更改' : savedAt ? '已保存 ' + hhmm(savedAt) : '已同步')
+    el.innerHTML = `<b class="fx-dot ${dirty ? 'fx-dot-warn' : 'fx-dot-ok'}"></b><span class="fx-saved-text">` + esc(dirty ? '未保存更改' : savedAt ? '已保存 ' + hhmm(savedAt) : '已同步') + '</span>'
     el.title = dirty ? '有未保存的修改（含节点位置）' : '与服务器一致'
+  }
+  function libraryItems() {
+    const items = []
+    for (const [key, m] of Object.entries(LIB_MODES)) {
+      const active = libMode[key] || m.modes[0][0]
+      items.push({
+        kind: active, key, label: m.label, icon: m.icon, group: m.group, hint: m.hint, modes: m.modes, active,
+        search: [m.label, ...m.modes.flat()].join(' ').toLowerCase(),
+      })
+    }
+    for (const [kind, m] of Object.entries(KINDS)) {
+      if (CONVERGED_KINDS.has(kind)) continue
+      items.push({ kind, label: m.label, icon: m.icon, group: m.group, hint: m.hint, search: [m.label, kind].join(' ').toLowerCase() })
+    }
+    for (const c of pluginCaps) {
+      items.push({ kind: c.id, label: c.id, icon: 'puzzle', group: '插件', hint: c.description || c.id, search: [c.id, c.description || ''].join(' ').toLowerCase() })
+    }
+    return items
   }
   function renderLibrary() {
     const box = q('.fx-liblist')
     const kw = (q('.fx-libsearch')?.value || '').trim().toLowerCase()
-    const items = []
-    for (const [kind, m] of Object.entries(KINDS)) items.push({ kind, label: m.label, icon: m.icon, group: m.group })
-    for (const c of pluginCaps) items.push({ kind: c.id, label: c.id, icon: 'puzzle', group: '插件', desc: c.description })
+    const items = libraryItems()
     let html = ''
     for (const g of GROUPS) {
-      const list = items.filter((it) => it.group === g && (!kw || it.label.toLowerCase().includes(kw) || it.kind.toLowerCase().includes(kw)))
+      const list = items.filter((it) => it.group === g && (!kw || it.search.includes(kw)))
       if (!list.length) continue
       html += `<div class="fx-libgroup">${esc(g)}</div>`
       for (const it of list) {
-        html += `<button type="button" class="fx-libitem" draggable="true" data-a="fc-add" data-v="${esc(it.kind)}" title="${esc(it.desc || it.kind)}">${icon(it.icon)}<span class="grow">${esc(it.label)}</span><small>${esc(it.kind)}</small></button>`
+        if (it.modes) {
+          const activeLabel = it.modes.find(([k]) => k === it.active)?.[1] || it.active
+          html += `<div class="fx-libentry">
+            <button type="button" class="fx-libitem" draggable="true" data-a="fc-add" data-v="${esc(it.active)}" title="${esc(it.hint + ' 当前模式：' + activeLabel + '；点击添加，下方切换模式')}">${icon(it.icon)}<span class="grow">${esc(it.label)}</span><small>${esc(activeLabel)}</small></button>
+            <div class="fx-libmodes" role="group" aria-label="${esc(it.label)}模式">${it.modes.map(([k, l]) => `<button type="button" class="${k === it.active ? 'active' : ''}" data-a="fc-lib-mode" data-v="${esc(it.key)}:${esc(k)}" aria-pressed="${k === it.active}">${esc(l)}</button>`).join('')}</div>
+          </div>`
+        } else {
+          html += `<button type="button" class="fx-libitem" draggable="true" data-a="fc-add" data-v="${esc(it.kind)}" title="${esc(it.hint || it.kind)}">${icon(it.icon)}<span class="grow">${esc(it.label)}</span><small>${esc(it.kind)}</small></button>`
+        }
       }
     }
     if (!html) html = '<p class="hint fx-pad">没有匹配的节点</p>'
@@ -617,7 +663,9 @@
   }
   function humanHtml() {
     const total = approvalQueue.length
-    return `<div class="fx-human">${icon('shield-alert')}<div class="grow"><b>需要人工确认${total > 1 ? ` · 待审批 ${total} 项` : ''}</b><p>${esc(humanReq.prompt || '请确认是否继续')}（节点 ${esc(humanReq.nodeId)}）</p></div>
+    const rest = approvalQueue.items.slice(1)
+    const restText = rest.length ? ` · 队列剩余 ${rest.length} 项：${rest.map((x) => (x.prompt ? x.prompt + '（' + x.nodeId + '）' : x.nodeId)).join('、')}` : ''
+    return `<div class="fx-human">${icon('shield-alert')}<div class="grow"><b>需要人工确认${total > 1 ? ` · 待审批 ${total} 项` : ''}</b><p title="${esc(restText)}">${esc(humanReq.prompt || '请确认是否继续')}（节点 ${esc(humanReq.nodeId)}）${esc(cut(restText, 160))}</p></div>
       <button type="button" class="primary" data-a="fc-human-ok" ${humanBusy ? 'disabled' : ''}>${icon('check')}批准</button>
       <button type="button" class="outline" data-a="fc-human-no" ${humanBusy ? 'disabled' : ''}>${icon('x')}拒绝</button></div>`
   }
@@ -747,6 +795,7 @@
     const envs = (typeof data !== 'undefined' && data?.environments) || []
     q('[data-runenv]').innerHTML = `<option value="local">本机</option>` + envs.filter((e) => e.id !== 'local' && e.type !== 'local').map((e) => `<option value="${esc(e.id)}">${esc(e.name)}${e.connection && e.connection !== 'connected' ? '（' + esc(e.connection) + '）' : ''}</option>`).join('')
     pop.hidden = false
+    closeMenu()
     q('.fx-verpop').hidden = true
     q('.fx-recoverpop').hidden = true
     icons(pop)
@@ -818,6 +867,7 @@
     const id = wf.id
     q('.fx-verlist').innerHTML = '<p class="hint">正在读取服务端版本…</p>'
     pop.hidden = false
+    closeMenu()
     q('.fx-runpop').hidden = true
     q('.fx-recoverpop').hidden = true
     icons(pop)
@@ -825,15 +875,15 @@
     try { list = (await api('flow_versions', { id })) || [] } catch (e) { notify('读取版本失败：' + e.message) }
     if (!dlg.open || !wf || wf.id !== id) return
     q('.fx-verlist').innerHTML =
-      `<p class="hint">当前 v${esc(wf.version || 1)} · ${wf.nodes.length} 节点。保存时服务端自动递增版本；恢复历史版本会生成一个新的当前版本。</p>` +
+      `<p class="hint">版本恢复：恢复历史版本会生成一个新的当前版本（不恢复运行记录）。当前 v${esc(wf.version || 1)} · ${wf.nodes.length} 节点。</p>` +
       (list.length
-        ? list.map((item) => `<div class="fx-verrow"><span class="grow">${hhmm(item.savedAt)} · v${esc(item.version)} · ${esc(item.name || wf.name)} · ${item.nodeCount} 节点</span><button type="button" class="outline" data-a="fc-ver-restore" data-v="${item.version}">${icon('history')}恢复</button></div>`).join('')
+        ? list.map((item) => `<div class="fx-verrow"><span class="grow">${hhmm(item.savedAt)} · v${esc(item.version)} · ${esc(item.name || wf.name)} · ${item.nodeCount} 节点</span><button type="button" class="outline" data-a="fc-ver-restore" data-v="${item.version}" title="版本恢复：恢复到 v${esc(item.version)}">${icon('history')}版本恢复</button></div>`).join('')
         : '<p class="hint">还没有历史版本；首次内容变更保存后会自动归档。</p>')
     icons(pop)
   }
   async function restoreVersion(version) {
     if (!Number.isInteger(version) || version < 1) return
-    if (!window.confirm('恢复 v' + version + ' 会生成一个新的当前版本；未保存修改可通过撤销找回。继续？')) return
+    if (!window.confirm('版本恢复：恢复 v' + version + ' 会生成一个新的当前版本；未保存修改可通过撤销找回。继续？')) return
     try {
       const restored = await api('flow_restore', { id: wf.id, version })
       pushUndo()
@@ -842,9 +892,9 @@
       savedAt = Date.now()
       q('.fx-verpop').hidden = true
       renderSaved()
-      notify('已恢复 v' + version + '，当前为 v' + wf.version)
-      log('恢复版本 v' + version + ' → v' + wf.version)
-    } catch (e) { notify('恢复失败：' + e.message) }
+      notify('版本恢复完成：v' + version + ' → 当前 v' + wf.version)
+      log('版本恢复 v' + version + ' → v' + wf.version)
+    } catch (e) { notify('版本恢复失败：' + e.message) }
   }
   function exportFlow() {
     const blob = new Blob([JSON.stringify(wf, null, 2)], { type: 'application/json' })
@@ -883,6 +933,7 @@
     const pop = q('.fx-recoverpop'), listBox = q('[data-recoverlist]')
     listBox.innerHTML = '<p class="hint">正在读取运行记录…</p>'
     pop.hidden = false
+    closeMenu()
     q('.fx-verpop').hidden = true
     q('.fx-runpop').hidden = true
     icons(pop)
@@ -890,9 +941,11 @@
     try { runs = (await api('flow_run_list')) || [] } catch (e) { notify('读取运行记录失败：' + e.message) }
     const labels = { waiting: '等待人工', ready: '待恢复', interrupted: '已中断', failed: '失败' }
     const items = runs.filter((r) => r.workflow?.id === wf.id && labels[r.status])
-    listBox.innerHTML = items.length
-      ? items.map((r) => `<div class="fx-verrow"><span class="grow">${hhmm(r.updatedAt || r.createdAt)} · ${esc(labels[r.status])} · ${esc(r.waiting?.nodeId || r.runId)}</span><button type="button" class="outline" data-a="fc-recover-run" data-v="${esc(r.runId)}">${icon('play')}继续</button></div>`).join('')
-      : '<p class="hint">当前工作流没有可恢复的运行。</p>'
+    listBox.innerHTML =
+      `<p class="hint">运行恢复：继续等待人工或已中断的工作流运行，不改变工作流版本；版本回滚请用「版本历史」。</p>` +
+      (items.length
+        ? items.map((r) => `<div class="fx-verrow"><span class="grow">${hhmm(r.updatedAt || r.createdAt)} · ${esc(labels[r.status])} · ${esc(r.waiting?.nodeId || r.runId)}</span><button type="button" class="outline" data-a="fc-recover-run" data-v="${esc(r.runId)}" title="运行恢复：继续该运行">${icon('play')}继续运行</button></div>`).join('')
+        : '<p class="hint">当前工作流没有可恢复的运行。</p>')
     icons(pop)
   }
   async function resumeRun(runId) {
@@ -906,17 +959,17 @@
       lastRunParams = JSON.stringify(prior.params || {})
       bottomOpen = true; activeTab = 'rec'
       renderTop(); renderBottom(); renderStatusBadges()
-      log('恢复运行 ' + runId + ' · ' + envLabel(prior.environmentId || 'local'))
+      log('运行恢复 ' + runId + ' · ' + envLabel(prior.environmentId || 'local'))
       const t0 = performance.now()
       const r = await api('flow_resume', { id: wf.id, runId, params: prior.params || {}, environmentId: prior.environmentId, cwd: prior.cwd })
       runInfo = { ...r, runId, ms: Math.round(performance.now() - t0), params: prior.params || {}, env: prior.environmentId || 'local', at: Date.now(), resumed: true }
-      log('恢复运行完成 · ' + runInfo.ms + ' ms')
-      notify('恢复运行完成')
+      log('运行恢复完成 · ' + runInfo.ms + ' ms')
+      notify('运行恢复完成')
     } catch (e) {
       if (e.code === 'MEDIA_NOT_CONFIGURED') e.message += '。请打开设置 → 媒体预设完成配置；正式模式不会自动模拟。'
       runError = e.message
-      log('恢复失败：' + e.message, 'err')
-      notify('恢复失败：' + e.message)
+      log('运行恢复失败：' + e.message, 'err')
+      notify('运行恢复失败：' + e.message)
     } finally {
       running = false
       clearApprovals()
@@ -967,6 +1020,30 @@
     q('.fx-preview').setAttribute('d', `M ${a.x} ${a.y} C ${a.x + 50} ${a.y}, ${b.x - 50} ${b.y}, ${b.x} ${b.y}`)
   }
 
+  // —— 顶部「更多」菜单（导入/导出/版本历史/运行恢复） ——
+  function closeMenu() {
+    const menu = q('.fx-menu'), btnEl = q('.fx-morebtn')
+    if (!menu || menu.hidden) { if (btnEl) btnEl.setAttribute('aria-expanded', 'false'); return }
+    const hadFocus = menu.contains(document.activeElement)
+    menu.hidden = true
+    if (btnEl) btnEl.setAttribute('aria-expanded', 'false')
+    if (hadFocus) btnEl?.focus()
+  }
+  function toggleMenu(force) {
+    const menu = q('.fx-menu'), btnEl = q('.fx-morebtn')
+    if (!menu || !btnEl) return
+    const open = force !== undefined ? force : menu.hidden
+    if (!open) return closeMenu()
+    // 菜单跟随「更多」按钮定位，窄窗口不超出视口。
+    const dr = dlg.getBoundingClientRect(), br = btnEl.getBoundingClientRect()
+    menu.style.top = Math.round(br.bottom - dr.top + 6) + 'px'
+    menu.style.right = Math.max(8, Math.round(dr.right - br.right)) + 'px'
+    menu.hidden = false
+    btnEl.setAttribute('aria-expanded', 'true')
+    icons(menu)
+    menu.querySelector('button')?.focus()
+  }
+
   // —— 对话框构建（一次性） ——
   function buildDialog() {
     if (dlg) return
@@ -977,18 +1054,22 @@
     dlg.innerHTML = `
       <div class="fx-shell">
         <header class="fx-top">
-          <button type="button" class="fx-back" data-a="fc-back">${icon('arrow-left')}工作流</button>
-          <input type="text" class="fx-name" maxlength="100" placeholder="工作流名称" aria-label="工作流名称">
-          <span class="fx-saved"></span>
-          <span class="grow"></span>
-          ${btn('fc-validate', icon('shield-check') + '验证', 'outline')}
-          ${btn('fc-debug', icon('bug') + '调试', 'outline', '', '选中节点后单节点试运行')}
-          ${btn('fc-run', icon('play') + '运行', 'primary')}
-          ${btn('fc-save', icon('save') + '保存', 'outline')}
-          ${ib('fc-import', 'upload', '导入工作流 JSON')}
-          ${ib('fc-export', 'download', '导出工作流 JSON')}
-          ${ib('fc-versions', 'history', '版本历史')}
-          ${ib('fc-recover', 'rotate-ccw', '恢复中断/等待运行')}
+          <button type="button" class="fx-back" data-a="fc-back" title="返回工作流列表" aria-label="返回工作流列表">${icon('arrow-left')}<span class="fx-btn-label">工作流</span></button>
+          <div class="fx-title">
+            <input type="text" class="fx-name" maxlength="100" placeholder="工作流名称" aria-label="工作流名称">
+            <span class="fx-saved"></span>
+          </div>
+          <div class="fx-topgroups">
+            <div class="fx-tgroup" role="group" aria-label="验证、调试与运行">
+              ${btn('fc-validate', icon('shield-check') + '<span class="fx-btn-label">验证</span>', 'outline', '', '验证连线与结构')}
+              ${btn('fc-debug', icon('bug') + '<span class="fx-btn-label">调试</span>', 'outline', '', '选中节点后单节点试运行')}
+              ${btn('fc-run', icon('play') + '<span class="fx-btn-label">运行</span>', 'primary', '', '运行整个工作流')}
+              ${btn('fc-save', icon('save') + '<span class="fx-btn-label">保存</span>', 'outline', '', '保存工作流 (Ctrl+S)')}
+            </div>
+            <div class="fx-tgroup" role="group" aria-label="更多操作">
+              <button type="button" class="btn outline fx-morebtn" data-a="fc-more" title="更多操作：导入、导出、版本历史、运行恢复" aria-label="更多操作" aria-haspopup="menu" aria-expanded="false">${icon('ellipsis')}<span class="fx-btn-label">更多</span></button>
+            </div>
+          </div>
         </header>
         <input type="file" accept="application/json,.json" data-flowfile hidden>
         <div class="fx-main">
@@ -1020,6 +1101,13 @@
         </div>
         <div class="fx-bottom fx-closed"></div>
       </div>
+      <div class="fx-pop fx-menu" role="menu" aria-label="更多操作" hidden>
+        <button type="button" role="menuitem" data-a="fc-import"><span>${icon('upload')}<b>导入工作流 JSON</b></span><small>从本地文件载入为新工作流</small></button>
+        <button type="button" role="menuitem" data-a="fc-export"><span>${icon('download')}<b>导出工作流 JSON</b></span><small>下载当前画布内容</small></button>
+        <div class="fx-menu-sep" role="separator"></div>
+        <button type="button" role="menuitem" data-a="fc-versions"><span>${icon('history')}<b>版本历史</b></span><small>版本恢复：回滚到历史版本（生成新版本）</small></button>
+        <button type="button" role="menuitem" data-a="fc-recover"><span>${icon('rotate-ccw')}<b>运行恢复</b></span><small>继续等待人工或已中断的运行</small></button>
+      </div>
       <div class="fx-pop fx-runpop" hidden>
         <h4 class="fx-runtitle"></h4>
         <label>运行参数 JSON<small>input</small></label>
@@ -1035,7 +1123,7 @@
         <div class="row fx-popbtns">${btn('fc-verclose', '关闭', 'outline')}</div>
       </div>
       <div class="fx-pop fx-recoverpop" hidden>
-        <h4>${icon('rotate-ccw')}恢复运行</h4>
+        <h4>${icon('rotate-ccw')}运行恢复</h4>
         <div class="fx-verlist" data-recoverlist></div>
         <div class="row fx-popbtns">${btn('fc-recover-close', '关闭', 'outline')}</div>
       </div>
@@ -1060,10 +1148,12 @@
         if (a.startsWith('fc-')) {
           e.preventDefault()
           e.stopPropagation()
+          if (a !== 'fc-more') closeMenu()
           handleAction(a, v, b)
           return
         }
       }
+      closeMenu()
       const port = e.target.closest('.fx-port')
       if (port) {
         e.stopPropagation()
@@ -1134,6 +1224,7 @@
     dlg.addEventListener('cancel', (e) => {
       e.preventDefault()
       if (pending) return clearPending()
+      if (!q('.fx-menu').hidden) { closeMenu(); return }
       if (!q('.fx-runpop').hidden) { q('.fx-runpop').hidden = true; return }
       if (!q('.fx-verpop').hidden) { q('.fx-verpop').hidden = true; return }
       if (!q('.fx-recoverpop').hidden) { q('.fx-recoverpop').hidden = true; return }
@@ -1229,7 +1320,13 @@
       case 'fc-save': save(); break
       case 'fc-run': openRunPanel(null); break
       case 'fc-debug': openRunPanel(sel); break
+      case 'fc-more': toggleMenu(); break
       case 'fc-versions': openVersions(); break
+      case 'fc-lib-mode': {
+        const [key, kind] = v.split(':')
+        if (LIB_MODES[key]?.modes.some(([k]) => k === kind)) { libMode[key] = kind; renderLibrary() }
+        break
+      }
       case 'fc-add': {
         const stage = q('.fx-stage')
         const cx = (stage.clientWidth / 2 - view.x) / view.z - NW / 2
@@ -1424,6 +1521,7 @@
     pending = null
     bottomOpen = running
     activeTab = 'rec'
+    closeMenu()
     q('.fx-runpop').hidden = true
     q('.fx-verpop').hidden = true
     q('.fx-recoverpop').hidden = true
@@ -1473,13 +1571,17 @@
 .flowx button.icon { padding: 5px; color: var(--muted); }
 .flowx button.icon:hover { color: var(--ink); }
 .fx-shell { display: grid; grid-template-rows: 50px minmax(0, 1fr) auto; height: 100%; }
-.fx-top { display: flex; align-items: center; gap: 9px; padding: 0 12px; border-bottom: 1px solid var(--rule); background: var(--surface); }
+.fx-top { display: flex; align-items: center; gap: 10px; padding: 0 12px; border-bottom: 1px solid var(--rule); background: var(--surface); min-width: 0; }
 .fx-top .fx-back { color: var(--muted); flex: none; }
 .fx-top .fx-back:hover { color: var(--ink); }
-.fx-top .fx-name { width: 230px; flex: none; font-weight: 600; border-color: transparent; background: transparent; }
+.fx-title { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 8px; }
+.fx-top .fx-name { flex: 1 1 160px; width: auto; min-width: 110px; max-width: 260px; font-weight: 600; border-color: transparent; background: transparent; }
 .fx-top .fx-name:hover, .fx-top .fx-name:focus { border-color: var(--rule); background: var(--surface); }
 .fx-top button { flex: none; font-size: 13px; }
-.fx-saved { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); flex: none; }
+.fx-topgroups { display: flex; align-items: center; gap: 8px; flex: none; }
+.fx-tgroup { display: flex; align-items: center; gap: 6px; flex: none; }
+.fx-tgroup + .fx-tgroup { padding-left: 8px; border-left: 1px solid var(--rule); }
+.fx-saved { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); flex: none; white-space: nowrap; }
 .fx-dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
 .fx-dot-ok { background: var(--ok); }
 .fx-dot-warn { background: var(--fx-warn); }
@@ -1492,6 +1594,11 @@
 .fx-libitem small { color: var(--sub); font-size: 10.5px; max-width: 74px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fx-libitem svg { width: 15px; height: 15px; color: var(--muted); }
 .fx-libitem:hover svg { color: var(--accent); }
+.fx-libentry { margin: 2px 0 4px; }
+.fx-libmodes { display: flex; flex-wrap: wrap; gap: 4px; padding: 2px 4px 6px 28px; }
+.fx-libmodes button { font-size: 11.5px; padding: 2px 7px; border-radius: 6px; border: 1px solid var(--rule); color: var(--muted); background: var(--surface); }
+.fx-libmodes button:hover { color: var(--ink); border-color: var(--accent); }
+.fx-libmodes button.active { color: var(--accent); border-color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, var(--surface)); }
 .fx-stage { position: relative; overflow: hidden; min-width: 0; min-height: 0; touch-action: none;
   background-image: radial-gradient(circle, var(--rule) 1px, transparent 1px); background-size: 24px 24px; cursor: default; }
 .fx-world { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
@@ -1588,9 +1695,16 @@
 .fx-resrow small { color: var(--sub); }
 .fx-resimg { max-height: 170px; max-width: 100%; border-radius: 7px; margin-top: 7px; display: block; }
 .fx-resrow audio { width: 100%; margin-top: 7px; height: 32px; }
-.fx-pop { position: absolute; top: 58px; right: 14px; width: 342px; max-height: calc(100% - 80px); overflow-y: auto;
+.fx-pop { position: absolute; top: 58px; right: 14px; width: min(342px, calc(100% - 24px)); max-width: calc(100% - 24px); max-height: calc(100% - 80px); overflow-y: auto;
   background: var(--surface); border: 1px solid var(--rule); border-radius: 13px; padding: 14px 16px; z-index: 40;
   box-shadow: 0 14px 44px #18102b3a; scrollbar-width: thin; }
+.fx-menu { width: auto; min-width: 220px; max-width: min(300px, calc(100% - 24px)); padding: 6px; }
+.fx-menu button { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; width: 100%; text-align: left; padding: 8px 10px; border-radius: 8px; font-size: 13px; color: var(--ink); }
+.fx-menu button:hover, .fx-menu button:focus-visible { background: var(--soft); }
+.fx-menu button > span { display: flex; align-items: center; gap: 8px; font-weight: 500; }
+.fx-menu button svg { width: 15px; height: 15px; color: var(--muted); flex: none; }
+.fx-menu button small { font-size: 11.5px; color: var(--muted); padding-left: 23px; white-space: normal; }
+.fx-menu-sep { height: 1px; background: var(--rule); margin: 5px 4px; }
 .fx-pop h4 { font-size: 14px; margin-bottom: 8px; }
 .fx-popbtns { justify-content: flex-end; margin-top: 12px; }
 .fx-verrow { display: flex; align-items: center; gap: 8px; padding: 6px 0; border-bottom: 1px solid var(--rule); font-size: 12.5px; }
@@ -1598,7 +1712,18 @@
 .fx-closepop { left: 50%; right: auto; transform: translateX(-50%); top: 34%; }
 .fx-toast { position: absolute; left: 50%; bottom: 22px; transform: translateX(-50%); background: #2f3041; color: #fff;
   padding: 9px 16px; border-radius: 9px; font-size: 13px; display: none; z-index: 60; max-width: 80%; }
-@media (max-width: 980px) { .fx-main { grid-template-columns: 180px minmax(0, 1fr) 250px; } .fx-top .fx-name { width: 140px; } }
+@media (max-width: 1120px) {
+  .fx-main { grid-template-columns: 200px minmax(0, 1fr) 280px; }
+  .fx-top { gap: 8px; padding: 0 10px; }
+  .fx-top .fx-btn-label { display: none; }
+  .fx-top .btn { padding: 6px 9px; }
+}
+@media (max-width: 980px) {
+  .fx-main { grid-template-columns: 172px minmax(0, 1fr) 240px; }
+  .fx-top .fx-name { min-width: 96px; }
+  .fx-saved-text { display: none; }
+  .fx-libmodes { padding-left: 4px; }
+}
 `
     document.head.appendChild(st)
   }
