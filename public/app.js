@@ -2368,13 +2368,16 @@ function syncLog() {
 function patch({ type, sessionId, payload: p }) {
   if (type === 'providers_updated' && p?.mappingChanged?.length) {
     const lines = p.mappingChanged.map((c) => (c.id || '') + ': ' + (c.from || '?') + ' → ' + (c.to || '?')).join('\n')
-    show('模型映射已更新', '<p>以下模型的上游映射发生变化，能力已重新识别：</p><pre class="output">' + esc(lines) + '</pre>', '知道了', null)
+    // 有对话框打开时不抢占 modal（避免覆盖设置/确认框），改用长 toast 提示；
+    // 通知框的「知道了」走回调关闭（callback 为 null 时提交不会关闭对话框）。
+    if (modal.open) toast('模型映射已更新：' + lines.replace(/\n/g, '；'), 15000)
+    else show('模型映射已更新', '<p>以下模型的上游映射发生变化，能力已重新识别：</p><pre class="output">' + esc(lines) + '</pre>', '知道了', () => {})
     const pseq = ++providersRefreshSeq, mseq = ++modelsRefreshSeq
     fetch('/state').then((r) => r.json()).then((j) => {
       if (pseq !== providersRefreshSeq || !j.payload?.providers) return
       data.providers = j.payload.providers
       if (mseq === modelsRefreshSeq) data.models = j.payload.models
-      if (modal.open && settingsCategory === 'models') renderSettingsPanel()
+      if (modal.open && modal.classList.contains('settings-modal') && settingsCategory === 'models') renderSettingsPanel()
     }).catch(() => {})
     return
   }

@@ -270,10 +270,17 @@ export async function engine(home, workflows, registry) {
       if (old?.api && old.api !== api && entry.api === old.api) delete entry.api
       // 用户手动覆盖标记（UI 高级编辑传 manualFields）；其余字段自动解析。
       // 没有任何来源时不要写入空对象：旧配置（缺少 capabilitySources）才能保持 legacy 识别。
-      const mergedSources = { ...(oldModels.get(modelId)?.capabilitySources || {}), ...(m.capabilitySources || {}) }
+      const oldModel = oldModels.get(modelId)
+      const mergedSources = { ...(oldModel?.capabilitySources || {}), ...(m.capabilitySources || {}) }
       for (const f of manual) {
         if (entry[f] != null) mergedSources[f] = 'user'
         else delete mergedSources[f]
+      }
+      // 旧配置模型（原无 capabilitySources）的既有字段：未被本次标为 gateway/user 的继续按 legacy 保护，
+      // 避免「获取模型」只填部分字段后其余手写旧值被目录/库值覆盖。
+      if (oldModel && oldModel.capabilitySources == null) {
+        for (const f of ['name', 'contextWindow', 'maxTokens', 'reasoning', 'input', 'thinkingLevelMap'])
+          if (mergedSources[f] == null && entry[f] != null) mergedSources[f] = 'legacy'
       }
       if (Object.keys(mergedSources).length) entry.capabilitySources = mergedSources
       else delete entry.capabilitySources
@@ -309,6 +316,8 @@ export async function engine(home, workflows, registry) {
     // them (e.g. endpoint origin/protocol changed) so old auth never leaks.
     if (!extras.headers) delete cfg.providers[id].headers
     await commitProviders(previous, cfg, id)
+    // 保存/改地址后清除该供应商的未返回计数，避免旧计数影响后续刷新。
+    for (const k of [...missingModelCounts.keys()]) if (k.startsWith(id + '/')) missingModelCounts.delete(k)
     return providerList().find((p) => p.id === id)
   }
   // Re-discover upstream capabilities for an existing provider and update its
@@ -326,6 +335,7 @@ export async function engine(home, workflows, registry) {
         }
       }
     }
+    if (cleaned.capabilitySources && Object.keys(cleaned.capabilitySources).length === 0) delete cleaned.capabilitySources
     delete cleaned.declared
     return cleaned
   }
@@ -364,7 +374,12 @@ export async function engine(home, workflows, registry) {
       r.model.declared = gatewayDeclared(gw)
       return r.model
     })
-    await commitProviders(previous, cfg, id)
+    try {
+      await commitProviders(previous, cfg, id)
+    } catch (error) {
+      for (const k of [...missingModelCounts.keys()]) if (k.startsWith(id + '/')) missingModelCounts.delete(k)
+      throw error
+    }
     const view = providerList().find((x) => x.id === id)
     return { ...view, mappingChanged }
   }
