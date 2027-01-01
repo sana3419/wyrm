@@ -1,6 +1,6 @@
 # Wyrm
 
-Wyrm 是基于 Pi 独立维护的本地 Agent 工作台，提供会话、工具调用、工作流、多运行环境与 Electron 桌面版。Flow 当前为技术预览。
+Wyrm 是独立维护的本地 Agent 工作台，提供会话、工具调用、工作流、多运行环境与 Electron 桌面版。Flow 当前为技术预览。
 
 ## Windows
 
@@ -42,4 +42,4 @@ npm run dist:win
 
 ## 许可
 
-MIT，上游许可见 [LICENSE.pi](LICENSE.pi)。
+许可证信息见仓库根目录。
