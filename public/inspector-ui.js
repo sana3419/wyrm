@@ -72,9 +72,8 @@ function insPermissionState() {
   return { effective, scope }
 }
 const permissionGlyph = (mode) => ({ ask: 'shield-check', read: 'eye', plan: 'list-checks', full: 'shield-off' }[mode] || 'shield-check')
-function insPermissionPicker(effective) {
+function insPermissionPicker(effective, scope) {
   // 固定解释移入悬停提示：行内只保留模式名，范围（工作区/Host · 环境）也并入提示。
-  const { scope } = insPermissionState()
   const desc = permissionDescriptions[effective.mode] || ''
   return btn('permissionpick', esc(permissionNames[effective.mode] || '询问') + icon('chevron-down'),
     'permission-picker' + (effective.mode === 'full' ? ' full-access' : ''), '',
@@ -82,10 +81,10 @@ function insPermissionPicker(effective) {
 }
 // 草稿态（尚无运行记录）单独展示权限；会话概览中权限并入运行状态分区。
 function insPermissionGroup() {
-  const { effective } = insPermissionState()
+  const { effective, scope } = insPermissionState()
   return '<section class="ins-group ins-permission"><header class="ins-head">' +
     icon(permissionGlyph(effective.mode)) +
-    '<h3>权限</h3><span class="grow"></span>' + insPermissionPicker(effective) +
+    '<h3>权限</h3><span class="grow"></span>' + insPermissionPicker(effective, scope) +
     '</header></section>'
 }
 
@@ -114,9 +113,10 @@ function insRunGroup() {
     extra = '<div class="ins-notice warn">' + icon('shield-alert') +
       '<div class="grow"><b>等待计划批准</b><p>请在下方「执行计划」区批准或拒绝；工具级审批仍在消息输入区确认。</p></div></div>'
   // 空闲不再附加说明段落；失败合并为单个可展开状态行，避免重复展示。
+  const permission = insPermissionState()
   const rowInner = '<span class="env-dot ' + dot + '" aria-hidden="true"></span>' +
     '<b class="grow ellipsis">' + esc(state.label) + '</b>' +
-    (dur ? '<small>' + esc(dur) + '</small>' : '') + insPermissionPicker(insPermissionState().effective)
+    (dur ? '<small>' + esc(dur) + '</small>' : '') + insPermissionPicker(permission.effective, permission.scope)
   const row = state.key === 'failed'
     ? '<details class="ins-run-details"><summary class="ins-row ins-run-state failed">' + rowInner + '</summary>' +
       '<p class="ins-note">可在对话中查看错误信息后重新发送。</p></details>'

@@ -1654,10 +1654,8 @@ async function beginEdit(s, index, keepAttachments = null) {
 // 编辑回收附件时使用的保留集合：编辑请求时前端声明的 keepAttachments，加上各客户端登记的
 // 待发送附件（其他标签页/会话/草稿里仍持有的同内容附件）。
 function editKeepIds(edit) {
-  // 在回收时点实时合并客户端待发送登记（编辑期间其他客户端丢弃的 id 不再被冻结保留）。
-  const keep = new Set(edit.keepAttachments || [])
-  for (const id of clientPendingUnion()) keep.add(id)
-  return keep
+  // 回收时点实时合并客户端待发送登记（编辑期间其他客户端丢弃的 id 不再被冻结保留）。
+  return clientKeepAttachments({ keepAttachments: edit.keepAttachments || [] })
 }
 function restoreEdit(s, edit, reason) {
   const attempted = s.messages[edit.index]

@@ -726,10 +726,6 @@
     walk(runInfo.outputs, 0)
     return [...found.values()]
   }
-  // 文本类资源判定：与会话附件的文本判定同一口径（MIME 前缀 + 扩展名兜底）。
-  const resIsText = (r) =>
-    /^(text\/|application\/(json|javascript|xml|x-yaml|yaml|toml|markdown))/.test(r.mimeType || '') ||
-    /\.(md|markdown|txt|json|js|mjs|cjs|ts|tsx|jsx|py|go|rs|java|c|h|cpp|hpp|css|scss|html|vue|svelte|sh|bash|yml|yaml|toml|ini|cfg|conf|csv|log|sql)$/i.test(r.name || '')
   function b64Bytes(data) {
     const bin = atob(data)
     const bytes = new Uint8Array(bin.length)
@@ -741,14 +737,14 @@
     if (!list.length) return ''
     return `<div class="fx-pad">${list.map((r) => {
       const mime = r.mimeType || ''
-      const kindIcon = mime.startsWith('image/') ? 'image' : mime.startsWith('audio/') ? 'volume-2' : mime.startsWith('video/') ? 'video' : resIsText(r) ? 'file-text' : 'file'
+      const kindIcon = mime.startsWith('image/') ? 'image' : mime.startsWith('audio/') ? 'volume-2' : mime.startsWith('video/') ? 'video' : attIsText(r) ? 'file-text' : 'file'
       const cached = resCache.get(r.id)
       let preview = ''
       if (cached) {
         if (mime.startsWith('image/')) preview = `<img class="fx-resimg" src="data:${esc(mime)};base64,${cached.data}" alt="${esc(r.name)}">`
         else if (mime.startsWith('audio/')) preview = `<audio controls src="data:${esc(mime)};base64,${cached.data}"></audio>`
         else if (mime.startsWith('video/')) preview = `<video controls class="fx-resvideo" src="data:${esc(mime)};base64,${cached.data}"></video>`
-        else if (resIsText(r)) {
+        else if (attIsText(r)) {
           let text = ''
           try { text = new TextDecoder().decode(b64Bytes(cached.data)) } catch { text = '（文本解码失败，请下载查看）' }
           preview = `<pre class="fx-pre">${esc(cut(text, 20000))}</pre>`
