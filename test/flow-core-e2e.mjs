@@ -29,6 +29,7 @@ const api = async (action, params = {}) => {
 const runCase = async (name, fn) => {
   try { await fn() } catch (e) { fail++; console.log('  ✗', name, e.stack || e.message) }
 }
+const state = async () => (await (await fetch('http://127.0.0.1:4393/state')).json()).payload
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 await import(ROOT + 'packages/coding-agent/src/core/workbench/http.mjs')
 await delay(900)
@@ -125,10 +126,19 @@ try {
     const workflow = { id: 'caller-context', name: '调用上下文', nodes: [{ id: 's', kind: 'set', params: { value: 'ok' } }], edges: [] }
     await api('flow_save', { workflow })
     const runId = 'fr-caller-context'
-    await api('flow_run', { id: workflow.id, runId, cwd: process.cwd(), callerSessionId: sessionId })
+    await api('flow_run', { id: workflow.id, runId, callerSessionId: sessionId })
     const run = await api('flow_run_get', { runId })
     ok('业务 ID 动作仍绑定发起会话', run.owner === sessionId, JSON.stringify(run))
-    ok('工作目录持久化', run.cwd === process.cwd(), JSON.stringify(run.cwd))
+    ok('未传 cwd 时继承发起会话目录', run.cwd === process.cwd(), JSON.stringify(run.cwd))
+    const snapshot = await state()
+    const source = snapshot.sessions.find((item) => item.id === sessionId)
+    ok('Flow 画布运行写入会话运行历史', source.runs.some((item) => (item.id ?? item) === runId))
+    ok('Flow 画布运行更新会话最近运行', source.lastRun?.id === runId && source.lastRun?.status === 'completed')
+    const slashSession = await api('create_and_prompt', { text: '/run ' + workflow.id, cwd: process.cwd(), environmentId: 'local', model: '' })
+    await delay(500)
+    const slashSnapshot = await state()
+    const slashSource = slashSnapshot.sessions.find((item) => item.id === slashSession.id)
+    ok('/run 新版 Flow 走同一运行器并写入历史', slashSource.runs.length === 1 && slashSource.lastRun?.workflowId === workflow.id)
     let duplicate = false
     try { await api('flow_run', { id: workflow.id, runId, cwd: process.cwd() }) } catch (e) { duplicate = e.code === 'EEXIST' }
     ok('重复 runId 被拒绝', duplicate)

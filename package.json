@@ -1,6 +1,6 @@
 {
   "name": "wyrm-workbench",
-  "version": "0.7.2",
+  "version": "0.7.3",
   "private": true,
   "type": "module",
   "description": "Wyrm local Agent workbench",
@@ -25,7 +25,8 @@
   },
   "scripts": {
     "start": "node server.mjs",
-    "build": "node scripts/build.mjs",
+    "build": "node scripts/build.mjs && node scripts/build-backend.mjs",
+    "build:backend": "node scripts/build-backend.mjs",
     "build:bridge": "node scripts/build-bridge.mjs",
     "prepare": "npm run build",
     "desktop": "electron .",
@@ -60,6 +61,7 @@
     "@resvg/resvg-js": "2.6.2",
     "electron": "45.8.3",
     "electron-builder": "26.18.0",
+    "esbuild": "^0.28.2",
     "typescript": "5.9.3"
   },
   "workspaces": [

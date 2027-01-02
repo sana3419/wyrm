@@ -133,7 +133,7 @@ function insEnvironmentGroup() {
   const busyConn = envBusy(envId)
   const envRow = '<div class="ins-row ins-connector">' + icon(envIcon(env?.type || (envId === 'local' ? 'local' : undefined))) +
     '<span class="grow ellipsis" title="' + esc(envName(envId)) + '">' + esc(envName(envId)) + '</span>' +
-    ib('envmanage', 'settings-2', '管理运行环境', '', 'tiny ins-hover') +
+    btn('envmanage', icon('settings-2') + '管理环境', 'outline tiny') +
     '<span class="ins-env-status">' +
     (envId === 'local' ? '' : '<small>' + esc(envConnectionNames[state] || state) + '</small>') +
     envDot(envId) + '</span></div>'
@@ -201,7 +201,84 @@ function insPlanSteps(plan) {
       label[p.status] + ' · 点击切换状态')).join('')
 }
 
+function insPlanEditor(draft) {
+  const rows = draft.steps.map((step, index) => '<div class="plan-edit-row" data-plan-index="' + index + '">' +
+    '<span class="plan-step-index" aria-hidden="true">' + (index + 1) + '</span>' +
+    '<input data-plan-title aria-label="步骤 ' + (index + 1) + '" placeholder="填写步骤，可粘贴多行" value="' + esc(step.title || '') + '">' +
+    '<div class="plan-step-actions">' +
+    '<button type="button" data-plan-action="up" title="上移">' + icon('chevron-up') + '</button>' +
+    '<button type="button" data-plan-action="down" title="下移">' + icon('chevron-down') + '</button>' +
+    '<button type="button" data-plan-action="remove" title="移除步骤">' + icon('x') + '</button></div></div>').join('')
+  return insGroup('执行计划', 'list-checks',
+    '<div id="plan-inline-editor"><div class="plan-edit-rows">' + rows + '</div>' +
+    '<div class="row plan-inline-actions"><button type="button" class="outline tiny" data-plan-action="add">' + icon('plus') + '添加步骤</button>' +
+    '<span class="grow"></span>' + btn('plancancelinline', '取消', 'outline tiny') + btn('plansaveinline', '保存计划', 'primary tiny') + '</div>' +
+    '<p class="ins-note">直接在这里编辑；Enter 新增下一步。</p></div>')
+}
+
+function bindInlinePlanEditor() {
+  const root = document.getElementById('plan-inline-editor')
+  if (!root || typeof planEditDraft === 'undefined' || !planEditDraft) return
+  const draft = planEditDraft
+  const focusRow = (index) => requestAnimationFrame(() => root.querySelector('[data-plan-index="' + index + '"] input')?.focus())
+  root.oninput = (event) => {
+    const input = event.target.closest('[data-plan-title]')
+    if (!input) return
+    const row = input.closest('[data-plan-index]')
+    draft.steps[Number(row.dataset.planIndex)].title = input.value
+  }
+  root.onclick = (event) => {
+    const button = event.target.closest('[data-plan-action]')
+    if (!button) return
+    event.preventDefault()
+    event.stopPropagation()
+    const action = button.dataset.planAction
+    if (action === 'add') {
+      if (draft.steps.length >= 60) return toast('计划最多 60 步')
+      draft.steps.push({ id: crypto.randomUUID(), title: '', status: 'pending' })
+      inspector()
+      focusRow(draft.steps.length - 1)
+      return
+    }
+    const row = button.closest('[data-plan-index]')
+    const index = Number(row.dataset.planIndex)
+    if (action === 'up' && index > 0) [draft.steps[index - 1], draft.steps[index]] = [draft.steps[index], draft.steps[index - 1]]
+    else if (action === 'down' && index < draft.steps.length - 1) [draft.steps[index + 1], draft.steps[index]] = [draft.steps[index], draft.steps[index + 1]]
+    else if (action === 'remove') {
+      draft.steps.splice(index, 1)
+      if (!draft.steps.length) draft.steps.push({ id: crypto.randomUUID(), title: '', status: 'pending' })
+    } else return
+    inspector()
+    focusRow(Math.max(0, index - (action === 'remove' ? 1 : 0)))
+  }
+  root.onkeydown = (event) => {
+    if (event.key !== 'Enter' || event.isComposing || !event.target.matches('[data-plan-title]')) return
+    event.preventDefault()
+    const row = event.target.closest('[data-plan-index]')
+    const index = Number(row.dataset.planIndex)
+    if (draft.steps.length >= 60) return toast('计划最多 60 步')
+    draft.steps.splice(index + 1, 0, { id: crypto.randomUUID(), title: '', status: 'pending' })
+    inspector()
+    focusRow(index + 1)
+  }
+  root.onpaste = (event) => {
+    if (!event.target.matches('[data-plan-title]')) return
+    const lines = event.clipboardData.getData('text').split(/\r?\n/).map((line) => line.trim()).filter(Boolean)
+    if (lines.length < 2) return
+    event.preventDefault()
+    const row = event.target.closest('[data-plan-index]')
+    const index = Number(row.dataset.planIndex)
+    event.target.value = lines.shift()
+    draft.steps[index].title = event.target.value
+    if (draft.steps.length + lines.length > 60) return toast('计划最多 60 步')
+    draft.steps.splice(index + 1, 0, ...lines.map((title) => ({ id: crypto.randomUUID(), title, status: 'pending' })))
+    inspector()
+    focusRow(index + lines.length)
+  }
+}
+
 function insPlanGroup() {
+  if (typeof planEditDraft !== 'undefined' && planEditDraft?.sessionId === id) return insPlanEditor(planEditDraft)
   const plan = s.plan || []
   const done = plan.filter((p) => p.status === 'completed').length
   const currentStep = plan.find((p) => p.status === 'in_progress' || p.status === 'retrying')

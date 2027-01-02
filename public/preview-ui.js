@@ -1,8 +1,6 @@
 // Embedded preview workspace. Lives inside the current Wyrm window and reuses
 // the existing workbench theme, file APIs, artifact APIs and renderers.
 ;(() => {
-  const dlg = document.getElementById('previewDialog')
-  if (!dlg) return
   let current = null
   let mode = 'preview'
   let siblings = []
@@ -46,23 +44,27 @@
     return textPreview(text, mimeOf(), current.name || current.path)
   }
 
-  function render() {
-    if (!current) return
+  function renderHtml() {
+    if (!current) return ''
     const name = current.name || nameOf(current.path)
     const path = current.path || current.sourceNode || current.id || ''
     const meta = [mimeOf(), current.size != null ? current.size + ' bytes' : '', current.truncated ? '内容已截断' : ''].filter(Boolean).join(' · ')
-    dlg.innerHTML = `<div class="pv-shell">
+    const maximized = typeof window.wyrmPreviewMaximized === 'function' ? window.wyrmPreviewMaximized() : true
+    return `<div class="pv-shell">
       <header class="pv-toolbar">
         <div class="grow pv-title"><b>${esc(name)}</b><small class="fx-ellipsis" title="${esc(path)}">${esc(path)}</small></div>
         <div class="pv-modes" role="group" aria-label="预览模式">
           <button type="button" class="${mode === 'preview' ? 'active' : ''}" data-pv-mode="preview">Preview</button>
           <button type="button" class="${mode === 'code' ? 'active' : ''}" data-pv-mode="code">Code</button>
         </div>
-        <button type="button" class="btn outline" data-pv-action="copy">${icon('copy')}复制</button>
-        <button type="button" class="btn outline" data-pv-action="download">${icon('download')}下载</button>
-        <button type="button" class="btn outline" data-pv-action="chat">${icon('message-square-plus')}添加到对话</button>
-        <button type="button" class="btn outline" data-pv-action="terminal">${icon('terminal')}插入终端</button>
-        <button type="button" class="icon" data-pv-action="close" title="关闭预览">${icon('x')}</button>
+        <div class="pv-actions">
+          <button type="button" class="icon" data-pv-action="copy" title="复制">${icon('copy')}</button>
+          <button type="button" class="icon" data-pv-action="download" title="下载">${icon('download')}</button>
+          <button type="button" class="icon" data-pv-action="chat" title="添加到对话">${icon('message-square-plus')}</button>
+          <button type="button" class="icon" data-pv-action="terminal" title="插入终端">${icon('terminal')}</button>
+          <button type="button" class="icon" data-pv-action="maximize" title="${maximized ? '还原预览宽度' : '加宽预览'}">${icon(maximized ? 'minimize-2' : 'maximize-2')}</button>
+          <button type="button" class="icon" data-pv-action="close" title="关闭预览">${icon('x')}</button>
+        </div>
       </header>
       <div class="pv-main">
         <aside class="pv-side">${outlineHtml()}</aside>
@@ -70,10 +72,9 @@
       </div>
       <footer class="pv-meta">${esc(meta)}</footer>
     </div>`
-    if (typeof localIcons === 'function') localIcons(dlg)
   }
 
-  async function open(data) {
+  function open(data) {
     if (!data) return
     current = { ...data, name: data.name || nameOf(data.path) }
     mode = 'preview'
@@ -83,14 +84,26 @@
       api('list_files', { relativePath: dir || '.' }).then((r) => {
         if (!current || current.path !== data.path) return
         siblings = (r.items || r.dirs || []).filter((x) => x.name !== current.name).slice(0, 100)
-        render()
+        refresh()
       }).catch(() => {})
     }
-    render()
-    if (!dlg.open) dlg.showModal()
+    if (typeof window.wyrmShowPreview === 'function') window.wyrmShowPreview(current)
   }
 
-  function close() { if (dlg.open) dlg.close() }
+  function clear() {
+    current = null
+    mode = 'preview'
+    siblings = []
+  }
+
+  function close() {
+    if (typeof window.wyrmClosePreview === 'function') window.wyrmClosePreview()
+    else clear()
+  }
+
+  function refresh() {
+    if (typeof window.wyrmRefreshPreview === 'function') window.wyrmRefreshPreview()
+  }
 
   async function copy() {
     if (!current) return
@@ -104,17 +117,16 @@
     if (!current) return
     try {
       let blob
-      if (current.previewData || current.image) {
+      if (current.path && typeof api === 'function') {
+        const r = await api('download_file', { relativePath: current.path })
+        blob = new Blob([Uint8Array.from(atob(r.data), (c) => c.charCodeAt(0))], { type: r.mime || mimeOf() })
+      } else if (current.previewData || current.image) {
         const uri = current.previewData || current.image
         const [head, data] = uri.split(',', 2)
         const mime = head.match(/data:([^;]+)/)?.[1] || mimeOf()
         const bytes = Uint8Array.from(atob(data), (c) => c.charCodeAt(0))
         blob = new Blob([bytes], { type: mime })
       } else if (isText()) blob = new Blob([textOf()], { type: mimeOf() })
-      else if (current.path && typeof api === 'function') {
-        const r = await api('download_file', { relativePath: current.path })
-        blob = new Blob([Uint8Array.from(atob(r.data), (c) => c.charCodeAt(0))], { type: r.mime || mimeOf() })
-      }
       if (!blob) return toast('该文件暂不支持直接下载')
       const url = URL.createObjectURL(blob)
       const a = document.createElement('a')
@@ -125,8 +137,16 @@
 
   async function addChat() {
     if (!current) return
-    if (current.artifact && typeof attAddArtifact === 'function') await attAddArtifact(current.artifact)
-    else if (current.path && typeof attAddWorkspaceFile === 'function') await attAddWorkspaceFile(current.path, current)
+    if (current.artifact && typeof attAddArtifact === 'function') {
+      if (current.artifact.content == null && current.artifact.id) {
+        const r = await api('resource_read', { id: current.artifact.id, maxBytes: 50 * 1024 * 1024 })
+        if (r.truncated) return toast('资源超过 50MB，无法添加到对话')
+        await attAddArtifact({
+          content: r.data,
+          meta: { encoding: 'base64', name: current.artifact.name || current.name, mimeType: current.artifact.mimeType || mimeOf() },
+        })
+      } else await attAddArtifact(current.artifact)
+    } else if (current.path && typeof attAddWorkspaceFile === 'function') await attAddWorkspaceFile(current.path, current)
     else return toast('暂无可添加的附件')
     toast('已添加到对话')
   }
@@ -140,25 +160,31 @@
     toast('已插入终端输入')
   }
 
-  dlg.addEventListener('click', async (e) => {
-    const modeBtn = e.target.closest('[data-pv-mode]')
-    if (modeBtn) { mode = modeBtn.dataset.pvMode; render(); return }
-    const fileBtn = e.target.closest('[data-pv-file]')
-    if (fileBtn && typeof window.wyrmOpenFilePreview === 'function') { window.wyrmOpenFilePreview(fileBtn.dataset.pvFile); return }
-    const outlineBtn = e.target.closest('[data-pv-outline]')
-    if (outlineBtn) {
-      const nodes = dlg.querySelectorAll('.file-markdown h1, .file-markdown h2, .file-markdown h3')
-      nodes[Number(outlineBtn.dataset.pvOutline)]?.scrollIntoView({ block: 'start' })
-      return
+  function bind(root) {
+    if (!root) return
+    root.onclick = async (event) => {
+      const modeBtn = event.target.closest('[data-pv-mode]')
+      if (modeBtn) { mode = modeBtn.dataset.pvMode; refresh(); return }
+      const fileBtn = event.target.closest('[data-pv-file]')
+      if (fileBtn && typeof window.wyrmOpenFilePreview === 'function') { window.wyrmOpenFilePreview(fileBtn.dataset.pvFile); return }
+      const outlineBtn = event.target.closest('[data-pv-outline]')
+      if (outlineBtn) {
+        const nodes = root.querySelectorAll('.file-markdown h1, .file-markdown h2, .file-markdown h3')
+        nodes[Number(outlineBtn.dataset.pvOutline)]?.scrollIntoView({ block: 'start' })
+        return
+      }
+      const action = event.target.closest('[data-pv-action]')?.dataset.pvAction
+      if (action === 'close') close()
+      else if (action === 'maximize') window.wyrmTogglePreviewMax?.()
+      else if (action === 'copy') copy()
+      else if (action === 'download') download()
+      else if (action === 'chat') addChat()
+      else if (action === 'terminal') addTerminal()
     }
-    const action = e.target.closest('[data-pv-action]')?.dataset.pvAction
-    if (action === 'close') close()
-    else if (action === 'copy') copy()
-    else if (action === 'download') download()
-    else if (action === 'chat') addChat()
-    else if (action === 'terminal') addTerminal()
-  })
-  dlg.addEventListener('cancel', (e) => { e.preventDefault(); close() })
+    root.onkeydown = (event) => {
+      if (event.key === 'Escape') { event.preventDefault(); close() }
+    }
+  }
 
-  window.PreviewWorkspace = { open, close, isOpen: () => dlg.open }
+  window.PreviewWorkspace = { open, close, clear, refresh, isOpen: () => !!current, renderHtml, bind }
 })()

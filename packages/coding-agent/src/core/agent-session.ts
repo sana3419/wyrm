@@ -217,6 +217,7 @@ export class AgentSession {
     _toolPromptGuidelines = new Map();
     _baseSystemPromptOptions;
     _outputStyle;
+    _systemPrompt;
     /** Prompt options after before_agent_start mutations for the active run. */
     _runSystemPromptOptions;
     constructor(config) {
@@ -226,6 +227,7 @@ export class AgentSession {
         this._scopedModels = config.scopedModels ?? [];
         this._resourceLoader = config.resourceLoader;
         this._outputStyle = config.outputStyle?.trim() || undefined;
+        this._systemPrompt = config.systemPrompt?.trim() || undefined;
         this._customTools = config.customTools ?? [];
         this.runtime = config.runtime;
         this._cwd = config.cwd;
@@ -1464,6 +1466,7 @@ export class AgentSession {
             appendSystemPrompt,
             sections: {
                 ...(this._outputStyle ? { output_style: '输出风格（不覆盖工具、权限、计划与品牌约束）：' + this._outputStyle } : {}),
+                ...(this._systemPrompt ? { agent_preset: this._systemPrompt } : {}),
                 ...(this._environmentContext ? { environment: this._environmentContext } : {}),
             },
             selectedTools: validToolNames,

@@ -55,6 +55,7 @@ const settingsCategories = [
   ['media', '媒体预设', 'image'], ['agent', 'Agent 预设', 'bot'], ['permissions', '权限与安全', 'shield-check'], ['search', '联网搜索', 'globe'],
   ['workspace', '工作区与 Git', 'folder-git'], ['environments', '运行环境', 'server'],
   ['notifications', '通知', 'bell'], ['hooks', 'Hooks', 'webhook'],
+  ['extensions', '插件管理', 'blocks'], ['tasks', '异步任务', 'list-clock'],
   ['data', '数据管理', 'database'], ['about', '关于 Wyrm', 'info'],
 ]
 function settingsRow(label, control, hint = '') {
@@ -91,6 +92,8 @@ function openSettingsPanel(category = 'general') {
     void refreshEnvironments().then(() => {
       if (modal.open && settingsCategory === 'environments' && !envEditing) renderSettingsPanel()
     })
+  if (['extensions', 'tasks'].includes(category) && typeof ManagementUI !== 'undefined')
+    void ManagementUI.load(category)
   renderSettingsPanel()
   if (!modal.open) modal.showModal()
   modal.querySelector('.settings-nav .active')?.focus({ preventScroll: true })
@@ -234,6 +237,8 @@ function settingsCategoryContent() {
     '<label>pre_tool</label><textarea name="hook_pre_tool" rows="2">' + esc((data.hookSelection?.pre_tool || []).join('\n')) + '</textarea>' +
     '<label>post_tool</label><textarea name="hook_post_tool" rows="2">' + esc((data.hookSelection?.post_tool || []).join('\n')) + '</textarea>' +
     '<label>session_end</label><textarea name="hook_session_end" rows="2">' + esc((data.hookSelection?.session_end || []).join('\n')) + '</textarea>'
+  if (settingsCategory === 'extensions') return ManagementUI.pluginsHtml()
+  if (settingsCategory === 'tasks') return ManagementUI.tasksHtml()
   if (settingsCategory === 'data') {
     const trashed = data.sessions.filter((s) => s.deletedAt)
     const archived = data.sessions.filter((s) => s.archivedAt && !s.deletedAt)
@@ -260,10 +265,10 @@ function agentPresetsHtml(st) {
     <div class="agent-preset-icon">${icon('bot')}</div>
     <div class="grow"><div><b>${esc(p.name)}</b> <small class="sub">${esc(p.id)}</small>${p.builtin ? ' <span class="tag gray">内置</span>' : ''}</div>
       <p class="hint">${esc(p.description || '')}</p>
-      <div class="agent-preset-tags"><span class="tag">${esc(p.model || '跟随会话')}</span><span class="tag gray">${{ inherit: '跟随会话', read: '只读', ask: '询问', full: '完全访问' }[p.permission] || p.permission}</span><span class="tag ${p.enabled ? 'ok' : 'gray'}">${p.enabled ? '已启用' : '已停用'}</span></div>
+      <div class="agent-preset-tags"><span class="tag">模型 · ${esc(p.model || '跟随会话')}</span><span class="tag gray">权限 · ${{ inherit: '跟随会话', read: '只读', ask: '询问', full: '完全访问' }[p.permission] || p.permission}</span><span class="tag ${p.enabled ? 'ok' : 'gray'}">${p.enabled ? '已启用' : '已停用'}</span></div>
     </div>
     <div class="agent-preset-ops">
-      ${btn('agentpresetuse', icon('play') + '使用', 'outline tiny', p.id)}
+      ${p.enabled ? btn('agentpresetuse', icon('play') + '使用', 'outline tiny', p.id) : ''}
       ${ib('agentpresetedit', 'pencil', '编辑预设', p.id, 'tiny')}
       ${ib('agentpresetduplicate', 'copy', '复制预设', p.id, 'tiny')}
       ${ib('agentpresetdelete', 'trash-2', '删除预设', p.id, 'tiny')}

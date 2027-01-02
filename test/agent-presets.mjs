@@ -27,6 +27,7 @@ await import(ROOT + 'packages/coding-agent/src/core/workbench/http.mjs')
 await new Promise((r) => setTimeout(r, 900))
 try {
   const presetsMod = await import(ROOT + 'packages/coding-agent/src/core/workbench/agent-presets.mjs')
+  const { composePresetTask } = await import('@wyrm/agent-core/runtime')
   const initial = await state()
   ok('默认内置预设已写入 settings', (initial.settings.agentPresets || []).length === 3)
   const listed = await api('agent_preset_list')
@@ -58,7 +59,7 @@ try {
   const preset = { id: 'p', name: 'P', version: 1, permission: 'read', model: 'm', effort: 'high', systemPrompt: 'SYS', outputFormat: 'OUT' }
   ok('权限钳制：父会话 read 覆盖预设 full', presetsMod.clampPresetPermission({ ...preset, permission: 'full' }, 'read', 'inherit') === 'read')
   ok('权限钳制：预设 read 限制用户 full', presetsMod.clampPresetPermission(preset, 'full', 'full') === 'read')
-  ok('提示词拼接包含角色、输出格式与任务', presetsMod.composePresetTask(preset, 'TASK').includes('SYS') && presetsMod.composePresetTask(preset, 'TASK').includes('OUT') && presetsMod.composePresetTask(preset, 'TASK').includes('TASK'))
+  ok('提示词拼接包含输出格式与任务', composePresetTask(preset, 'TASK').includes('OUT') && composePresetTask(preset, 'TASK').includes('TASK'))
   const snap = presetsMod.snapshotAgentPreset(preset, { model: 'm', effort: 'high', permission: 'read' })
   ok('预设快照包含版本与解析参数', snap.version === 1 && snap.model === 'm' && snap.permission === 'read')
 
@@ -78,13 +79,34 @@ try {
   const slashChild = source2.children.find((c) => c.presetId === 'regression-checker')
   ok('主会话斜杠命令可调用预设 Agent', !!slashChild && slashChild.preset?.name === '回归检查员')
 
+  // 真实模型子 Agent：预设模型、角色系统提示词和只读权限必须同时生效。
+  await api('provider_save', { id: 'mock', create: true, name: 'Mock', baseUrl: 'http://127.0.0.1:' + mock.port + '/v1', api: 'openai-completions', key: 'test-key', models: [{ id: 'mock-model', input: ['text'] }, { id: 'preset-model', input: ['text'] }] })
+  const rolePreset = await api('agent_preset_save', { preset: { name: '模型预设审查员', model: 'mock/preset-model', effort: 'medium', permission: 'read', systemPrompt: 'PRESET_SYSTEM_MARKER：你是只读审查员。', outputFormat: 'PRESET_OUTPUT_MARKER', enabled: true } })
+  const modelSession = await api('create_and_prompt', { text: '/scan', cwd: proj, environmentId: 'local', model: 'mock/mock-model', preferences: { permissionMode: 'full' } })
+  await new Promise((r) => setTimeout(r, 400))
+  await api('start_child', { id: modelSession.id, task: '检查预设执行链', name: '模型预设子代理', permission: 'inherit', presetId: rolePreset.id })
+  await new Promise((r) => setTimeout(r, 1800))
+  const afterModelPreset = await state()
+  const modelSource = afterModelPreset.sessions.find((x) => x.id === modelSession.id)
+  const modelChild = modelSource.children.find((c) => c.presetId === rolePreset.id)
+  const presetRequest = mock.requests.find((r) => r.model === 'preset-model')
+  ok('预设子 Agent 使用指定模型', modelChild?.model === 'mock/preset-model' && !!presetRequest, JSON.stringify({ child: modelChild, requests: mock.requests.map((r) => r.model) }))
+  ok('预设角色提示词进入系统消息', JSON.stringify(presetRequest?.messages).includes('PRESET_SYSTEM_MARKER'), JSON.stringify(presetRequest?.messages))
+  ok('预设输出格式进入任务', JSON.stringify(presetRequest?.messages).includes('PRESET_OUTPUT_MARKER'))
+  ok('预设只读权限不会被父会话 full 放大', modelChild?.permission === 'read')
+
+  await api('start_child', { id: modelSession.id, task: '手动只读检查', name: '手动只读', permission: 'read' })
+  await new Promise((r) => setTimeout(r, 1000))
+  const afterManualRead = await state()
+  const manualSource = afterManualRead.sessions.find((x) => x.id === modelSession.id)
+  ok('手动只读子 Agent 保持 read', manualSource.children.find((c) => c.name === '手动只读')?.permission === 'read')
+
   // 主 Agent 工具链：模拟模型直接调用 review_workspace({ presetId, task })。
-  await api('provider_save', { id: 'mock', create: true, name: 'Mock', baseUrl: 'http://127.0.0.1:' + mock.port + '/v1', api: 'openai-completions', key: 'test-key', models: [{ id: 'mock-model', input: ['text'] }] })
   mock.setToolCall('review_workspace', { presetId: 'code-reviewer', task: '检查工作区结构' })
-  const modelSession = await api('create_and_prompt', { text: '使用预设审查工作区', cwd: proj, environmentId: 'local', model: 'mock/mock-model', preferences: { permissionMode: 'full' } })
+  const toolSession = await api('create_and_prompt', { text: '使用预设审查工作区', cwd: proj, environmentId: 'local', model: 'mock/mock-model', preferences: { permissionMode: 'full' } })
   await new Promise((r) => setTimeout(r, 3000))
   const afterTool = await state()
-  const toolSource = afterTool.sessions.find((x) => x.id === modelSession.id)
+  const toolSource = afterTool.sessions.find((x) => x.id === toolSession.id)
   const toolChild = toolSource.children.find((c) => c.presetId === 'code-reviewer')
   ok('主 Agent 工具可调用预设 Agent', !!toolChild && toolChild.preset?.name === '代码审查员', JSON.stringify({ children: toolSource.children.map((c) => ({ name: c.name, preset: c.presetId, status: c.status })), messages: toolSource.messages.map((m) => ({ role: m.role, text: m.text?.slice(0, 120) })), requests: mock.requests.length }))
 } catch (error) {

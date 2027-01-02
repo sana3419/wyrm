@@ -969,8 +969,17 @@
     log((debugId ? '调试节点 ' + debugId : '开始运行') + ' · 环境 ' + envLabel(env))
     const t0 = performance.now()
     const { ui, ...runWf } = clone(wf)
+    const context = typeof window.wyrmFlowContext === 'function' ? window.wyrmFlowContext() : null
     try {
-      const r = await api(debugId ? 'flow_debug' : 'flow_run', { workflow: runWf, params, environmentId: env, ...(debugId ? { nodeId: debugId } : {}) })
+      const r = await api(debugId ? 'flow_debug' : 'flow_run', {
+        workflow: runWf,
+        params,
+        environmentId: env,
+        ...(context?.sessionId ? { id: context.sessionId } : {}),
+        ...(context?.cwd ? { cwd: context.cwd } : {}),
+        ...(context?.model ? { model: context.model } : {}),
+        ...(debugId ? { nodeId: debugId } : {}),
+      })
       runInfo = { ...r, ms: Math.round(performance.now() - t0), params, debugId, env, at: Date.now() }
       const count = Object.keys(r.scope?.nodes || {}).length
       log('运行完成 · ' + count + ' 个节点 · ' + runInfo.ms + ' ms')
@@ -1110,7 +1119,8 @@
       renderTop(); renderBottom(); renderStatusBadges()
       log('运行恢复 ' + runId + ' · ' + envLabel(prior.environmentId || 'local'))
       const t0 = performance.now()
-      const r = await api('flow_resume', { id: wf.id, runId, params: prior.params || {}, environmentId: prior.environmentId, cwd: prior.cwd })
+      const context = typeof window.wyrmFlowContext === 'function' ? window.wyrmFlowContext() : null
+      const r = await api('flow_resume', { id: wf.id, runId, params: prior.params || {}, environmentId: prior.environmentId, cwd: prior.cwd, ...(context?.sessionId ? { id: context.sessionId } : {}) })
       runInfo = { ...r, runId, ms: Math.round(performance.now() - t0), params: prior.params || {}, env: prior.environmentId || 'local', at: Date.now(), resumed: true }
       log('运行恢复完成 · ' + runInfo.ms + ' ms')
       notify('运行恢复完成')

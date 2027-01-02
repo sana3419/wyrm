@@ -1,7 +1,7 @@
 // Flow 工作台服务：组合 能力注册/Flow引擎/资源/任务/媒体，供 UI 与 Agent 共用。
 import { createCapabilityRegistry } from '../flow/capability.mjs'
 import { FLOW_LIMITS, runFlow, validateFlow } from '../flow/flow-engine.mjs'
-import { FLOW_WORKFLOW_SCHEMA, isFlowWorkflow } from '@wyrm/agent-core/runtime'
+import { FLOW_WORKFLOW_SCHEMA, isFlowWorkflow, check } from '@wyrm/agent-core/runtime'
 import * as resources from '../flow/resources.mjs'
 import * as tasks from '../flow/tasks.mjs'
 import * as media from '../flow/media.mjs'
@@ -59,6 +59,32 @@ export function createFlowService({ home, registry, environments, backend, store
     }
   }
   const loadFlow = (id) => store.get(safeId(id, '工作流')) || null
+  const archiveRoot = path.join(home, 'workflow-archive')
+  const trashRoot = path.join(home, 'workflow-trash')
+  const moveFlow = (id, targetRoot, { restore = false, trash = false } = {}) => {
+    const safe = safeId(id, '工作流')
+    const sourceRoot = restore ? archiveRoot : path.join(home, 'workflows')
+    const source = path.join(sourceRoot, safe)
+    const targetName = trash ? safe + '-' + Date.now().toString(36) : safe
+    const target = path.join(targetRoot, targetName)
+    check(fs.existsSync(path.join(source, 'workflow.json')), restore ? '归档工作流不存在' : '工作流不存在')
+    check(!fs.existsSync(target), '目标已存在，未覆盖')
+    fs.mkdirSync(targetRoot, { recursive: true, mode: 0o700 })
+    fs.renameSync(source, target)
+    store.refresh(true)
+    return { id: safe, archived: !restore && !trash, deleted: trash, restored: restore }
+  }
+  const archiveFlow = (id) => moveFlow(id, archiveRoot)
+  const restoreFlow = (id) => moveFlow(id, path.join(home, 'workflows'), { restore: true })
+  const deleteFlow = (id) => moveFlow(id, trashRoot, { trash: true })
+  const listArchivedFlows = () => {
+    if (!fs.existsSync(archiveRoot)) return []
+    return fs.readdirSync(archiveRoot, { withFileTypes: true }).filter((entry) => entry.isDirectory()).map((entry) => {
+      let workflow = null
+      try { workflow = JSON.parse(fs.readFileSync(path.join(archiveRoot, entry.name, 'workflow.json'), 'utf8')) } catch {}
+      return workflow ? { ...workflow, id: workflow.id || entry.name } : null
+    }).filter(Boolean)
+  }
   const validate = (wf) => {
     if (!isFlowWorkflow(wf)) {
       try { store.validate(wf); return [] } catch (error) { return [{ node: null, message: error.message }] }
@@ -283,6 +309,7 @@ export function createFlowService({ home, registry, environments, backend, store
     startTasks: () => taskScheduler.start(),
     stopTasks: () => taskScheduler.stop(),
     validate, saveFlow, loadFlow,
+    archiveFlow, restoreFlow, deleteFlow, listArchivedFlows,
     listFlows: () => store.search(''),
     listVersions: (id) => store.versions(safeId(id, '工作流')),
     getVersion: (id, version) => store.getVersion(safeId(id, '工作流'), version),

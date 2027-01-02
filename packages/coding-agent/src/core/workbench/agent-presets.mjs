@@ -114,15 +114,6 @@ export function clampPresetPermission(preset, parentMode, requested = 'inherit')
   return rankPermission[Math.min(parentCap, presetCap, requestedRank)]
 }
 
-export function composePresetTask(preset, task) {
-  if (!preset) return task
-  return [
-    preset.systemPrompt?.trim(),
-    preset.outputFormat?.trim() ? '输出格式：\\n' + preset.outputFormat.trim() : '',
-    '任务：\\n' + task,
-  ].filter(Boolean).join('\\n\\n')
-}
-
 export function snapshotAgentPreset(preset, resolved) {
   if (!preset) return null
   return {
