@@ -110,6 +110,7 @@ let data,
   panelMemory = new Map(),
   filePath = '',
   filePreview = null,
+  previewData = null,
   fileItems = null,
   fileMoreBusy = false,
   searchMoreBusy = false,
@@ -153,11 +154,16 @@ const REQUIRED_ACTIONS = [
   'mark_read', 'cancel_queued', 'export_session', 'search_sessions', 'terminal_open', 'git_changes',
   'attachment_add', 'attachment_list', 'attachment_read', 'attachment_remove',
   'agent_preset_list', 'agent_preset_save', 'agent_preset_delete', 'agent_preset_duplicate', 'agent_preset_restore_builtin',
+  'plugin_list', 'plugin_install', 'plugin_enable', 'plugin_disable', 'plugin_rollback', 'plugin_uninstall',
+  'task_list', 'task_get', 'task_poll', 'task_cancel', 'task_reconcile',
+  'mcp_inspect', 'mcp_set_enabled', 'skill_delete',
+  'flow_publish', 'flow_archive', 'flow_unarchive', 'flow_archive_list', 'flow_delete',
 ]
 let compatWarned = false, recoveryShown = false, modelsRefreshSeq = 0, providersRefreshSeq = 0, snapshotSeq = 0, stateReloadSeq = 0
 const restoreAutoSeq = new Map() // providerId/modelId → 最近一次恢复自动识别序号
 // 已提交永久删除的会话 id：删除请求在途/刚完成时 SSE 可能先触发切走，禁止把其输入写回 drafts。
 const purgedSessions = new Set()
+let planEditDraft = null
 function checkServerCompat(payload) {
   if (!payload) return
   if (!recoveryShown && payload.recoveryNotice) {
@@ -339,6 +345,7 @@ function draw() {
 // ── 运行环境 helpers ──────────────────────────────────────────────────────
 // 工作区身份 = environmentId + path。同名路径在不同环境绝不合并。
 const envIdOf = (x) => x?.environmentId || x?.environment || 'local'
+window.wyrmFlowContext = () => id && s ? { sessionId: id, cwd: s.cwd, environmentId: envIdOf(s), model: s.model } : null
 const workspaceKey = (envId, cwd) => (envId || 'local') + '::' + String(cwd || '')
 const envOf = (envId) => (data?.environments || []).find((e) => e.id === (envId || 'local'))
 const envName = (envId) => envOf(envId)?.name || (envId && envId !== 'local' ? '已移除的环境' : '本机')
@@ -596,6 +603,10 @@ function adoptSession(next, { keepBrowse = false } = {}) {
   return true
 }
 async function switchTo(next, options) {
+  planEditDraft = null
+  previewData = null
+  filePreview = null
+  if (terminalMax) { terminalMax = false; applyTerminalMax() }
   if (next === 'draft' || !next) return startDraft(undefined, false, null, options)
   if (!data.sessions.some((x) => x.id === next)) await reloadState()
   if (!adoptSession(next, options)) return
@@ -1212,10 +1223,19 @@ function refreshFileScope() {
   if (key === inspectedScope) return false
   inspectedScope = key
   fileItems = filePreview = null
+  if (previewData) {
+    previewData = null
+    if (terminalMax) { terminalMax = false; applyTerminalMax() }
+  }
   filePath = ''
   return true
 }
 function inspector() {
+  if (previewData && panelMode !== 'files') {
+    previewData = null
+    filePreview = null
+    if (terminalMax) { terminalMax = false; applyTerminalMax() }
+  }
   refreshFileScope()
   capturePanelScroll()
   const oldScroll = $('.dag-scroll')
@@ -1254,6 +1274,7 @@ function inspector() {
       btn('allow', '仅允许一次', 'primary', pending.id) +
       '</div></div>'
     : ''
+  bindInlinePlanEditor()
   localIcons($('#inspector'))
   localIcons($('#approval'))
   updateApprovalFloat()
@@ -1263,6 +1284,15 @@ function inspector() {
 async function loadInspectorPanel() {
   const box = $('#inspector .panel-content')
   if (!box) return
+  box.classList.remove('preview-panel')
+  if (panelMode === 'files' && previewData && window.PreviewWorkspace) {
+    box.classList.add('preview-panel')
+    box.innerHTML = window.PreviewWorkspace.renderHtml()
+    window.PreviewWorkspace.bind(box)
+    localIcons(box)
+    restorePanelScroll()
+    return
+  }
   if (panelMode === 'changes') return loadChanges(box)
   box.innerHTML = '<p class="hint">加载中…</p>'
   try {
@@ -1336,11 +1366,40 @@ function filePreviewHtml(preview) {
   if (preview.binary) return '<p class="hint">二进制文件 · ' + esc(preview.mime) + ' · ' + preview.size + ' bytes</p>'
   return textPreview(preview.content || '', preview.mime, preview.path)
 }
+window.wyrmShowPreview = (data) => {
+  if (!data) return
+  inspectedScope = fileViewScope()
+  previewData = data
+  if (data.path) filePreview = data
+  panelMode = 'files'
+  panelMemory.set(id, panelMode)
+  terminalMax = true
+  applyTerminalMax()
+  inspector()
+}
+window.wyrmTogglePreviewMax = () => {
+  terminalMax = !terminalMax
+  applyTerminalMax()
+  const button = document.querySelector('[data-pv-action="maximize"]')
+  if (button) {
+    button.innerHTML = icon(terminalMax ? 'minimize-2' : 'maximize-2')
+    button.title = terminalMax ? '还原预览宽度' : '加宽预览'
+    localIcons(button.parentElement)
+  }
+}
+window.wyrmClosePreview = () => {
+  window.PreviewWorkspace?.clear()
+  previewData = null
+  filePreview = null
+  if (terminalMax) { terminalMax = false; applyTerminalMax() }
+  inspector()
+}
+window.wyrmRefreshPreview = () => loadInspectorPanel()
+window.wyrmPreviewMaximized = () => terminalMax
 window.wyrmOpenFilePreview = async (relativePath) => {
   try {
     const preview = await api('preview_file', { relativePath })
     filePreview = preview
-    await loadInspectorPanel()
     window.PreviewWorkspace?.open(preview)
   } catch (error) { toast('打开预览失败：' + error.message) }
 }
@@ -1548,7 +1607,10 @@ function flowPanel() {
     (history && history.status !== 'completed'
       ? btn('resume', icon('rotate-cw') + '继续运行（从已完成节点续跑）', 'outline wide', history.id)
       : '') +
-    '</p></div><div class="section"><h3>' +
+    '</p><div class="row flow-manage">' + btn('flowpublish', icon('plug-zap') + '发布为工具', 'outline tiny', w.id) +
+    btn('flowarchive', icon('archive') + '归档', 'outline tiny', w.id) +
+    btn('flowdelete', icon('trash-2') + '删除', 'outline tiny danger', w.id) +
+    btn('flowarchived', icon('history') + '已归档', 'outline tiny') + '</div></div><div class="section"><h3>' +
     icon('history') +
     '运行历史</h3>' +
     (s.runs.length ? '' : '<p class="hint">当前会话还没有运行记录</p>') +
@@ -1709,7 +1771,8 @@ function directoryRows() {
       '</p>' +
       (searching
         ? btn('clearquery', '清空搜索', 'outline')
-        : btn(spec.action, icon('plus') + spec.add, 'primary')) +
+        : btn(spec.action, icon('plus') + spec.add, 'primary') +
+          (mode === 'flows' ? ' ' + btn('flowarchived', icon('history') + '已归档工作流', 'outline') : '')) +
       '</div>'
     )
   }
@@ -1803,12 +1866,15 @@ function resourcePanel() {
         esc('/skill:' + item.name) +
         '</pre>' +
         btn('use-skill', icon('message-square-plus') + '在会话中使用', 'primary wide', item.name) +
-        btn('editskill', icon('pencil') + '编辑技能', 'outline wide', item.name)
+        btn('editskill', icon('pencil') + '编辑技能', 'outline wide', item.name) +
+        btn('deleteskill', icon('trash-2') + '移除技能', 'outline wide danger', item.name)
       : '<p class="hint">' +
         esc(item.description) +
         '</p>' +
         (item.status ? '<p class="hint">连接状态 · ' + esc({ registered: '已注册', available: '可用', failed: '失败', connecting: '连接中' }[item.status] || item.status) + '</p>' : '') +
         btn('testmcp', icon('plug-zap') + '测试连接', 'outline wide', item.name) +
+        btn('editmcp', icon('pencil') + '编辑配置', 'outline wide', item.name) +
+        btn('togglemcp', item.enabled ? '停用服务' : '启用服务', 'outline wide', item.name) +
         (item.exposure
           ? '<p class="hint">工具加载方式 · ' +
             esc(
@@ -2174,7 +2240,6 @@ function environmentMenuItems() {
     { divider: true },
     { label: '添加远程机器…', icon: 'plus', action: 'envadd', value: 'ssh' },
     ...(envHostPlatform === 'windows' ? [{ label: '添加 WSL 发行版…', icon: 'terminal', action: 'envadd', value: 'wsl' }] : []),
-    { label: '管理运行环境…', icon: 'settings-2', action: 'envmanage' },
   ]
 }
 function openEnvironmentMenu(anchor) {
@@ -2318,7 +2383,7 @@ function render() {
   sticky = false
   inspector()
   $('#actions').innerHTML =
-    ib('childpreset', 'bot', 'Agent 预设') + ib('plus', 'plus', '添加与快捷操作') + '<span class="grow"></span>' +
+    ib('childpreset', 'bot', '委派子 Agent') + ib('plus', 'plus', '添加与快捷操作') + '<span class="grow"></span>' +
     btn('models', modelControl(), 'toolbar-btn model-btn', '', '选择模型与思考强度') +
     (s.model ? btn('context', contextRing(), 'toolbar-btn context-btn', '', '上下文用量') : '') +
     (busy
@@ -2662,7 +2727,7 @@ function patch({ type, sessionId, payload: p }) {
     const priorRevision = target.resultRevision || 0
     const cwdChanged = Object.hasOwn(p, 'cwd') && p.cwd !== target.cwd
     const envChanged = Object.hasOwn(p, 'environmentId') && p.environmentId !== envIdOf(target)
-    for (const key of ['compactPercent', 'pinnedAt', 'pinOrder', 'sectionId', 'archivedAt', 'activityAt', 'resultRevision', 'readRevision', 'preferences', 'title', 'model', 'cwd', 'environmentId', 'worktree', 'failed', 'stopped'])
+    for (const key of ['compactPercent', 'pinnedAt', 'pinOrder', 'sectionId', 'archivedAt', 'activityAt', 'resultRevision', 'readRevision', 'preferences', 'title', 'model', 'cwd', 'environmentId', 'worktree', 'task', 'failed', 'stopped'])
       if (Object.hasOwn(p, key)) target[key] = p[key]
     if ((cwdChanged || envChanged) && target === s) {
       gitCwd = ''
@@ -2900,61 +2965,14 @@ function sessionConfig() {
     web: pick('web', data.config.web),
   }
 }
-function editPlan() {
-  const owner = id
-  const revision = s.planRevision || 0
-  const original = new Map(s.plan.map((step) => [step.id, { ...step }]))
-  const row = (step = {}) => '<div class="plan-edit-row" data-step-id="' + esc(step.id || crypto.randomUUID()) + '">' +
-    '<input aria-label="步骤标题" placeholder="填写步骤，可粘贴多行" required value="' + esc(step.title || '') + '">' +
-    ib('planup', 'chevron-up', '上移') + ib('plandown', 'chevron-down', '下移') +
-    ib('planremove', 'x', '移除步骤') + '</div>'
-  show('编辑执行计划', '<div id="plan-rows">' + (s.plan.length ? s.plan.map(row).join('') : row()) +
-    '</div>' + btn('planadd', icon('plus') + '添加步骤', 'outline tiny'), '保存计划', async () => {
-    const steps = [...rows.children].map((el) => {
-      const stepId = el.dataset.stepId
-      return { id: stepId, title: el.querySelector('input').value.trim(), status: original.get(stepId)?.status || 'pending' }
-    })
-    if (steps.some((step) => !step.title)) throw Error('请填写步骤标题，或移除空白步骤')
-    try {
-      await api('plan', { id: owner, steps, expectedRevision: revision })
-    } catch (error) {
-      if (error.code === 'PLAN_CONFLICT' || error.revision != null)
-        throw Error('执行计划已更新。请保留需要的文字，重新打开计划后再编辑，以免覆盖新进度。')
-      throw error
-    }
-  })
-  const rows = modal.querySelector('#plan-rows')
-  const add = (values = [''], after = rows.lastElementChild) => {
-    if (rows.children.length + values.length > 60) return toast('计划最多 60 步')
-    const html = values.map((title) => row({ title })).join('')
-    if (after) after.insertAdjacentHTML('afterend', html)
-    else rows.innerHTML = html
-    localIcons(rows)
-    ;(after?.nextElementSibling || rows.firstElementChild)?.querySelector('input').focus()
+function startInlinePlanEdit() {
+  planEditDraft = {
+    sessionId: id,
+    revision: s.planRevision || 0,
+    steps: s.plan.length ? structuredClone(s.plan) : [{ id: crypto.randomUUID(), title: '', status: 'pending' }],
   }
-  modal.querySelector('[data-a="planadd"]').onclick = () => add()
-  rows.onclick = (event) => {
-    const b = event.target.closest('button')
-    if (!b) return
-    const el = b.parentElement
-    if (b.dataset.a === 'planup') el.previousElementSibling?.before(el)
-    if (b.dataset.a === 'plandown') el.nextElementSibling?.after(el)
-    if (b.dataset.a === 'planremove') el.remove()
-  }
-  rows.onkeydown = (event) => {
-    if (event.key === 'Enter' && event.target.matches('input') && !event.isComposing) {
-      event.preventDefault()
-      add([''], event.target.parentElement)
-    }
-  }
-  rows.onpaste = (event) => {
-    const lines = event.clipboardData.getData('text').split(/\r?\n/).map((v) => v.trim()).filter(Boolean)
-    if (lines.length < 2 || !event.target.matches('input')) return
-    event.preventDefault()
-    if (rows.children.length + lines.length - 1 > 60) return toast('计划最多 60 步')
-    event.target.value = lines.shift()
-    add(lines, event.target.parentElement)
-  }
+  inspector()
+  requestAnimationFrame(() => $('#plan-inline-editor [data-plan-title]')?.focus())
 }
 function settings(tab) {
   openSettingsPanel(({ settings: 'general', session: 'general', plugins: 'extensions' })[tab] || tab)
@@ -3131,6 +3149,19 @@ function openChildDialog(presetId = '') {
   const locked = !s.model || mode === 'read' || (mode === 'plan' && s.planApproval?.state !== 'approved')
   const presets = (data.settings?.agentPresets || []).filter((p) => p.enabled)
   const selected = presets.find((p) => p.id === presetId)
+  const submit = async (p) => {
+    if (!draft) return api('start_child', p)
+    const created = await api('new', {
+      cwd: draft.cwd,
+      environmentId: draft.environment || 'local',
+      model: draft.model,
+      preferences: draft.preferences,
+    })
+    const sessionId = typeof created === 'string' ? created : created.id
+    await api('start_child', { ...p }, sessionId)
+    switchTo(sessionId)
+    return { id: sessionId }
+  }
   show(
     '启动子代理',
     '<label for="child-preset">Agent 预设</label><select id="child-preset" name="presetId"><option value="">无预设（旧行为）</option>' +
@@ -3143,25 +3174,28 @@ function openChildDialog(presetId = '') {
     '<option value="read">只读</option>' + (mode === 'full' ? '<option value="ask">询问</option>' : '') +
     '</select>' + (locked && s.model ? '<small>当前会话仅允许只读任务。</small>' : ''),
     '启动',
-    (p) => api('start_child', p),
+    submit,
   )
   const select = modal.querySelector('[name="presetId"]')
   const nameInput = modal.querySelector('[name="name"]')
   const permission = modal.querySelector('[name="permission"]')
   const task = modal.querySelector('[name="task"]')
-  const applyPreset = () => {
+  let nameTouched = false
+  nameInput.oninput = () => { nameTouched = true }
+  const applyPreset = (force = false) => {
     const preset = presets.find((p) => p.id === select.value)
     if (!preset) {
+      if (!nameTouched || force) nameInput.value = ''
       if (task) task.placeholder = '描述要交给这个子代理的任务'
       return
     }
-    if (!nameInput.value) nameInput.value = preset.name
+    if (!nameTouched || force) nameInput.value = preset.name
     if (task) task.placeholder = preset.description || '描述要交给这个预设 Agent 的任务'
     if (!locked && preset.permission !== 'inherit') permission.value = preset.permission === 'full' && mode !== 'full' ? 'ask' : preset.permission
   }
   select.value = selected?.id || ''
-  applyPreset()
-  select.onchange = applyPreset
+  applyPreset(true)
+  select.onchange = () => applyPreset(true)
 }
 window.wyrmUseAgentPreset = (id) => {
   if (modal.open && modal.classList.contains('settings-modal')) modal.close()
@@ -3320,7 +3354,8 @@ document.onclick = async (e) => {
       panelMemory.set(id, next)
       panelMode = next
       if (next === 'files') restoreFileView(id)
-      if (next !== 'terminal' && terminalMax) { terminalMax = false; applyTerminalMax() }
+      else if (previewData) { previewData = null; filePreview = null }
+      if (next !== 'terminal' && !(next === 'files' && previewData) && terminalMax) { terminalMax = false; applyTerminalMax() }
       inspector()
       break
     }
@@ -3538,7 +3573,12 @@ document.onclick = async (e) => {
       break
     case 'branchoutcome': {
       const mainId = s.parent ? rootOf(s) : s.id
-      const d = await api('branch_diff', { id: s.id, sessionId: v }).catch(() => null)
+      let d
+      try { d = await api('branch_diff', { id: s.id, sessionId: v }) }
+      catch (error) {
+        show('分支成果', '<p class="error">读取分支成果失败：' + esc(error.message) + '</p><p class="hint">未将其视为“没有变更”。请检查运行环境连接后重试。</p>', '关闭', null)
+        break
+      }
       const files = d?.files || []
       show('分支成果 · ' + esc((data.sessions.find((x) => x.id === v) || {}).title || v),
         '<p class="hint">目标主工作区：' + esc((data.sessions.find((x) => x.id === mainId) || {}).cwd || '') + '</p>' +
@@ -4033,8 +4073,28 @@ document.onclick = async (e) => {
       await api('allow', { token: v, allow: a === 'allow' })
       break
     case 'plan':
-      editPlan()
+      startInlinePlanEdit()
       break
+    case 'plancancelinline':
+      planEditDraft = null
+      inspector()
+      break
+    case 'plansaveinline': {
+      const draft = planEditDraft
+      if (!draft || draft.sessionId !== id) break
+      const steps = draft.steps.map((step) => ({ id: step.id, title: String(step.title || '').trim(), status: step.status || 'pending' }))
+      if (steps.some((step) => !step.title)) return toast('请填写步骤标题，或移除空白步骤')
+      try {
+        await api('plan', { id, steps, expectedRevision: draft.revision })
+      } catch (error) {
+        if (error.code === 'PLAN_CONFLICT' || error.revision != null) return toast('执行计划已更新，请取消后重新打开，以免覆盖新进度')
+        throw error
+      }
+      planEditDraft = null
+      inspector()
+      toast('执行计划已保存')
+      break
+    }
     case 'step': {
       const steps = structuredClone(s.plan)
       steps[v].status = steps[v].status === 'completed' ? 'pending' : 'completed'
@@ -4478,6 +4538,7 @@ document.onclick = async (e) => {
       if (v === 'environments') void refreshEnvironments().then(() => {
         if (modal.open && settingsCategory === 'environments' && !envEditing) renderSettingsPanel()
       })
+      if (['extensions', 'tasks'].includes(v)) void ManagementUI.load(v)
       renderSettingsPanel()
       break
     case 'checkupdate':
@@ -4967,6 +5028,65 @@ document.onclick = async (e) => {
     case 'plugins':
       settings(a)
       break
+    case 'plugininstall':
+      ManagementUI.installPlugin()
+      break
+    case 'pluginrefresh':
+      await ManagementUI.refreshPlugins()
+      renderSettingsPanel()
+      break
+    case 'pluginenable':
+    case 'plugindisable':
+      await api(a === 'pluginenable' ? 'plugin_enable' : 'plugin_disable', { id: v })
+      await ManagementUI.refreshPlugins()
+      renderSettingsPanel()
+      break
+    case 'pluginrollback':
+      show('回滚插件？', '<p>将恢复到上一次安装前的版本。</p>', '回滚', async () => {
+        await api('plugin_rollback', { id: v })
+        await ManagementUI.refreshPlugins()
+        renderSettingsPanel()
+        toast('插件已回滚')
+      })
+      break
+    case 'pluginuninstall':
+      show('卸载插件？', '<p>将移除「' + esc(v) + '」及其回滚备份，此操作不可撤销。</p>', '卸载', async () => {
+        await api('plugin_uninstall', { id: v, keepConfig: true })
+        await ManagementUI.refreshPlugins()
+        renderSettingsPanel()
+        toast('插件已卸载')
+      })
+      break
+    case 'taskrefresh':
+      await ManagementUI.refreshTasks()
+      renderSettingsPanel()
+      break
+    case 'taskfilter':
+      managementTaskFilter = v
+      renderSettingsPanel()
+      break
+    case 'taskdetail':
+      ManagementUI.taskDetail(v)
+      break
+    case 'taskpoll':
+      await api('task_poll', { id: v })
+      await ManagementUI.refreshTasks()
+      renderSettingsPanel()
+      break
+    case 'taskreconcile':
+      await api('task_reconcile', { id: v })
+      await ManagementUI.refreshTasks()
+      renderSettingsPanel()
+      toast('已向远端对账，未重复提交任务')
+      break
+    case 'taskcancel':
+      show('取消异步任务？', '<p>只有远端确认取消后，任务才会标记为已取消。</p>', '取消任务', async () => {
+        await api('task_cancel', { id: v })
+        await ManagementUI.refreshTasks()
+        renderSettingsPanel()
+        toast('已请求取消任务')
+      })
+      break
     case 'refresh':
       await api('refresh')
       settings('plugins')
@@ -5061,6 +5181,24 @@ document.onclick = async (e) => {
           }
         },
       )
+      break
+    }
+    case 'deleteskill':
+      show('移除技能？', '<p>将删除「' + esc(v) + '」的技能目录，此操作不可撤销。</p>', '移除技能', async () => {
+        await api('skill_delete', { name: v })
+        selection.skills = ''
+        render()
+        toast('技能已移除')
+      })
+      break
+    case 'editmcp':
+      ManagementUI.editMcp(v)
+      break
+    case 'togglemcp': {
+      const item = (data.catalog?.mcp || []).find((server) => server.name === v)
+      await api('mcp_set_enabled', { name: v, enabled: !item?.enabled })
+      render()
+      toast(item?.enabled ? 'MCP 服务已停用' : 'MCP 服务已启用')
       break
     }
     case 'testmcp': {
@@ -5219,33 +5357,54 @@ document.onclick = async (e) => {
       )
       break
     }
+    case 'flowpublish':
+      await api('flow_publish', { id: v })
+      toast('工作流已发布为可调用工具')
+      break
+    case 'flowarchive':
+      show('归档工作流？', '<p>归档后将不在当前工作流目录显示，可随时从「已归档」恢复。</p>', '归档', async () => {
+        await api('flow_archive', { id: v })
+        workflow = ''
+        history = null
+        render()
+        toast('工作流已归档')
+      })
+      break
+    case 'flowarchived':
+      ManagementUI.workflowArchive()
+      break
+    case 'flowrestore':
+      await api('flow_unarchive', { id: v })
+      modal.close()
+      workflow = v
+      render()
+      toast('工作流已恢复')
+      break
+    case 'flowdelete':
+      show('删除工作流？', '<p>将删除「' + esc(v) + '」及其发布工具。运行记录保留，但此操作不可撤销。</p>', '删除工作流', async () => {
+        await api('flow_delete', { id: v })
+        workflow = ''
+        history = null
+        render()
+        toast('工作流已删除')
+      })
+      break
     case 'flowedit':
+      openFlowCanvas()
+      break
     case 'derive': {
-      const w = structuredClone(
-        (a === 'derive' && current()) || {
-          name: '新工作流',
-          description: '',
-          tags: [],
-          nodes: [{ id: 'files', kind: 'files', title: '扫描项目文件' }],
-          edges: [],
-        },
-      )
-      delete w.id
-      w.name = a === 'derive' ? w.name + ' 副本' : '新工作流'
-      show(
-        a === 'derive' ? '派生工作流' : '新建工作流',
-        '<p>内置节点有 files、stats、report，支持扩展注册的新类型。</p><textarea class="mono" name="json" rows="14">' +
-          esc(JSON.stringify(w, null, 2)) +
-          '</textarea>',
-        '保存',
-        async (p) => {
-          workflow = await api('workflow', { data: JSON.parse(p.json) })
-          history = null
-          hits = null
-          query = ''
-          render()
-        },
-      )
+      const source = current()
+      if (!source) return toast('请先选择要派生的工作流')
+      const copy = structuredClone(source)
+      delete copy.id
+      copy.name = (copy.name || source.id) + ' 副本'
+      try {
+        const saved = await api('flow_save', { workflow: copy })
+        history = null
+        hits = null
+        query = ''
+        await openFlowCanvas(saved.id)
+      } catch (error) { toast('派生工作流失败：' + error.message) }
       break
     }
   }

@@ -10,7 +10,7 @@ import net from 'node:net'
 // Provider metadata drives the dynamic settings form. `fields` lists the config
 // controls shown for that provider; `key` marks providers needing an API key.
 export const searchProviders = [
-  { id: 'deepseek', name: 'DeepSeek Search', key: true, fields: ['apiKey', 'baseUrl', 'count', 'needContent'] },
+  { id: 'deepseek', name: 'DeepSeek Search', key: true, fields: ['apiKey', 'count', 'needContent'] },
   { id: 'tavily', name: 'Tavily', key: true, fields: ['apiKey', 'count'] },
   { id: 'brave', name: 'Brave Search', key: true, fields: ['apiKey', 'count'] },
   { id: 'exa', name: 'Exa', key: true, fields: ['apiKey', 'count'] },
@@ -20,7 +20,7 @@ export const searchProviders = [
 ]
 export const fetchProviders = [
   { id: 'direct', name: '直连抓取', fields: ['maxChars', 'timeout'] },
-  { id: 'deepseek', name: 'DeepSeek Fetch', key: true, fields: ['apiKey', 'baseUrl', 'maxChars'] },
+  { id: 'deepseek', name: 'DeepSeek Fetch', key: true, fields: ['apiKey', 'maxChars'] },
   { id: 'jina', name: 'Jina Reader', fields: ['apiKey', 'maxChars'] },
   { id: 'tavily', name: 'Tavily Extract', key: true, fields: ['apiKey', 'maxChars'] },
   { id: 'firecrawl', name: 'Firecrawl', key: true, fields: ['apiKey', 'maxChars'] },

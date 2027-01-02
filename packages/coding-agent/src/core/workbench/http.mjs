@@ -26,6 +26,7 @@ import {
   loadHooks,
   runHooks,
   childExecution,
+  isFlowWorkflow,
 } from '@wyrm/agent-core/runtime'
 import { engine, branchSession, branchBefore, prepareConversationRewind, turnCheckpoint, createReadTool, extract, SessionManager, localPlan, executeChildTask } from './engine.mjs'
 import { blank, example } from './sample.mjs'
@@ -36,7 +37,6 @@ import {
   normalizeAgentPreset,
   resolveAgentPreset,
   clampPresetPermission,
-  composePresetTask,
   snapshotAgentPreset,
   publicAgentPreset,
 } from './agent-presets.mjs'
@@ -1168,11 +1168,12 @@ function localRuntime(s, job, cwdOverride, provider) {
           const childBindings = {
             ...bindings(s, job),
             config: { ...resolveSessionOptions(s, config), mode, thinkingLevel: preset?.effort || effectiveEffort(s) },
+            systemPrompt: preset?.systemPrompt || undefined,
             // Route the child's approvals back to the owning session, labelled.
             ask: (e, sig) => (job.controller.signal.aborted ? false : ask(s, { ...e, childName: info.name }, sig)),
           }
           const agent = await backend.open(childS, childBindings, info.web ? 'web' : !writable)
-          return executeChildTask(agent, composePresetTask(preset, task), signal, delta, info.report, childS.model, !!info.web)
+          return executeChildTask(agent, task, signal, delta, info.report, childS.model, !!info.web)
         }
       : undefined,
   })
@@ -1371,6 +1372,11 @@ async function run(s, input, delegated = false, reviewOptions = {}, woken = fals
         s.stopped = true
         message(s, '已停止运行。', 'assistant', turnId)
       }
+      if (s.task?.status === 'running') {
+        s.task.status = signal.aborted ? 'created' : s.failed ? 'failed' : 'completed'
+        s.task.finishedAt = Date.now()
+        s.task.updatedAt = s.task.finishedAt
+      }
       job.offline?.dispose()
       job.agent?.dispose()
     } catch (e) {
@@ -1469,12 +1475,85 @@ async function resumeDirectory(s, runId) {
   check(prior.status !== 'completed', '运行已完成，无需续跑。')
   return prior.cwd
 }
+function flowRunView(wf, result, opts, status, error = null) {
+  const outputs = result?.scope?.nodes || {}
+  const nodes = (wf?.nodes || []).map((node) => {
+    const output = outputs[node.id]?.outputs
+    return {
+      id: node.id,
+      kind: node.kind,
+      title: node.params?.title || node.params?.name || node.id,
+      status,
+      output,
+      ...(output?.id ? { artifact: output } : {}),
+    }
+  })
+  return {
+    id: result?.runId || opts.runId,
+    workflowId: wf?.id || null,
+    name: wf?.name || 'Flow 工作流',
+    status,
+    params: opts.params || {},
+    cwd: opts.cwd,
+    environmentId: opts.environmentId,
+    model: opts.model,
+    nodes,
+    startedAt: opts.startedAt,
+    updatedAt: Date.now(),
+    ...(error ? { error: error.message } : {}),
+  }
+}
+function publishFlowRun(s, wf, result, opts, status, error = null) {
+  if (!s?.id) return
+  const payload = flowRunView(wf, result, opts, status, error)
+  // Reuse the same session projection as /run and model-driven workflows so the
+  // inspector history, artifacts and completion message cannot drift apart.
+  projectEvent(s, { turnId: uid() }, { type: status === 'running' ? 'workflow_started' : 'workflow_finished', payload })
+}
+async function executeFlowAction(s, p, mode) {
+  const wf = p.workflow || flowService.loadFlow(p.id)
+  check(wf, '工作流不存在')
+  const runId = p.runId || ('fr-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8))
+  const opts = {
+    runId,
+    environmentId: p.environmentId || envIdOf(s),
+    cwd: p.cwd || s.cwd,
+    owner: s.id,
+    model: p.model || s.model || undefined,
+    params: p.params || {},
+    startedAt: Date.now(),
+  }
+  if (mode !== 'debug') publishFlowRun(s, wf, null, opts, 'running')
+  try {
+    const result = mode === 'resume'
+      ? await flowService.resume(wf, p.params, opts)
+      : mode === 'debug'
+        ? await flowService.debugNode(wf, p.nodeId, p.params, opts)
+        : await flowService.run(wf, p.params, opts)
+    if (mode !== 'debug') publishFlowRun(s, wf, result, opts, 'completed')
+    return result
+  } catch (error) {
+    if (mode !== 'debug') publishFlowRun(s, wf, null, opts, 'failed', error)
+    throw error
+  }
+}
 async function execute(s, p, turn) {
   const job = jobs.get(s.id)
   const resume = p.action === 'resume'
   job.cwd = resume ? await resumeDirectory(s, p.run) : s.cwd
   job.workflowTurn = turn
   turn.fileHistory.cwd = job.cwd
+  const template = !resume && store.get(p.workflow)
+  if (template && isFlowWorkflow(template)) {
+    const result = await executeFlowAction(s, {
+      workflow: template,
+      params: p.params,
+      environmentId: envIdOf(s),
+      cwd: job.cwd,
+      model: s.model,
+    }, 'run')
+    return result.runId
+  }
   const provider = await providerFor(s)
   const runtime = localRuntime(s, job, job.cwd, provider)
   job.offline = runtime
@@ -1493,7 +1572,7 @@ async function execute(s, p, turn) {
 }
 const GLOBAL_ACTIONS = new Set([
   'settings', 'configure', 'project', 'folder_list', 'new', 'create_and_prompt', 'search_sessions', 'read_hooks', 'hooks',
-  'refresh', 'skill', 'mcp', 'test_mcp', 'workflow', 'read_skill', 'save_skill', 'search', 'mcp_delete',
+  'refresh', 'skill', 'skill_delete', 'mcp', 'mcp_inspect', 'mcp_set_enabled', 'test_mcp', 'workflow', 'read_skill', 'save_skill', 'search', 'mcp_delete',
   'list_files', 'preview_file', 'attach_file', 'git_changes', 'list_artifacts',
   'ui_settings', 'section_create', 'section_update', 'section_delete', 'project_rename', 'project_remove', 'reorder_sessions',
   'git_branches', 'git_create_branch', 'provider_list', 'provider_save', 'provider_delete', 'provider_models', 'provider_test', 'provider_refresh_capabilities',
@@ -1502,10 +1581,10 @@ const GLOBAL_ACTIONS = new Set([
   'environment_list', 'environment_save', 'environment_delete', 'environment_test', 'environment_reconnect', 'environment_redeploy', 'environment_clear_bridge', 'wsl_distros',
   'transfer_file',
   'attachment_add', 'attachment_list', 'attachment_read', 'attachment_remove', 'attachment_materialize', 'pending_attachments',
-  'list_branches', 'inspect_branch', 'wait_branch', 'stop_branch',
+  'list_branches', 'inspect_branch', 'wait_branch', 'stop_branch', 'branch_task_save', 'branch_task_run', 'branch_task_clear',
   'settings_get', 'workspace_settings_get', 'session_settings_get', 'model_restore_auto', 'app_update_check',
   'agent_preset_list', 'agent_preset_save', 'agent_preset_delete', 'agent_preset_duplicate', 'agent_preset_restore_builtin',
-  'capability_search', 'capability_describe', 'capability_invoke', 'flow_list', 'flow_run_list', 'flow_run_get', 'flow_versions', 'flow_version_get', 'flow_restore', 'flow_save', 'flow_validate', 'flow_run', 'flow_resume', 'flow_debug', 'flow_human_resolve', 'flow_publish', 'resource_list', 'resource_read', 'resource_transfer', 'resource_release', 'task_list', 'task_get', 'task_poll', 'task_cancel', 'task_reconcile', 'media_image', 'media_video', 'media_tts', 'media_asr', 'preset_save', 'preset_list', 'preset_test', 'preset_delete', 'plugin_list', 'plugin_inspect', 'plugin_install', 'plugin_enable', 'plugin_disable', 'plugin_rollback', 'plugin_uninstall', 'plugin_index', 'runtime_discover', 'runtime_prepare', 'runtime_install', 'runtime_cleanup', 'runtime_scripts',
+  'capability_search', 'capability_describe', 'capability_invoke', 'flow_list', 'flow_run_list', 'flow_run_get', 'flow_versions', 'flow_version_get', 'flow_restore', 'flow_save', 'flow_validate', 'flow_run', 'flow_resume', 'flow_debug', 'flow_human_resolve', 'flow_publish', 'flow_archive', 'flow_unarchive', 'flow_archive_list', 'flow_delete', 'resource_list', 'resource_read', 'resource_transfer', 'resource_release', 'task_list', 'task_get', 'task_poll', 'task_cancel', 'task_reconcile', 'media_image', 'media_video', 'media_tts', 'media_asr', 'preset_save', 'preset_list', 'preset_test', 'preset_delete', 'plugin_list', 'plugin_inspect', 'plugin_install', 'plugin_enable', 'plugin_disable', 'plugin_rollback', 'plugin_uninstall', 'plugin_index', 'runtime_discover', 'runtime_prepare', 'runtime_install', 'runtime_cleanup', 'runtime_scripts',
 ])
 // The capability contract the frontend checks against. Every name here must
 // have a case in action(); unknown names are rejected before any state change.
@@ -1519,7 +1598,7 @@ const SERVER_ACTIONS = new Set([
   'session_environment',
   'download_file', 'upload_file', 'transfer_file', 'model_restore_auto',
   'capability_search', 'capability_describe', 'capability_invoke', 'flow_list', 'flow_run_list', 'flow_run_get', 'flow_versions', 'flow_version_get', 'flow_restore', 'flow_save', 'flow_validate', 'flow_run', 'flow_resume', 'flow_debug', 'flow_human_resolve', 'resource_list', 'resource_read', 'resource_transfer', 'resource_release', 'task_list', 'task_get', 'task_poll', 'task_cancel', 'task_reconcile', 'media_image', 'media_video', 'media_tts', 'media_asr', 'preset_save', 'preset_list', 'preset_test', 'preset_delete',
-  'create_branch_advanced', 'branch_diff', 'check_conflicts', 'apply_branch',
+  'create_branch_advanced', 'branch_task_save', 'branch_task_run', 'branch_task_clear', 'branch_diff', 'check_conflicts', 'apply_branch',
   'attachment_add', 'attachment_list', 'attachment_read', 'attachment_remove', 'attachment_materialize',
   'settings_get',
   'model_restore_auto',
@@ -1870,6 +1949,12 @@ function registeredSkill(name) {
 function failPresetNotFound() {
   throw Object.assign(Error('Agent 预设不存在'), { code: 'PRESET_NOT_FOUND' })
 }
+function branchTaskSession(p) {
+  const target = sessions.find((item) => item.id === (p.sessionId || p.id) && !item.deletedAt)
+  check(target?.parent, '只能管理分支会话的任务')
+  check(!jobs.has(target.id) && !runQueue.get(target.id)?.length, '分支正在运行或已有排队任务')
+  return target
+}
 async function action(p) {
   check(SERVER_ACTIONS.has(p.action), '未知操作')
   const caller = p.callerSessionId ? sessions.find((x) => x.id === p.callerSessionId) : null
@@ -2048,7 +2133,10 @@ async function action(p) {
       check(projects.some((x) => x.cwd === cwd && envIdOf(x) === envId), '请先选择该运行环境中的工作文件夹')
       const item = blank(cwd)
       item.environmentId = envId
-      item.model = s.model
+      item.model = p.model || s.model
+      item.preferences = { ...(state.workspacePreferences[workspaceKey(envId, cwd)] || {}), ...structuredClone(p.preferences || {}) }
+      if (item.preferences.permissionMode != null) check(permissionModes.includes(item.preferences.permissionMode), '权限模式无效')
+      normalizeEffort(item)
       if (p.independent) await setupWorktree(item, p.branch)
       ensureWorkspace(home, envId, cwd)
       return add(item)
@@ -2601,9 +2689,9 @@ async function action(p) {
       return saved
     }
     case 'flow_validate': return { errors: flowService.validate(p.workflow) }
-    case 'flow_run': return flowService.run(p.workflow || flowService.loadFlow(p.id), p.params, { runId: p.runId, environmentId: p.environmentId || envIdOf(real), cwd: p.cwd, owner: (real || s).id, model: p.model || real?.model || s.model || undefined })
-    case 'flow_resume': return flowService.resume(p.workflow || flowService.loadFlow(p.id), p.params, { runId: p.runId, environmentId: p.environmentId || envIdOf(real), cwd: p.cwd, owner: (real || s).id, model: p.model || real?.model || s.model || undefined })
-    case 'flow_debug': return flowService.debugNode(p.workflow || flowService.loadFlow(p.id), p.nodeId, p.params, { runId: p.runId, environmentId: p.environmentId || envIdOf(real), cwd: p.cwd, owner: (real || s).id, model: p.model || real?.model || s.model || undefined })
+    case 'flow_run': return executeFlowAction(real || s, p, 'run')
+    case 'flow_resume': return executeFlowAction(real || s, p, 'resume')
+    case 'flow_debug': return executeFlowAction(real || s, p, 'debug')
     case 'flow_human_resolve': return { resolved: flowService.resolveHuman(p.runId, p.nodeId, p.value ?? { approved: p.approved !== false }, p.nodePath) }
     case 'resource_list': return resources_list(p)
     case 'resource_read': return flowService.resources.readResource(home, p.id, { maxBytes: p.maxBytes })
@@ -2675,6 +2763,29 @@ async function action(p) {
       }
       changed('extensions_updated')
       return { published: key }
+    }
+    case 'flow_archive': {
+      const result = flowService.archiveFlow(p.id)
+      wfCache = null
+      changed('workflows_updated')
+      return result
+    }
+    case 'flow_unarchive': {
+      const result = flowService.restoreFlow(p.id)
+      wfCache = null
+      changed('workflows_updated')
+      return result
+    }
+    case 'flow_archive_list': return { items: flowService.listArchivedFlows() }
+    case 'flow_delete': {
+      const result = flowService.deleteFlow(p.id)
+      const publishedDir = path.join(home, 'extensions', 'wf-' + p.id)
+      if (fs.existsSync(publishedDir)) fs.rmSync(publishedDir, { recursive: true, force: true })
+      plugins.discover()
+      wfCache = null
+      changed('workflows_updated')
+      changed('extensions_updated')
+      return result
     }
     case 'search_sessions': {
       const q = String(p.query || '').trim().toLowerCase()
@@ -3085,6 +3196,35 @@ async function action(p) {
       changed('catalog_updated', s.id)
       return { version: createHash('sha256').update(next).digest('hex').slice(0, 16) }
     }
+    case 'skill_delete': {
+      const file = registeredSkill(p.name)
+      const dir = path.dirname(file)
+      check(dir !== path.join(home, 'skills') && dir.startsWith(path.join(home, 'skills') + path.sep), '技能目录无效')
+      fs.rmSync(dir, { recursive: true, force: true })
+      catalog = resourceCatalog(home, plugins)
+      changed('catalog_updated', s.id)
+      return { deleted: p.name }
+    }
+    case 'mcp_inspect': {
+      const file = plugins.manifestPath(p.name, 'mcp')
+      check(file, '服务不存在或名称重复，请刷新目录')
+      const manifest = load(file, null)
+      check(manifest?.server && manifest.id === p.name && manifest.kind === 'mcp', '服务配置已变更')
+      return { name: p.name, server: manifest.server, enabled: manifest.enabled !== false }
+    }
+    case 'mcp_set_enabled': {
+      const file = plugins.manifestPath(p.name, 'mcp')
+      check(file, '服务不存在或名称重复，请刷新目录')
+      const manifest = load(file, null)
+      check(manifest?.server && manifest.id === p.name && manifest.kind === 'mcp', '服务配置已变更')
+      manifest.enabled = p.enabled !== false
+      save(file, manifest)
+      plugins.discover()
+      catalog = resourceCatalog(home, plugins)
+      mcpStatus.delete(p.name)
+      changed('catalog_updated', s.id)
+      return { name: p.name, enabled: manifest.enabled }
+    }
     case 'test_mcp': {
       const file = plugins.manifestPath(p.name, 'mcp')
       check(file, '服务不存在或名称重复，请刷新目录')
@@ -3108,11 +3248,17 @@ async function action(p) {
         server = { url: p.url, exposure }
       }
       const f = path.join(home, 'extensions', p.name, 'manifest.json')
-      check(!Object.hasOwn(plugins.servers, p.name) && !fs.existsSync(f), '服务已存在')
-      save(f, { id: p.name, kind: 'mcp', server, enabled: true })
+      const existingFile = plugins.manifestPath(p.name, 'mcp')
+      if (p.update === true) {
+        check(existingFile, '服务不存在或名称重复，请刷新目录')
+        const existing = load(existingFile, null)
+        check(existing?.server && existing.id === p.name && existing.kind === 'mcp', '服务配置已变更')
+      } else check(!Object.hasOwn(plugins.servers, p.name) && !fs.existsSync(f), '服务已存在')
+      save(f, { id: p.name, kind: 'mcp', server, enabled: p.enabled !== false })
       plugins.discover()
       catalog = resourceCatalog(home, plugins)
-      mcpStatus.set(p.name, 'registered')
+      if (p.enabled !== false) mcpStatus.set(p.name, 'registered')
+      else mcpStatus.delete(p.name)
       changed('catalog_updated', s.id)
       break
     }
@@ -3135,6 +3281,30 @@ async function action(p) {
       // plan edits, renames, forks and model switches work while busy, and
       // background/read-only work in other sessions is fully independent.
       switch (p.action) {
+        case 'branch_task_save': {
+          const target = branchTaskSession(p)
+          const task = String(p.task || '').trim()
+          check(task && task.length <= 32000, '请输入任务，最多 32000 个字符')
+          target.task = { ...(target.task || {}), status: 'created', task, createdAt: target.task?.createdAt || Date.now(), updatedAt: Date.now() }
+          changed('session_updated', target.id)
+          return target.task
+        }
+        case 'branch_task_run': {
+          const target = branchTaskSession(p)
+          const task = String(target.task?.task || '').trim()
+          check(task, '该分支还没有暂存任务')
+          target.task.status = 'running'
+          target.task.startedAt = Date.now()
+          void run(target, task, true).catch((e) => console.error('分支任务执行失败:', e.message))
+          changed('session_updated', target.id)
+          return { started: target.id }
+        }
+        case 'branch_task_clear': {
+          const target = branchTaskSession(p)
+          delete target.task
+          changed('session_updated', target.id)
+          return { cleared: target.id }
+        }
         case 'start_child': {
           check(!jobs.has(s.id), '请等待当前任务完成')
           const task = s.model ? p.task?.trim() : '检查工作区结构'
@@ -3251,6 +3421,12 @@ const assets = {
   '/marked.js': 'node_modules/marked/marked.min.js',
   '/purify.js': 'node_modules/dompurify/dist/purify.min.js',
 }
+const bootClock = performance.now()
+const bootLog = (phase, detail = '') => {
+  if (process.env.WYRM_STARTUP_LOG === '1') console.log('[startup] ' + phase + ' ' + Math.round(performance.now() - bootClock) + 'ms' + (detail ? ' ' + detail : ''))
+}
+let firstStateLogged = false
+bootLog('module_initialized')
 http
   .createServer(async (req, res) => {
     const reply = (code, data) => {
@@ -3298,7 +3474,10 @@ http
         res.on('close', () => clients.delete(res))
         return
       }
-      if (req.method === 'GET' && req.url === '/state') return reply(200, envelope('snapshot'))
+      if (req.method === 'GET' && req.url === '/state') {
+        if (!firstStateLogged) { firstStateLogged = true; bootLog('first_state') }
+        return reply(200, envelope('snapshot'))
+      }
       check(
         req.url === '/api' &&
           req.method === 'POST' &&
@@ -3323,7 +3502,10 @@ http
       }))
     }
   })
-  .listen(port, '127.0.0.1', () => console.log('Wyrm  http://127.0.0.1:' + port))
+  .listen(port, '127.0.0.1', () => {
+    bootLog('listening')
+    console.log('Wyrm  http://127.0.0.1:' + port)
+  })
 // 启动后台刷新模型映射/能力；定期复查；映射变化通知用户（自动来源更新、用户覆盖保留）。
 const refreshModelCapabilities = () => backend.refreshAllCapabilities().then((notices) => {
   if (notices?.length) { changed('providers_updated'); emit('providers_updated', null, { mappingChanged: notices }) }

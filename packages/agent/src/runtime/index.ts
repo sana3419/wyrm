@@ -18,6 +18,16 @@ export function childExecution(permission, parentMode, web) {
     const mode = !writable ? 'read' : permission === 'full' && parentMode === 'full' ? 'full' : 'ask';
     return { writable, mode };
 }
+// Preset prompts are composed once, before either child backend is invoked.
+// Keeping this at the dispatch boundary prevents the SDK and offline paths from
+// applying different role instructions.
+export function composePresetTask(preset, task) {
+    if (!preset) return task;
+    return [
+        preset.outputFormat?.trim() ? '输出格式：\n' + preset.outputFormat.trim() : '',
+        '任务：\n' + task,
+    ].filter(Boolean).join('\n\n');
+}
 export class EventBus {
     sequence = 0;
     listeners = new Set();
@@ -371,7 +381,7 @@ export class AgentRuntime {
             if (!this.options.child)
                 child.log = stats(scan(this.options.cwd));
             else
-                child.log = await this.options.child(task, stop, (text) => {
+                child.log = await this.options.child(composePresetTask(opts.presetSnapshot, task), stop, (text) => {
                     child.log += text;
                     this.emit('subagent_delta', { id: child.id, delta: text });
                 }, info);

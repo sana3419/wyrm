@@ -68,9 +68,9 @@ function branchAdvancedDialog(sessionId) {
 
   const taskBlock =
     '<div class="branch-block"><label class="branch-check"><input type="checkbox" name="startNow"> 创建后立即执行任务</label>' +
-    '<div data-branch-when="startNow:on" hidden>' +
-    '<textarea name="task" rows="4" maxlength="32000" placeholder="描述交给分支的任务；创建后立即开始运行"></textarea>' +
-    '<p class="hint">受并行分支上限约束；分支在后台运行，可随时进入查看。</p></div></div>'
+    '<label>分支任务（可先暂存，稍后执行）</label>' +
+    '<textarea name="task" rows="4" maxlength="32000" placeholder="描述交给分支的任务；不勾选立即执行时会保存为暂存任务"></textarea>' +
+    '<p class="hint">暂存任务会显示在分支会话顶部，可随时编辑、开始或清除。</p></div>'
 
   show('高级创建分支',
     '<div class="branch-advanced">' +
@@ -118,7 +118,10 @@ function branchAdvancedDialog(sessionId) {
         if (overrides.thinkingLevel) patch.thinkingLevel = overrides.thinkingLevel
         if (overrides.permission) patch.permissionMode = overrides.permission
         if (Object.keys(patch).length) await api('session_settings', { id: branchId, patch, ...(overrides.model ? { model: overrides.model } : {}) })
-        if (p.startNow === 'on') await api('prompt', { id: branchId, text: p.task.trim() })
+        if (String(p.task || '').trim()) {
+          await api('branch_task_save', { sessionId: branchId, task: p.task.trim() })
+          if (p.startNow === 'on') await api('branch_task_run', { sessionId: branchId })
+        }
         result = { sessionId: branchId, started: p.startNow === 'on' }
       } else {
         result = await api('create_branch_advanced', {
@@ -130,10 +133,10 @@ function branchAdvancedDialog(sessionId) {
           ...(overrides.model ? { model: overrides.model } : {}),
           ...(overrides.thinkingLevel ? { thinkingLevel: overrides.thinkingLevel } : {}),
           ...(overrides.permission ? { permission: overrides.permission } : {}),
-          ...(p.startNow === 'on' ? { start: true, task: p.task.trim() } : {}),
+          ...(String(p.task || '').trim() ? { start: p.startNow === 'on', task: p.task.trim() } : {}),
         })
       }
-      toast(result.started ? '分支已创建并开始执行任务' : '分支已创建')
+      toast(result.started ? '分支已创建并开始执行任务' : String(p.task || '').trim() ? '分支已创建，任务已暂存' : '分支已创建')
       await switchTo(result.sessionId)
     },
   )

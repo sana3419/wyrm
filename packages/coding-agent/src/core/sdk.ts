@@ -326,11 +326,23 @@ export async function createAgentSession(options = {}) {
             const current = session.model;
             if (!current)
                 throw Error("子代理需要已配置的模型");
+            const preset = info.presetSnapshot;
+            let childModel = current;
+            if (preset?.model) {
+                const separator = preset.model.indexOf('/');
+                childModel = separator > 0
+                    ? modelRuntime.getModel(preset.model.slice(0, separator), preset.model.slice(separator + 1))
+                    : undefined;
+                if (!childModel)
+                    throw Error("Agent 预设模型不存在或不可用：" + preset.model);
+            }
             const { writable, mode } = childExecution(info.permission, runtime.options.policy?.mode, info.web);
             const { session: child } = await createAgentSession({
                 cwd,
                 agentDir,
-                model: current,
+                model: childModel,
+                thinkingLevel: preset?.effort || undefined,
+                systemPrompt: preset?.systemPrompt || undefined,
                 modelRuntime,
                 readOnly: !writable,
                 // Research children are web-only: no workspace file tools, so a
@@ -353,13 +365,13 @@ export async function createAgentSession(options = {}) {
                     sessionId: info.id,
                 },
             });
-            return executeChildTask(child, task, signal, progress, info.report, current.provider + "/" + current.id, !!info.web);
+            return executeChildTask(child, task, signal, progress, info.report, childModel.provider + "/" + childModel.id, !!info.web);
         },
     });
     const agent = new Agent({
         runtime,
         initialState: {
-            systemPrompt: "",
+            systemPrompt: options.systemPrompt ?? "",
             model,
             thinkingLevel,
             tools: [],
@@ -420,6 +432,7 @@ export async function createAgentSession(options = {}) {
         resourceLoader,
         customTools: options.customTools,
         outputStyle: options.outputStyle,
+        systemPrompt: options.systemPrompt,
         modelRuntime,
         cacheWarmer,
         initialActiveToolNames,

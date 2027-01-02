@@ -167,6 +167,8 @@ function startServer() {
         PORT: String(serverPort),
         WYRM_HOME: home,
         WYRM_DESKTOP: '1',
+        WYRM_BACKEND_BUNDLE: app.isPackaged ? '1' : '0',
+        WYRM_STARTUP_LOG: '1',
       }
       serverProcess = spawn(process.execPath, [path.join(root, 'server.mjs')], {
         cwd: root,

@@ -25,6 +25,7 @@ ok('Electron 使用 1440×900 默认比例与 1024×680 下限', main.includes('
 ok('窗口尺寸与位置会持久化', main.includes('desktop-window.json') && main.includes('saveWindowBounds'))
 ok('渲染进程隔离与沙箱已启用', main.includes('contextIsolation: true') && main.includes('nodeIntegration: false') && main.includes('sandbox: true'))
 ok('Node 服务通过 Electron sidecar 启动', main.includes('ELECTRON_RUN_AS_NODE') && main.includes('server.mjs') && main.includes('WYRM_HOME'))
+ok('发行版启用后台单包与启动阶段日志', main.includes("WYRM_BACKEND_BUNDLE: app.isPackaged ? '1' : '0'") && main.includes("WYRM_STARTUP_LOG: '1'") && pkg.scripts.build.includes('build-backend.mjs'))
 ok('便携版数据目录与安装版隔离', main.includes('PORTABLE_EXECUTABLE_DIR') && main.includes("path.join(app.getPath('appData'), 'Wyrm')"))
 ok('便携版只检查版本并跳转手动下载', main.includes('const isPortable') && main.includes('app.isPackaged && !isPortable') && preload.includes('getLaunchInfo') && update.includes('launch?.portable') && update.includes('state.portable'))
 ok('预加载脚本只暴露受控 IPC', preload.includes('contextBridge.exposeInMainWorld') && preload.includes('ipcRenderer.invoke') && !preload.includes('ipcRenderer: ipcRenderer'))
