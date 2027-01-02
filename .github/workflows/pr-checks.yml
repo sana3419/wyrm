@@ -19,14 +19,15 @@ jobs:
     env:
       GOMAXPROCS: 2
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version: stable
+          cache-dependency-path: bridge/go.sum
       - name: Enable passwordless SSH for bridge integration tests
         run: |
           sudo apt-get update
