@@ -9,7 +9,7 @@ import { businessFactories } from '../business/registry.mjs'
 import { createEnvironmentOperations, environmentContextText } from '../env/env-operations.mjs'
 import { getEnvironment, LOCAL_ENV_ID } from '../env/environments.mjs'
 
-import { discoverProviderModels, providerAddress, providerKey, providerExtras, testProviderConnection, mergeModelCapabilities, resolveModelCapabilities, loadModelsDev } from './provider-catalog.mjs'
+import { discoverProviderModels, providerAddress, providerKey, providerExtras, testProviderConnection, mergeModelCapabilities, resolveModelCapabilities, loadModelsDev, CAP_FIELDS } from './provider-catalog.mjs'
 import { createWyrmManageTool, sanitizeResult } from './management.mjs'
 import { createHostTools } from './host-tools.mjs'
 import * as sdk from '@wyrm/coding-agent'
@@ -279,7 +279,7 @@ export async function engine(home, workflows, registry) {
       // 旧配置模型（原无 capabilitySources）的既有字段：未被本次标为 gateway/user 的继续按 legacy 保护，
       // 避免「获取模型」只填部分字段后其余手写旧值被目录/库值覆盖。
       if (oldModel && (oldModel.capabilitySources == null || Object.keys(oldModel.capabilitySources).length === 0)) {
-        for (const f of ['name', 'contextWindow', 'maxTokens', 'reasoning', 'input', 'thinkingLevelMap'])
+        for (const f of CAP_FIELDS)
           if (mergedSources[f] == null && entry[f] != null) mergedSources[f] = 'legacy'
       }
       if (Object.keys(mergedSources).length) entry.capabilitySources = mergedSources
@@ -289,7 +289,7 @@ export async function engine(home, workflows, registry) {
       // 以便清空或恢复自动时能回到网关声明值。
       const oldDeclared = oldModels.get(modelId)?.declared || {}
       const declared = {}
-      for (const f of ['name', 'contextWindow', 'maxTokens', 'reasoning', 'input', 'thinkingLevelMap']) {
+      for (const f of CAP_FIELDS) {
         if (mergedSources[f] === 'gateway' && entry[f] != null) declared[f] = entry[f]
         else if (oldDeclared[f] != null) declared[f] = oldDeclared[f]
       }
@@ -326,7 +326,7 @@ export async function engine(home, workflows, registry) {
   const missingModelCounts = new Map()
   function clearMissingGatewayModel(m) {
     const cleaned = { ...m }
-    for (const f of ['name', 'contextWindow', 'maxTokens', 'reasoning', 'input', 'thinkingLevelMap']) {
+    for (const f of CAP_FIELDS) {
       if (cleaned.capabilitySources?.[f] === 'gateway') {
         delete cleaned[f]
         if (cleaned.capabilitySources) {
@@ -341,12 +341,30 @@ export async function engine(home, workflows, registry) {
   }
   function gatewayDeclared(gw) {
     const decl = {}
-    for (const f of ['name', 'contextWindow', 'maxTokens', 'reasoning', 'input', 'thinkingLevelMap']) if (gw?.[f] != null) decl[f] = gw[f]
+    for (const f of CAP_FIELDS) if (gw?.[f] != null) decl[f] = gw[f]
     // 与 resolveModelCapabilities 的 supports1m 合成规则保持一致，否则恢复自动会丢掉 1M 上下文。
     if (gw?.contextWindow == null && gw?.supports1m) decl.contextWindow = 1000000
     if (gw?.provider) decl.provider = gw.provider
     if (gw?.upstreamModel) decl.upstreamModel = gw.upstreamModel
     return decl
+  }
+  // 单供应商刷新与后台全量刷新共用的模型对账逻辑：缺失计数、能力解析、declared 更新。
+  // 两条路径只保留自己的通知格式与提交/回滚策略。
+  function reconcileProviderModels(providerId, models, byId, dev, onMappingChanged) {
+    return (models || []).map((m) => {
+      if (!byId.has(m.id)) {
+        const key = providerId + '/' + m.id
+        const n = (missingModelCounts.get(key) || 0) + 1
+        missingModelCounts.set(key, n)
+        return n < 2 ? m : clearMissingGatewayModel(m)
+      }
+      missingModelCounts.delete(providerId + '/' + m.id)
+      const gw = byId.get(m.id)
+      const r = resolveModelCapabilities(m, gw, { modelsDev: dev })
+      if (r.mappingChanged) onMappingChanged?.(m, r.model)
+      r.model.declared = gatewayDeclared(gw)
+      return r.model
+    })
   }
   // saved models (upstream over library, user overrides preserved). User-initiated.
   async function refreshCapabilities(id) {
@@ -358,21 +376,8 @@ export async function engine(home, workflows, registry) {
     const byId = new Map(discovered.map((d) => [d.id, d]))
     const dev = await loadModelsDev(home).catch(() => null)
     const mappingChanged = []
-    p.models = (p.models || []).map((m) => {
-      // 网关本次未返回该模型：首次（可能列表暂缺/临时省略）保持原样；连续两次未返回则清理网关来源与声明基线。
-      if (!byId.has(m.id)) {
-        const key = id + '/' + m.id
-        const n = (missingModelCounts.get(key) || 0) + 1
-        missingModelCounts.set(key, n)
-        return n < 2 ? m : clearMissingGatewayModel(m)
-      }
-      missingModelCounts.delete(id + '/' + m.id)
-      const gw = byId.get(m.id)
-      const r = resolveModelCapabilities(m, gw, { modelsDev: dev })
-      if (r.mappingChanged) mappingChanged.push({ id: m.id, from: m.upstreamModel, to: r.model.upstreamModel })
-      // 只保留网关当前声明（裁剪已不再声明的过期键，映射变更后不复活旧值）。
-      r.model.declared = gatewayDeclared(gw)
-      return r.model
+    p.models = reconcileProviderModels(id, p.models, byId, dev, (m, resolved) => {
+      mappingChanged.push({ id: m.id, from: m.upstreamModel, to: resolved.upstreamModel })
     })
     try {
       await commitProviders(previous, cfg, id)
@@ -394,19 +399,8 @@ export async function engine(home, workflows, registry) {
       try {
         const discovered = await discoverProviderModels({ id: pid, baseUrl: p.baseUrl, api: p.api, key: '' }, p)
         const byId = new Map(discovered.map((d) => [d.id, d]))
-        p.models = (p.models || []).map((m) => {
-          if (!byId.has(m.id)) {
-            const key = pid + '/' + m.id
-            const n = (missingModelCounts.get(key) || 0) + 1
-            missingModelCounts.set(key, n)
-            return n < 2 ? m : clearMissingGatewayModel(m)
-          }
-          missingModelCounts.delete(pid + '/' + m.id)
-          const gw = byId.get(m.id)
-          const r = resolveModelCapabilities(m, gw, { modelsDev: dev })
-          if (r.mappingChanged) notices.push({ provider: pid, id: m.id, from: m.upstreamModel, to: r.model.upstreamModel })
-          r.model.declared = gatewayDeclared(gw)
-          return r.model
+        p.models = reconcileProviderModels(pid, p.models, byId, dev, (m, resolved) => {
+          notices.push({ provider: pid, id: m.id, from: m.upstreamModel, to: resolved.upstreamModel })
         })
       } catch {}
     }

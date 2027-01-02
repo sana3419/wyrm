@@ -392,10 +392,15 @@ const environments = new EnvironmentManager(home, {
   onState: () => emit('environments_updated', null, { environments: environments.views() }),
 })
 const envIdOf = (x) => x?.environmentId || LOCAL_ENV_ID
+// 附件 id 统一规范化：客户端 keep/pending/edit 三处入口共用同一校验与上限。
+function normalizeAttachmentIds(value) {
+  return (Array.isArray(value) ? value : [])
+    .filter((x) => typeof x === 'string' && x.length > 0 && x.length <= 128)
+    .slice(0, 5000)
+}
 // 前端待发送（草稿/暂存草稿/会话输入框/编辑暂存）仍持有的附件 id：清空/回退/编辑重发时保留，不打墓碑。
 function clientKeepAttachments(p) {
-  const raw = Array.isArray(p?.keepAttachments) ? p.keepAttachments : []
-  const keep = new Set(raw.filter((x) => typeof x === 'string' && x.length > 0 && x.length <= 128).slice(0, 5000))
+  const keep = new Set(normalizeAttachmentIds(p?.keepAttachments))
   for (const id of clientPendingUnion()) keep.add(id)
   return keep
 }
@@ -2425,9 +2430,8 @@ async function action(p) {
     case 'pending_attachments': {
       check(typeof p.clientId === 'string' && p.clientId.length > 0 && p.clientId.length <= 80, '客户端标识无效')
       check(Array.isArray(p.ids), '附件列表格式无效')
-      const valid = (x) => typeof x === 'string' && x.length > 0 && x.length <= 128
-      const ids = new Set(p.ids.filter(valid).slice(0, 5000))
-      const persisted = new Set((Array.isArray(p.persisted) ? p.persisted : []).filter(valid).slice(0, 5000))
+      const ids = new Set(normalizeAttachmentIds(p.ids))
+      const persisted = new Set(normalizeAttachmentIds(p.persisted))
       for (const id of persisted) if (ids.has(id)) expiredPersisted.delete(id)
       const prevEntry = clientPending.get(p.clientId)
       const prev = prevEntry?.ids || new Set()
@@ -3078,9 +3082,7 @@ async function action(p) {
             check(s.model, '尚未连接模型，无法重新发送；原对话未改动。请先选择模型。')
             check(backend.models.some((m) => m.key === s.model), '当前模型已失效，无法重新发送；原对话未改动。请先重选模型。')
           }
-          const editKeep = Array.isArray(p.keepAttachments)
-            ? p.keepAttachments.filter((x) => typeof x === 'string' && x.length > 0 && x.length <= 128).slice(0, 5000)
-            : []
+          const editKeep = normalizeAttachmentIds(p.keepAttachments)
           const edit = await beginEdit(s, index, editKeep)
           void run(s, text, false, {}, false, edit, p.attachments || [])
           return s.id

@@ -102,12 +102,7 @@ function attPendingIds() {
 }
 // 除某个列表对象外，其他待发送位置仍持有的附件 id（清空会话时判断预填列表附件是否别处也在用）。
 function attPendingIdsExceptList(exceptList) {
-  const ids = new Set()
-  for (const list of attPendingLists()) {
-    if (list === exceptList) continue
-    for (const x of list || []) if (x && x.id) ids.add(x.id)
-  }
-  return ids
+  return new Set(attPendingIdsExceptLists([exceptList]))
 }
 // 同上的多列表版本，返回数组（可直接 JSON 传给后端 keepAttachments）。
 function attPendingIdsExceptLists(exceptLists = []) {

@@ -82,7 +82,7 @@ import path from 'node:path'
 
 const CONTEXT_FIELDS = ['max_input_tokens', 'context_window', 'context_length', 'max_context_length', 'input_token_limit', 'inputTokenLimit', 'max_input_context', 'context_size']
 const OUTPUT_FIELDS = ['max_output_tokens', 'max_tokens', 'output_token_limit', 'outputTokenLimit', 'max_completion_tokens']
-const CAP_FIELDS = ['name', 'contextWindow', 'maxTokens', 'reasoning', 'thinkingLevelMap', 'input']
+export const CAP_FIELDS = ['name', 'contextWindow', 'maxTokens', 'reasoning', 'thinkingLevelMap', 'input']
 const positive = (v) => (typeof v === 'number' && v > 0 ? v : typeof v === 'string' && /^\d+$/.test(v) ? Number(v) : undefined)
 
 export function extractModelMeta(row) {

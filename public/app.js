@@ -30,6 +30,7 @@ const btn = (a, txt, cl = '', v = '', title = '') => {
   '</button>'
 }
 const ib = (a, i, title, v = '', cl = '') => btn(a, icon(i), 'icon-btn icon ' + cl, v, title)
+const MODEL_CAP_FIELDS = ['name', 'contextWindow', 'maxTokens', 'reasoning', 'input', 'thinkingLevelMap']
 const nav = (a, i, txt, v = '', active = false) =>
   btn(a, icon(i) + esc(txt), 'nav ' + (active ? 'active' : ''), v)
 const richCache = new Map()
@@ -207,10 +208,18 @@ async function reloadState() {
   // 3 次重取期间仍持续有快照到达：保留已到达的快照数据，不用可能较旧的 /state 覆盖。
   return { payload: fresh, applied: false }
 }
+// 重载到真正落定为止：恢复报错、过期响应、保存失败回读共用同一重试语义。
+async function reloadUntilApplied(max = 3) {
+  for (let i = 0; i < max; i++) {
+    const res = await reloadState().catch(() => null)
+    if (!res) return false
+    if (res.applied) return true
+  }
+  return false
+}
 // 把服务端最新模型自动字段并入供应商草稿：以草稿为底保留手动字段/samplingParams/清空字段，
 // 只覆盖非手动字段的来源与值（保存失败回读与后台映射刷新共用）。
 function mergeServerModelsIntoDraft(serverModels) {
-  const CAPS = ['name', 'contextWindow', 'maxTokens', 'reasoning', 'input', 'thinkingLevelMap']
   const serverById = new Map((serverModels || []).map((m) => [m.id, m]))
   providerDraftModels = providerDraftModels.map((m) => {
     const sm = serverById.get(m.id)
@@ -220,7 +229,7 @@ function mergeServerModelsIntoDraft(serverModels) {
     // 非手动能力字段以服务端为准；但「获取模型列表」刚填入、尚未保存的草稿字段要保留，
     // 避免后台刷新/保存失败回读把它们清掉（_gatewayFilled 记录这类字段，保存前剥离）。
     const fetched = new Set(m._gatewayFilled || [])
-    for (const k of CAPS) {
+    for (const k of MODEL_CAP_FIELDS) {
       if (manual.has(k)) continue
       if (sm[k] != null) { merged[k] = sm[k]; fetched.delete(k) }
       else if (fetched.has(k) && m[k] != null) merged[k] = m[k]
@@ -229,7 +238,7 @@ function mergeServerModelsIntoDraft(serverModels) {
     if (fetched.size) merged._gatewayFilled = [...fetched]
     else delete merged._gatewayFilled
     for (const [k, v] of Object.entries(sm)) {
-      if (k === 'manualFields' || k === 'samplingParams' || CAPS.includes(k) || manual.has(k)) continue
+      if (k === 'manualFields' || k === 'samplingParams' || MODEL_CAP_FIELDS.includes(k) || manual.has(k)) continue
       if (v != null) merged[k] = v
       else delete merged[k]
     }
@@ -3060,6 +3069,17 @@ document.addEventListener('change', async (e) => {
   const det = e.target.closest('details.provider-block')
   if (det) providerExpanded = det.open ? det.dataset.provider : null
 })
+// 永久删除/清空回收站共用的客户端附件清理：先移除编辑态，再释放待发送与编辑前暂存。
+function releasePurgedSessionAttachments(ids) {
+  for (const sid of ids) {
+    const edit = revisions.get(sid)
+    revisions.delete(sid)
+    const pending = attPending.get(sid)
+    attPending.delete(sid)
+    if (pending) attReleaseEntries(pending)
+    if (edit?.previousAttachments?.length) attReleaseEntries(edit.previousAttachments)
+  }
+}
 document.onclick = async (e) => {
   const b = e.target.closest('[data-a]') ||
     e.target.closest('#sidebar .session-row')?.querySelector('[data-a="switch"]')
@@ -3587,15 +3607,7 @@ document.onclick = async (e) => {
           for (const tid of trashed) purgedSessions.delete(tid)
           throw error
         }
-        for (const tid of trashed) {
-          // 先移出编辑态再释放：revisions.previousAttachments 计入引用，留在 Map 里会互相判为仍被引用。
-          const edit = revisions.get(tid)
-          revisions.delete(tid)
-          const pending = attPending.get(tid)
-          attPending.delete(tid)
-          if (pending) attReleaseEntries(pending)
-          if (edit?.previousAttachments?.length) attReleaseEntries(edit.previousAttachments)
-        }
+        releasePurgedSessionAttachments(trashed)
         toast('回收站已清空')
       })
       break
@@ -3618,16 +3630,8 @@ document.onclick = async (e) => {
           for (const pid of purged) purgedSessions.delete(pid)
           throw error
         }
-        for (const pid of purged) {
-          drafts.delete(pid)
-          // 先移出编辑态再释放，避免 revisions 列表内的同 id 芯片互相判为仍被引用。
-          const purgedEdit = revisions.get(pid)
-          revisions.delete(pid)
-          const purgedPending = attPending.get(pid)
-          attPending.delete(pid)
-          if (purgedPending) attReleaseEntries(purgedPending)
-          if (purgedEdit?.previousAttachments?.length) attReleaseEntries(purgedEdit.previousAttachments)
-        }
+        for (const pid of purged) drafts.delete(pid)
+        releasePurgedSessionAttachments(purged)
         panelMemory.delete(v)
         changeSelections.delete(v)
         panelViewMemory.delete(v)
@@ -4475,12 +4479,7 @@ document.onclick = async (e) => {
         // 已有更新的同模型恢复请求：旧请求的失败/清理不得干扰新请求。
         if (restoreAutoSeq.get(restoreKey) !== rseq) break
         // 供应商/模型可能已被外部删除，或服务端已生效但响应丢失：重读权威状态并清理草稿/界面。
-        let applied = false
-        for (let i = 0; i < 3 && !applied; i++) {
-          const res = await reloadState().catch(() => null)
-          if (!res) break
-          applied = res.applied
-        }
+        const applied = await reloadUntilApplied()
         refreshModelControl()
         const seqOk = restoreAutoSeq.get(restoreKey) === rseq
         const pendingItem = { pid, mid, rseq, modelAtStart, expiresAt: Date.now() + PENDING_RESTORE_TTL_MS }
@@ -4512,12 +4511,7 @@ document.onclick = async (e) => {
       if (!seqCurrent || externalChanged) {
         // 只有 reloadState 真正落定（applied=true，data 已是最新权威状态）才合并草稿；
         // 被并发重载取代时重试几次，仍不落定或网络失败则不改动草稿，避免用旧 data 覆盖。
-        let applied = false
-        for (let i = 0; i < 3 && !applied; i++) {
-          const res = await reloadState().catch(() => null)
-          if (!res) break
-          applied = res.applied
-        }
+        const applied = await reloadUntilApplied()
         refreshModelControl()
         // 重载完成后再确认序号仍是最新（重载期间可能有人保存模型详情/发起新恢复）：
         // 仍最新且因外部数据变化而重读时，被恢复模型以服务端为准清除草稿旧手动覆盖；
@@ -4605,8 +4599,7 @@ document.onclick = async (e) => {
         ...(sampling ? { samplingParams: sampling } : {}),
       })
       // 仅把用户实际改动的能力字段标记为手动覆盖，其余仍自动刷新。
-      const capFields = ['name', 'contextWindow', 'maxTokens', 'reasoning', 'input', 'thinkingLevelMap']
-      const changedFields = capFields.filter((f) => JSON.stringify(model[f]) !== JSON.stringify(before[f]))
+      const changedFields = MODEL_CAP_FIELDS.filter((f) => JSON.stringify(model[f]) !== JSON.stringify(before[f]))
       model.manualFields = [...new Set([...(model.manualFields || []), ...changedFields])]
       providerEditingModel = null
       providerModelEditorDirty = false
@@ -4668,12 +4661,7 @@ document.onclick = async (e) => {
         try {
           // 遵守 reloadState 的序号保护：只有真正落定（applied=true，data 已是最新权威状态）才合并草稿；
           // 被较新的重载/快照取代时重试几次，仍不落定则不改动草稿，避免用旧 payload 覆盖新映射。
-          let applied = false
-          for (let i = 0; i < 3 && !applied; i++) {
-            const res = await reloadState().catch(() => null)
-            if (!res) break
-            applied = res.applied
-          }
+          const applied = await reloadUntilApplied()
           if (applied && settingsEditingProvider === id) {
             const sp = (data.providers || []).find((x) => x.id === id)
             if (sp) {
@@ -4738,7 +4726,6 @@ document.onclick = async (e) => {
       })
       if (seq !== providerFetchSeq || settingsEditingProvider !== editing || !modal.open) return
       const known = new Map(providerDraftModels.map((m) => [m.id, m]))
-      const CAP = ['name', 'contextWindow', 'maxTokens', 'reasoning', 'input', 'thinkingLevelMap']
       // Discovery now returns capability objects; auto-fill missing fields while
       // preserving any user-set values (user override > upstream > library).
       // 从网关补入/填充的字段标记 capabilitySources='gateway'（否则保存时会被当成 legacy 冻结）。
@@ -4746,18 +4733,18 @@ document.onclick = async (e) => {
         const id = typeof d === 'string' ? d : d.id
         const meta = typeof d === 'object' && d ? d : {}
         const fields = {}
-        for (const f of [...CAP, 'provider', 'upstreamModel']) if (meta[f] != null) fields[f] = meta[f]
+        for (const f of [...MODEL_CAP_FIELDS, 'provider', 'upstreamModel']) if (meta[f] != null) fields[f] = meta[f]
         if (fields.contextWindow == null && meta.supports1m) fields.contextWindow = 1000000
         const ex = known.get(id)
         if (!ex) {
           const m = { id, ...fields, capabilitySources: {}, _gatewayFilled: [] }
-          for (const f of CAP) if (fields[f] != null) { m.capabilitySources[f] = 'gateway'; m._gatewayFilled.push(f) }
+          for (const f of MODEL_CAP_FIELDS) if (fields[f] != null) { m.capabilitySources[f] = 'gateway'; m._gatewayFilled.push(f) }
           providerDraftModels.push(m)
           known.set(id, m)
         } else {
           ex.capabilitySources ??= {}
           ex._gatewayFilled ??= []
-          for (const f of CAP) {
+          for (const f of MODEL_CAP_FIELDS) {
             if (ex[f] == null && fields[f] != null) {
               ex[f] = fields[f]
               ex.capabilitySources[f] = 'gateway'
