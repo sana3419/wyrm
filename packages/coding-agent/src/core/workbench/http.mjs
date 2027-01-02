@@ -3163,7 +3163,9 @@ http
         ? assets[req.url]
         : /^\/[A-Za-z0-9_-]+\.(js|css)$/.test(req.url) && fs.existsSync(path.join(root, 'public', req.url.slice(1)))
           ? 'public' + req.url
-          : null
+          : /^\/vendor\/xterm\/[A-Za-z0-9_-]+\.(js|css)$/.test(req.url) && fs.existsSync(path.join(root, 'public', req.url.slice(1)))
+            ? 'public' + req.url
+            : null
       if (req.method === 'GET' && staticFile) {
         if (req.url.endsWith('.svg')) res.setHeader('Cache-Control', 'private, max-age=3600')
         res.writeHead(200, {

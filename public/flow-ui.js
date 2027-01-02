@@ -8,7 +8,7 @@
   'use strict'
 
   // —— 节点卡片尺寸（端口坐标依赖常量，CSS 同步固定） ——
-  const NW = 180, NH = 88
+  const NW = 240, NH = 132
   const GROUPS = ['逻辑', '模型', '工具', '代码', '插件']
 
   // 字段描述：text/area/num/sel/json/code；json 宽松解析（JSON 或 {{表达式}}）。
@@ -80,7 +80,7 @@
   let view = { x: 60, y: 60, z: 1 }
   let undoStack = [], redoStack = []
   let errs = [], runInfo = null, runError = '', runErrNode = '', running = false
-  let logs = [], activeTab = 'rec', bottomOpen = false
+  let logs = [], activeTab = 'rec', bottomOpen = false, propsTab = 'config'
   let pluginCaps = [], flowIds = []
   let humanReq = null, humanBusy = false, es = null
   const approvalQueue = new FlowApprovalQueue()
@@ -210,8 +210,11 @@
     if (wf.edges.some((e) => e.from === from && e.to === to)) return notify('两个节点已连接')
     if (wouldCycle(from, to)) return notify('会形成循环依赖；循环请用 Loop/ForEach 容器')
     pushUndo()
-    wf.edges.push({ from, to })
+    const source = nodeById(from)
+    const kind = source && ['loop', 'while', 'for', 'foreach'].includes(source.kind) ? 'loop' : source?.branches ? 'branch' : 'normal'
+    wf.edges.push({ from, to, kind })
     renderEdges()
+    renderMinimap()
     markDirty()
     log(`连线 ${from} → ${to}`)
   }
@@ -279,7 +282,7 @@
     }
     for (const [l, list] of rows) {
       list.sort((a, b) => posOf(a.id).y - posOf(b.id).y)
-      list.forEach((n, i) => setPos(n.id, 60 + l * 250, 60 + i * 118))
+      list.forEach((n, i) => setPos(n.id, 60 + l * (NW + 140), 60 + i * (NH + 64)))
     }
     renderWorld()
     fitView()
@@ -316,7 +319,7 @@
       if (!rows.has(l)) rows.set(l, [])
       rows.get(l).push(n)
     }
-    for (const [l, list] of rows) list.forEach((n, i) => setPos(n.id, 60 + l * 250, 60 + i * 118))
+    for (const [l, list] of rows) list.forEach((n, i) => setPos(n.id, 60 + l * (NW + 140), 60 + i * (NH + 64)))
   }
   function applyView() {
     const world = q('.fx-world'), stage = q('.fx-stage')
@@ -326,6 +329,7 @@
     stage.style.backgroundPosition = `${view.x}px ${view.y}px`
     const zl = q('.fx-zoomlabel')
     if (zl) zl.textContent = Math.round(view.z * 100) + '%'
+    renderMinimap()
   }
   function fitView() {
     const stage = q('.fx-stage')
@@ -435,8 +439,8 @@
   }
   function summaryOf(n) {
     const p = n.params || {}
-    const pick = { code: p.code ? String(p.code).split('\n')[0] : p.language, if: p.cond, switch: p.value, search: p.query, fetch: p.url, http: (p.method || 'GET') + ' ' + (p.url || ''), model: p.prompt, image: p.prompt, video: p.prompt, tts: p.text, asr: p.audio, wait: p.ms != null ? p.ms + ' ms' : '', subflow: p.workflow, foreach: p.items, set: p.value, output: p.value, end: p.value, human: p.prompt, loop: p.max != null ? '≤ ' + p.max + ' 次' : '', while: p.until, for: p.max != null ? '≤ ' + p.max + ' 次' : '' }[n.kind]
-    let s = pick == null ? '' : cut(jstr(pick), 44)
+    const pick = { start: '工作流入口', input: '读取运行参数', artifact: p.name, code: p.code ? String(p.code).split('\n')[0] : p.language, if: p.cond, switch: p.value, search: p.query, fetch: p.url, http: (p.method || 'GET') + ' ' + (p.url || ''), model: p.prompt, image: p.prompt, video: p.prompt, tts: p.text, asr: p.audio, wait: p.ms != null ? p.ms + ' ms' : '', subflow: p.workflow, foreach: p.items, set: p.value, output: p.value, end: p.value, human: p.prompt, loop: p.max != null ? '≤ ' + p.max + ' 次' : '', while: p.until, for: p.max != null ? '≤ ' + p.max + ' 次' : '' }[n.kind]
+    let s = pick == null ? '' : cut(jstr(pick), 90)
     const kids = (n.body?.nodes?.length || 0) + (n.branches ? Object.values(n.branches).reduce((a, b) => a + (b.nodes?.length || 0), 0) : 0)
     if (kids) s = (s ? s + ' · ' : '') + kids + ' 子节点'
     return s
@@ -448,10 +452,33 @@
     if (running) return { cls: 'fx-st-run', icon: 'loader-circle', text: '运行中' }
     if (runInfo) {
       const done = runInfo.debugId ? runInfo.debugId === id : Object.hasOwn(runInfo.scope?.nodes || {}, id)
-      if (done) return { cls: 'fx-st-ok', icon: 'circle-check', text: '已执行' }
+      if (done) return { cls: 'fx-st-ok', icon: 'circle-check', text: '已通过' }
       if (!runInfo.debugId) return { cls: 'fx-st-idle', icon: 'minus-circle', text: '未执行' }
     }
     return null
+  }
+  function typeTagOf(n) {
+    const p = n.params || {}
+    if (n.kind === 'model') return p.purpose || 'model'
+    if (n.kind === 'code') return p.language || 'code'
+    if (n.kind === 'http') return p.method || 'GET'
+    if (n.kind === 'artifact') return String(p.mimeType || 'artifact').split('/').pop()
+    return n.kind
+  }
+  function modelTagOf(n) {
+    const p = n.params || {}
+    if (n.kind === 'model') return p.model || ''
+    if (['image', 'video', 'tts', 'asr'].includes(n.kind)) return p.preset || ''
+    return ''
+  }
+  function metricsOf(n) {
+    const out = runInfo?.scope?.nodes?.[n.id]?.outputs
+    if (!out || typeof out !== 'object') return ''
+    const usage = out.usage || out.metadata?.usage || {}
+    const tokens = usage.total_tokens ?? usage.totalTokens ?? out.tokens
+    const ms = out.ms ?? out.durationMs
+    const cost = usage.cost ?? out.cost
+    return [tokens != null ? tokens + ' tok' : '', ms != null ? ms + ' ms' : '', cost != null ? '$' + cost : ''].filter(Boolean).join(' · ')
   }
   function nodeHtml(n) {
     const m = metaOf(n.kind), p = posOf(n.id)
@@ -462,13 +489,26 @@
     if (running) cls.push('fx-running')
     if (pending && (pending.from === n.id || pending.to === n.id)) cls.push('fx-armed-node')
     const tip = ne.length ? ne.map((e) => e.message).join('\n') : m.label + ' · ' + n.id
+    const modelTag = modelTagOf(n), metrics = metricsOf(n)
     return `<div class="${cls.join(' ')}" data-node="${esc(n.id)}" style="left:${p.x}px;top:${p.y}px" title="${esc(tip)}">
       ${m.noIn ? '' : `<span class="fx-port fx-in ${pending?.to === n.id ? 'fx-armed' : ''}" data-port="in" data-node="${esc(n.id)}" title="输入端口：点击连线"></span>`}
       <div class="fx-card">
-        <div class="fx-nhead">${icon(m.icon)}<b class="grow fx-ellipsis">${esc(n.title || m.label)}</b><button type="button" class="fx-ndel" data-a="fc-del" data-v="${esc(n.id)}" title="删除节点">${icon('x')}</button></div>
-        <div class="fx-nsub fx-ellipsis">${esc(m.label)} · ${esc(n.id)}</div>
-        <div class="fx-nsum fx-ellipsis">${esc(summaryOf(n))}</div>
-        <div class="fx-nstat">${ne.length ? `<span class="fx-st-bad">${icon('triangle-alert')}${ne.length} 个问题</span>` : st ? `<span class="${st.cls}">${icon(st.icon)}${esc(st.text)}</span>` : '<span class="fx-st-none"></span>'}</div>
+        <div class="fx-nhead">
+          <span class="fx-node-icon">${icon(m.icon)}</span>
+          <b class="grow fx-ellipsis">${esc(n.title || m.label)}</b>
+          ${st ? `<span class="fx-node-status ${st.cls}">${icon(st.icon)}<span>${esc(st.text)}</span></span>` : ''}
+          <button type="button" class="fx-ndel" data-a="fc-del" data-v="${esc(n.id)}" title="删除节点">${icon('x')}</button>
+        </div>
+        <div class="fx-tags"><span class="fx-tag">${esc(typeTagOf(n))}</span>${modelTag ? `<span class="fx-tag fx-tag-model">${esc(modelTag)}</span>` : ''}</div>
+        <div class="fx-nsum">${esc(summaryOf(n))}</div>
+        <div class="fx-nfoot">
+          <span class="fx-nstat">${ne.length ? `<span class="fx-st-bad">${icon('triangle-alert')}${ne.length} 个问题</span>` : metrics ? `<span class="fx-metrics">${esc(metrics)}</span>` : ''}</span>
+          <div class="fx-actions">
+            <button type="button" class="fx-nodeact" data-a="fc-node-open" data-v="${esc(n.id)}" title="展开节点属性">${icon('maximize-2')}</button>
+            <button type="button" class="fx-nodeact" data-a="fc-node-run" data-v="${esc(n.id)}" title="单跑此节点">${icon('play')}单跑</button>
+            <button type="button" class="fx-nodeact" data-a="fc-node-resume" data-v="${esc(n.id)}" title="继续等待或中断的运行">${icon('rotate-cw')}续跑</button>
+          </div>
+        </div>
       </div>
       ${m.noOut ? '' : `<span class="fx-port fx-out ${pending?.from === n.id ? 'fx-armed' : ''}" data-port="out" data-node="${esc(n.id)}" title="输出端口：点击后再点目标输入端口"></span>`}
     </div>`
@@ -478,6 +518,7 @@
     world.querySelectorAll('.fx-node').forEach((el) => el.remove())
     world.insertAdjacentHTML('beforeend', wf.nodes.map(nodeHtml).join(''))
     renderEdges()
+    renderMinimap()
     const empty = q('.fx-empty')
     if (empty) empty.hidden = wf.nodes.length > 0
     icons(world)
@@ -491,25 +532,69 @@
     el.style.top = p.y + 'px'
     el.outerHTML = nodeHtml(n)
     icons(q('.fx-world'))
+    renderMinimap()
   }
-  function renderStatusBadges() { for (const n of wf.nodes) updateNode(n.id) }
-  function edgeD(e) {
+  function renderStatusBadges() { for (const n of wf.nodes) updateNode(n.id); renderEdges(); renderMinimap() }
+  function edgeD(e, i = 0) {
     const a = posOf(e.from), b = posOf(e.to)
     const x1 = a.x + NW, y1 = a.y + NH / 2, x2 = b.x, y2 = b.y + NH / 2
-    const dx = Math.max(40, Math.min(160, Math.abs(x2 - x1) / 2))
+    if (x2 < x1 + 40) {
+      const bend = Math.max(90, NH * 0.9 + i * 10)
+      return `M ${x1} ${y1} C ${x1 + bend} ${y1}, ${x2 - bend} ${y2}, ${x2} ${y2}`
+    }
+    const dx = Math.max(30, Math.min(180, Math.abs(x2 - x1) * 0.35))
     return `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`
+  }
+  function edgeKind(e) {
+    if (e.kind && e.kind !== 'normal') return e.kind
+    const source = nodeById(e.from)
+    if (source && ['loop', 'while', 'for', 'foreach'].includes(source.kind)) return 'loop'
+    if (source?.branches) return 'branch'
+    return ''
+  }
+  function edgeState(e) {
+    if (runErrNode && (runErrNode === e.from || runErrNode === e.to)) return 'bad'
+    if (running) return 'run'
+    const fromDone = !!runInfo?.scope?.nodes?.[e.from]
+    const toDone = !!runInfo?.scope?.nodes?.[e.to]
+    return fromDone && toDone ? 'ok' : ''
   }
   function renderEdges() {
     const g = q('.fx-eg')
     if (!g) return
     g.innerHTML = wf.edges.map((e, i) => {
-      const d = edgeD(e)
-      return `<g class="fx-edge"><path class="fx-evis" d="${d}" marker-end="url(#fx-arrow)"/><path class="fx-ehit" data-edge="${i}" d="${d}"><title>点击断开 ${esc(e.from)} → ${esc(e.to)}</title></path></g>`
+      const d = edgeD(e, i), state = edgeState(e), kind = edgeKind(e)
+      const marker = state === 'ok' ? 'fx-arrow-ok' : state === 'run' ? 'fx-arrow-run' : state === 'bad' ? 'fx-arrow-bad' : 'fx-arrow'
+      const a = posOf(e.from), b = posOf(e.to)
+      const lx = (a.x + NW + b.x) / 2, ly = (a.y + b.y + NH) / 2
+      const label = kind ? `<g class="fx-edge-label" transform="translate(${lx},${ly})"><rect x="-24" y="-9" width="48" height="18" rx="9"/><text text-anchor="middle" dominant-baseline="central">${kind === 'loop' ? '循环' : '分支'}</text></g>` : ''
+      return `<g class="fx-edge ${state ? 'fx-edge-' + state : ''} ${kind ? 'fx-edge-' + kind : ''}"><path class="fx-evis" d="${d}" marker-end="url(#${marker})"/><path class="fx-ehit" data-edge="${i}" d="${d}"><title>点击断开 ${esc(e.from)} → ${esc(e.to)}</title></path>${label}</g>`
     }).join('')
+  }
+  let minimapTransform = null
+  function renderMinimap() {
+    const box = q('.fx-minimap svg'), stage = q('.fx-stage')
+    if (!box || !stage) return
+    if (!wf.nodes.length) { box.innerHTML = ''; minimapTransform = null; return }
+    const minX = Math.min(...wf.nodes.map((n) => posOf(n.id).x)) - 50
+    const minY = Math.min(...wf.nodes.map((n) => posOf(n.id).y)) - 50
+    const maxX = Math.max(...wf.nodes.map((n) => posOf(n.id).x + NW)) + 50
+    const maxY = Math.max(...wf.nodes.map((n) => posOf(n.id).y + NH)) + 50
+    const scale = Math.min(140 / Math.max(maxX - minX, 1), 90 / Math.max(maxY - minY, 1))
+    const ox = (140 - (maxX - minX) * scale) / 2, oy = (90 - (maxY - minY) * scale) / 2
+    minimapTransform = { minX, minY, scale, ox, oy }
+    const vx = -view.x / view.z, vy = -view.y / view.z, vw = stage.clientWidth / view.z, vh = stage.clientHeight / view.z
+    const rx = Math.max(0, Math.min(140, ox + (vx - minX) * scale))
+    const ry = Math.max(0, Math.min(90, oy + (vy - minY) * scale))
+    const rw = Math.max(0, Math.min(140 - rx, vw * scale)), rh = Math.max(0, Math.min(90 - ry, vh * scale))
+    box.innerHTML = wf.nodes.map((n) => {
+      const p = posOf(n.id), x = ox + (p.x - minX) * scale, y = oy + (p.y - minY) * scale
+      return `<rect class="fx-mini-node ${sel === n.id ? 'fx-sel' : ''}" x="${x}" y="${y}" width="${Math.max(3, NW * scale)}" height="${Math.max(2, NH * scale)}" rx="1.5"/>`
+    }).join('') + `<rect class="fx-mini-viewport" x="${rx}" y="${ry}" width="${rw}" height="${rh}" rx="2"/>`
   }
   function scheduleEdges() {
     if (edgeFrame) return
-    edgeFrame = requestAnimationFrame(() => { edgeFrame = 0; renderEdges() })
+    edgeFrame = requestAnimationFrame(() => { edgeFrame = 0; renderEdges(); renderMinimap() })
   }
 
   // —— 参数面板 ——
@@ -563,6 +648,40 @@
     }
     return html
   }
+  function inputHtml(n) {
+    const incoming = wf.edges.filter((e) => e.to === n.id)
+    const cards = incoming.map((e) => {
+      const source = nodeById(e.from)
+      if (!source) return ''
+      const out = runInfo?.scope?.nodes?.[source.id]?.outputs
+      return `<div class="fx-propcard"><b>${esc(source.title || metaOf(source.kind).label)}</b><code>${esc(source.id)}</code><pre class="fx-pre">${esc(out ? cut(pretty(out), 2000) : '运行后显示上游输出')}</pre></div>`
+    }).join('')
+    return `<p class="hint">上游输入与引用</p>${cards || '<p class="hint">暂无上游节点。</p>'}<p class="hint">使用 <code>{{nodes.节点ID.outputs.字段}}</code> 引用上游输出。</p>`
+  }
+  function outputHtml(n) {
+    const out = runInfo?.scope?.nodes?.[n.id]?.outputs
+    return `<p class="hint">节点输出</p><pre class="fx-pre">${esc(out ? cut(pretty(out), 8000) : '尚未运行；运行后在此查看输出。')}</pre>`
+  }
+  function testHtml(n) {
+    const debug = runInfo?.debugId === n.id ? runInfo : null
+    return `<p class="hint">使用当前参数单跑此节点，不执行下游。</p><button type="button" class="primary fx-wide" data-a="fc-node-run" data-v="${esc(n.id)}">${icon('play')}单跑此节点</button>${debug ? `<p class="hint">最近调试 · ${debug.ms} ms</p><pre class="fx-pre">${esc(cut(pretty(debug.outputs), 8000))}</pre>` : ''}`
+  }
+  function configHtml(n, m) {
+    const advFields = (m.adv || []).map((fd) => fieldHtml(fd, n.params?.[fd.key])).join('')
+    const generic = m.generic ? `<p class="hint">${esc(pluginCaps.find((c) => c.id === n.kind)?.description || m.hint)}</p>` : ''
+    return `${m.hint && !m.generic ? `<p class="hint">${esc(m.hint)}</p>` : generic}
+      <label>显示名<small>title</small></label>
+      <input type="text" data-fkey="__title" value="${esc(n.title || '')}" placeholder="${esc(m.label)}">
+      ${m.fields.map((fd) => fieldHtml(fd, n.params?.[fd.key])).join('')}
+      ${nestedHtml(n)}
+      <details class="fx-adv">
+        <summary>${icon('chevron-right')}高级</summary>
+        ${advFields}
+        <label>完整参数 JSON<small>params</small></label>
+        <textarea rows="6" class="fx-code" data-fulljson spellcheck="false">${esc(pretty(n.params || {}))}</textarea>
+        <button type="button" class="outline fx-wide" data-a="fc-applyjson">${icon('braces')}应用 JSON</button>
+      </details>`
+  }
   function renderProps(keepScroll) {
     const box = q('.fx-props')
     const scroll = keepScroll ? box.scrollTop : 0
@@ -578,23 +697,14 @@
       return
     }
     const m = metaOf(n.kind)
-    const advFields = (m.adv || []).map((fd) => fieldHtml(fd, n.params?.[fd.key])).join('')
-    const generic = m.generic ? `<p class="hint">${esc(pluginCaps.find((c) => c.id === n.kind)?.description || m.hint)}</p>` : ''
+    const tabs = [['input', '输入'], ['config', '配置'], ['output', '输出'], ['test', '测试']]
+    const tabHtml = tabs.map(([key, label]) => `<button type="button" class="${propsTab === key ? 'active' : ''}" data-a="fc-prop-tab" data-v="${key}">${label}</button>`).join('')
+    const body = propsTab === 'input' ? inputHtml(n) : propsTab === 'output' ? outputHtml(n) : propsTab === 'test' ? testHtml(n) : configHtml(n, m)
     box.innerHTML = `<div class="fx-pad">
       <h3>${icon(m.icon)}${esc(m.label)}<small class="grow"></small><button type="button" class="icon" data-a="fc-del" data-v="${esc(n.id)}" title="删除节点">${icon('trash-2')}</button></h3>
       <p class="hint fx-idrow" title="${esc(n.id)}">ID <code>${esc(n.id)}</code></p>
-      ${m.hint && !m.generic ? `<p class="hint">${esc(m.hint)}</p>` : generic}
-      <label>显示名<small>title</small></label>
-      <input type="text" data-fkey="__title" value="${esc(n.title || '')}" placeholder="${esc(m.label)}">
-      ${m.fields.map((fd) => fieldHtml(fd, n.params?.[fd.key])).join('')}
-      ${nestedHtml(n)}
-      <details class="fx-adv">
-        <summary>${icon('chevron-right')}高级</summary>
-        ${advFields}
-        <label>完整参数 JSON<small>params</small></label>
-        <textarea rows="6" class="fx-code" data-fulljson spellcheck="false">${esc(pretty(n.params || {}))}</textarea>
-        <button type="button" class="outline fx-wide" data-a="fc-applyjson">${icon('braces')}应用 JSON</button>
-      </details>
+      <div class="fx-proptabs" role="tablist">${tabHtml}</div>
+      <div class="fx-propsbody">${body}</div>
       <datalist id="fx-flowids">${flowIds.map((fid) => `<option value="${esc(fid)}">`).join('')}</datalist>
     </div>`
     icons(box)
@@ -650,6 +760,26 @@
 
   // —— 底部面板 ——
   const TABS = [['rec', '执行记录'], ['io', '输入输出'], ['log', '日志'], ['err', '错误'], ['art', '产物']]
+  function runSummaryHtml() {
+    if (!running && !runInfo) return ''
+    const r = runInfo || {}
+    const state = running ? 'run' : runError ? 'bad' : 'ok'
+    const label = running ? '运行中' : runError ? '运行失败' : '已完成'
+    const usage = r.usage || r.state?.usage || {}
+    const tokens = usage.total_tokens ?? usage.totalTokens
+    const cost = usage.cost
+    return `<div class="fx-runsummary">
+      <span class="fx-runstate fx-st-${state}">${icon(state === 'run' ? 'loader-circle' : state === 'bad' ? 'circle-alert' : 'circle-check')}${label}</span>
+      ${r.ms != null ? `<span>耗时 ${r.ms} ms</span>` : ''}
+      ${r.state?.executions != null ? `<span>执行 ${r.state.executions} 次</span>` : ''}
+      ${r.env ? `<span>${esc(envLabel(r.env))}</span>` : ''}
+      ${tokens != null ? `<span>${tokens} tok</span>` : ''}
+      ${cost != null ? `<span>$${cost}</span>` : ''}
+      <span class="grow"></span>
+      ${!running ? `<button type="button" class="outline" data-a="fc-run">${icon('rotate-cw')}重跑</button>` : ''}
+      ${collectResources().length ? `<button type="button" class="outline" data-a="fc-tab" data-v="art">${icon('package')}查看产物</button>` : ''}
+    </div>`
+  }
   function renderBottom() {
     const box = q('.fx-bottom')
     box.classList.toggle('fx-closed', !bottomOpen)
@@ -657,6 +787,7 @@
     const tabs = TABS.map(([k, t]) => `<button type="button" class="fx-tab${activeTab === k ? ' active' : ''}" data-a="fc-tab" data-v="${k}">${esc(t)}<small data-tabcount="${k}">${counts[k] || ''}</small></button>`).join('')
     box.innerHTML = `<div class="fx-bottomhead">${tabs}<span class="grow"></span>${running ? `<span class="fx-st-run">${icon('loader-circle')}运行中</span>` : ''}<button type="button" class="icon" data-a="fc-bottom-toggle" title="${bottomOpen ? '收起' : '展开'}底部面板">${icon(bottomOpen ? 'chevron-down' : 'chevron-up')}</button></div>
       ${humanReq ? humanHtml() : ''}
+      ${runSummaryHtml()}
       <div class="fx-bottombody" ${bottomOpen ? '' : 'hidden'}>${bottomContent()}</div>`
     icons(box)
     if (bottomOpen && activeTab === 'log') { const l = q('.fx-loglist'); if (l) l.scrollTop = l.scrollHeight }
@@ -686,7 +817,7 @@
       if (r.debugId && !done) return ''
       const out = done ? cut(jstr(scopeNodes[n.id]?.outputs), 110) : ''
       return `<button type="button" class="fx-recrow" data-a="fc-locate" data-v="${esc(n.id)}">
-        <span class="${done ? 'fx-st-ok' : 'fx-st-idle'}">${icon(done ? 'circle-check' : 'minus-circle')}${done ? '已执行' : '未执行'}</span>
+        <span class="${done ? 'fx-st-ok' : 'fx-st-idle'}">${icon(done ? 'circle-check' : 'minus-circle')}${done ? '已通过' : '未执行'}</span>
         <b>${esc(n.title || metaOf(n.kind).label)}</b><small>${esc(n.id)}</small>
         <span class="grow fx-ellipsis fx-recout">${esc(out)}</span></button>`
     }).join('')
@@ -1097,7 +1228,12 @@
           <div class="fx-stage">
             <div class="fx-world">
               <svg class="fx-svg" width="1" height="1" aria-hidden="true">
-                <defs><marker id="fx-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="var(--sub)"/></marker></defs>
+                <defs>
+                  <marker id="fx-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#7f8899"/></marker>
+                  <marker id="fx-arrow-ok" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#5bd6a0"/></marker>
+                  <marker id="fx-arrow-run" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#8b7cf6"/></marker>
+                  <marker id="fx-arrow-bad" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7b8a"/></marker>
+                </defs>
                 <g class="fx-eg"></g>
                 <path class="fx-preview" d=""/>
               </svg>
@@ -1113,6 +1249,7 @@
               <span class="fx-zoomlabel">100%</span>
               ${ib('fc-zoomin', 'zoom-in', '放大')}
             </div>
+            <div class="fx-minimap" role="img" aria-label="画布小地图"><svg viewBox="0 0 140 90"></svg></div>
           </div>
           <aside class="fx-props"></aside>
         </div>
@@ -1157,6 +1294,18 @@
 
   // —— 事件接线 ——
   function wireEvents() {
+    const minimap = q('.fx-minimap'), miniStage = q('.fx-stage')
+    minimap?.addEventListener('pointerdown', (e) => {
+      if (!minimapTransform) return
+      const rect = minimap.getBoundingClientRect()
+      const mx = (e.clientX - rect.left) / rect.width * 140, my = (e.clientY - rect.top) / rect.height * 90
+      const t = minimapTransform
+      const wx = (mx - t.ox) / t.scale + t.minX, wy = (my - t.oy) / t.scale + t.minY
+      view.x = miniStage.clientWidth / 2 - wx * view.z
+      view.y = miniStage.clientHeight / 2 - wy * view.z
+      applyView()
+    })
+    new ResizeObserver(() => renderMinimap()).observe(miniStage)
     // 点击代理：fc-* 动作全部拦截，避免 app.js 的 document.onclick 误处理。
     dlg.addEventListener('click', (e) => {
       const b = e.target.closest('[data-a]')
@@ -1337,6 +1486,9 @@
       case 'fc-save': save(); break
       case 'fc-run': openRunPanel(null); break
       case 'fc-debug': openRunPanel(sel); break
+      case 'fc-node-open': sel = v; renderProps(true); renderWorld(); break
+      case 'fc-node-run': sel = v; openRunPanel(v); break
+      case 'fc-node-resume': openRecovery(); break
       case 'fc-more': toggleMenu(); break
       case 'fc-versions': openVersions(); break
       case 'fc-lib-mode': {
@@ -1360,6 +1512,7 @@
       case 'fc-zoomin': zoomAt(1.2); break
       case 'fc-zoomout': zoomAt(1 / 1.2); break
       case 'fc-tab': activeTab = v; bottomOpen = true; renderBottom(); break
+      case 'fc-prop-tab': propsTab = v; renderProps(false); break
       case 'fc-bottom-toggle': bottomOpen = !bottomOpen; renderBottom(); break
       case 'fc-locate':
         if (v && nodeById(v)) { selectNode(v); centerOn(v) }

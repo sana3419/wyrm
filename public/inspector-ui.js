@@ -558,6 +558,7 @@ function terminalPanelHtml(tabs, active) {
   return '<div class="terminal-bar">' + tabButtons +
     ib('terminalnew', 'plus', '新终端', '', 'tiny') +
     '<span class="grow"></span>' +
+    ib('terminalclear', 'eraser', '清屏', '', 'tiny') +
     ib('terminalmax', terminalMax ? 'minimize-2' : 'maximize-2', terminalMax ? '还原' : '最大化终端', '', 'tiny') +
     '</div>' +
     '<div class="terminal-meta"><span>' + icon(envIcon(envOf(envId)?.type)) + esc(envName(envId)) + envDot(envId) + '</span>' +
@@ -567,12 +568,7 @@ function terminalPanelHtml(tabs, active) {
       '<div class="grow"><b>环境未连接</b><p>终端不可用，历史输出仍可查看。</p></div>' +
       ib('envreconnect', 'rotate-cw', '重连环境', envId, 'tiny') + '</div>' : '') +
     (terminalId
-      ? '<pre class="terminal-output" data-terminal="' + esc(terminalId) + '">' + esc(terminalBuffers.get(terminalId)?.text || '') + '</pre>' +
-        '<div class="terminal-keys">' +
-        ['Ctrl+C', 'Ctrl+D', 'Tab', '↑', '↓'].map((key) => btn('terminalkey', key, 'outline tiny', key)).join('') +
-        ib('terminalretry', 'rotate-cw', '重新读取输出；终端已结束时新建', terminalId, 'tiny') +
-        '</div>' +
-        '<div class="terminal-input"><span>$</span><input id="terminalInput" autocomplete="off" spellcheck="false" placeholder="输入命令，Enter 执行"' + (offline ? ' disabled' : '') + '></div>'
+      ? '<div class="terminal-output terminal-xterm" data-terminal="' + esc(terminalId) + '" role="terminal" aria-label="交互终端"></div>'
       : '<p class="ins-empty">打开一个交互终端。终端由你直接控制，模型不会自动读取输出。</p>')
 }
 function applyTerminalMax() {

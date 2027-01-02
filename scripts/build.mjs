@@ -33,6 +33,12 @@ try {
   )
   // 前端同样由构建注入版本，避免发布版本升级后写死常量造成前后端误报。
   fs.writeFileSync(path.join(root, 'public', 'wyrm-version.js'), 'window.WYRM_APP_VERSION = ' + JSON.stringify(version) + '\n')
+  // JupyterLab-style terminal assets are bundled locally; no runtime CDN.
+  const xtermDir = path.join(root, 'public', 'vendor', 'xterm')
+  fs.mkdirSync(xtermDir, { recursive: true })
+  fs.copyFileSync(path.join(root, 'node_modules/@xterm/xterm/lib/xterm.js'), path.join(xtermDir, 'xterm.js'))
+  fs.copyFileSync(path.join(root, 'node_modules/@xterm/xterm/css/xterm.css'), path.join(xtermDir, 'xterm.css'))
+  fs.copyFileSync(path.join(root, 'node_modules/@xterm/addon-fit/lib/addon-fit.js'), path.join(xtermDir, 'addon-fit.js'))
   await import('./brand.mjs')
 
   for (const pkg of packages) {

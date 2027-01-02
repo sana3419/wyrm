@@ -471,7 +471,7 @@ function startDraft(cwd, fresh = false, envId = null, { keepBrowse = false } = {
     // 显式换环境：切到该环境的默认目录（或 home），并清掉环境相关缓存。
     // '~' 由后端按目标环境 home 解析（project / create_and_prompt 均支持）。
     resetDraftFolder(envId === 'local' ? (data.settings?.defaultCwd || data.projects.find((p) => envIdOf(p) === 'local')?.cwd || data.scratchCwd) : (envOf(envId)?.defaultCwd || envOf(envId)?.info?.home || '~'), envId)
-    terminalBuffers.clear()
+    terminalBuffers.clear(); window.TerminalModule?.disposeAll()
     filePath = ''
     filePreview = null
     fileItems = null
@@ -568,7 +568,7 @@ function adoptSession(next, { keepBrowse = false } = {}) {
   gitCwd = ''
   gitInfo = { current: '', local: [] }
   // 环境维度缓存：跨环境切换时文件/终端缓存必须失效。
-  terminalBuffers.clear()
+  terminalBuffers.clear(); window.TerminalModule?.disposeAll()
   id = localStorage.wyrmId = next
   s = data.sessions.find((item) => item.id === id) || s
   refreshContext(next)
@@ -1246,6 +1246,7 @@ function inspector() {
     : ''
   localIcons($('#inspector'))
   localIcons($('#approval'))
+  updateApprovalFloat()
   restorePanelScroll()
   if (!draft && mode === 'chat' && panelMode !== 'overview') void loadInspectorPanel()
 }
@@ -1296,27 +1297,11 @@ async function loadInspectorPanel() {
       if (!tabs.some((tab) => tab.terminalId === terminalId)) terminalId = tabs[0]?.terminalId || ''
       if (terminalId && !terminalBuffers.has(terminalId)) void readTerminal(id, terminalId)
       const active = tabs.find((t) => t.terminalId === terminalId)
+      window.TerminalModule?.disposeAll()
       box.innerHTML = terminalPanelHtml(tabs, active)
       applyTerminalMax()
-      const input = $('#terminalInput')
-      if (input) {
-        input.onkeydown = (e) => {
-          if (e.key === 'Enter') {
-            e.preventDefault()
-            void sendTerminal(input.value)
-            input.value = ''
-          }
-        }
-        if (!document.activeElement || document.activeElement === document.body) input.focus()
-        const pre = box.querySelector('.terminal-output')
-        if (pre)
-          requestAnimationFrame(() => {
-            if (!pre.isConnected || pre.dataset.terminal !== terminalId) return
-            const cols = Math.max(40, Math.floor(pre.clientWidth / 8))
-            const rows = Math.max(10, Math.floor(pre.clientHeight / 18))
-            void api('terminal_resize', { terminalId, cols, rows }).catch(() => {})
-          })
-      }
+      const surface = terminalId ? box.querySelector('[data-terminal="' + CSS.escape(terminalId) + '"]') : null
+      if (surface) window.TerminalModule?.mount(terminalId, surface, id, terminalBuffers.get(terminalId)?.text || '')
     }
     localIcons(box)
     restorePanelScroll()
@@ -1332,18 +1317,9 @@ async function loadInspectorPanel() {
     localIcons(box)
   }
 }
-async function sendTerminal(data) {
-  if (!terminalId) terminalId = (await api('terminal_open', {})).terminalId
-  await api('terminal_input', { terminalId, data: data + '\n' })
-  setTimeout(() => loadGitInfo(true), 400)
-}
 function drawTerminal(key) {
   if (terminalId !== key) return
-  const pre = $('[data-terminal="' + key + '"]')
-  if (pre) {
-    pre.textContent = terminalBuffers.get(key)?.text || ''
-    pre.scrollTop = pre.scrollHeight
-  }
+  window.TerminalModule?.reset(key, terminalBuffers.get(key)?.text || '')
 }
 async function readTerminal(owner, key) {
   const state = { text: '', sequence: 0, pending: [] }
@@ -1368,7 +1344,7 @@ function terminalPatch(p) {
   state.sequence = p.sequence || state.sequence
   state.pending?.push(p)
   state.text = (state.text + p.data).slice(-200000)
-  drawTerminal(p.terminalId)
+  window.TerminalModule?.write(p.terminalId, p.data)
 }
 // fileRows / fileCrumbs / fileIcon 已移至 inspector-ui.js（面包屑路径栏 + 悬停操作）。
 // ── 文件下载 / 上传（download_file / upload_file，路径相对会话 cwd）──────────
@@ -1870,6 +1846,22 @@ function maybeMarkRead() {
   })
 }
 window.addEventListener('focus', maybeMarkRead)
+// 审批条在浏览/overlay/窄屏下可能不可见：用全局入口补足可见性，不改变聊天布局。
+function updateApprovalFloat() {
+  const box = $('#approvalFloat')
+  if (!box || !data) return
+  const pending = (data.pending || []).find((x) => x.session === id)
+  const bar = $('#approval .approval')
+  const barVisible = !!bar && bar.getClientRects().length > 0 && getComputedStyle(bar).visibility !== 'hidden'
+  box.hidden = !pending || barVisible
+  if (box.hidden) { box.innerHTML = ''; return }
+  const input = String(pending.input || '')
+  box.innerHTML = '<div class="grow"><b>等待审批 · ' + esc(pending.name) + '</b>' +
+    '<p>' + esc(envName(envIdOf(s))) + ' · ' + esc(s.cwd) + '</p>' +
+    '<pre>' + esc(input.length > 240 ? input.slice(0, 240) + '…' : input) + '</pre></div>' +
+    btn('deny', '拒绝', 'outline', pending.id) + btn('allow', '仅允许一次', 'primary', pending.id)
+  localIcons(box)
+}
 // Approval notifications: once per pending request, never for the session the
 // user is already looking at (its approval card is on screen).
 const notifiedApprovals = new Set()
@@ -1885,6 +1877,7 @@ function notifyApprovals() {
     }
   }
   for (const k of notifiedApprovals) if (!live.has(k)) notifiedApprovals.delete(k)
+  updateApprovalFloat()
 }
 async function loadGitInfo(force = false) {
   if (!s || s.cwd === data.scratchCwd) return
@@ -2577,7 +2570,10 @@ function patch({ type, sessionId, payload: p }) {
   if (type === 'terminal_updated') {
     data.terminals = p.terminals
     for (const key of terminalBuffers.keys()) {
-      if (!p.terminals.some((tab) => tab.terminalId === key)) terminalBuffers.delete(key)
+      if (!p.terminals.some((tab) => tab.terminalId === key)) {
+        terminalBuffers.delete(key)
+        window.TerminalModule?.dispose(key)
+      }
     }
     if (target === s && panelMode === 'terminal' && !draft) void loadInspectorPanel()
     return
@@ -2630,7 +2626,7 @@ function patch({ type, sessionId, payload: p }) {
       panelArtifacts = []
       if (envChanged) {
         // 终端属于原环境，切换后旧缓存与页签不再可用。
-        terminalBuffers.clear()
+        terminalBuffers.clear(); window.TerminalModule?.disposeAll()
         terminalId = ''
         data.terminals = (data.terminals || []).filter((t) => t.sessionId !== target.id)
       }
@@ -2750,7 +2746,10 @@ events.onmessage = (e) => {
     return
   }
   if (!Array.isArray(event.payload?.sessions)) return
-  if (event.type === 'snapshot') terminalBuffers.clear()
+  if (event.type === 'snapshot') {
+    terminalBuffers.clear()
+    window.TerminalModule?.disposeAll()
+  }
   const previousId = id
   const currentChanged = event.sessionId === id
   modelsRefreshSeq++
@@ -3131,14 +3130,13 @@ document.onclick = async (e) => {
       await api('terminal_close', { terminalId: v })
       if (terminalId === v) terminalId = ''
       terminalBuffers.delete(v)
+      window.TerminalModule?.dispose(v)
       await loadInspectorPanel()
       break
-    case 'terminalkey': {
-      const sequence = { 'Ctrl+C': '', 'Ctrl+D': '', Tab: '\t', '↑': '[A', '↓': '[B' }[v] || ''
-      await api('terminal_input', { terminalId, data: sequence })
-      setTimeout(() => loadGitInfo(true), 400)
+    case 'terminalclear':
+      window.TerminalModule?.clear(terminalId)
+      if (terminalBuffers.has(terminalId)) terminalBuffers.get(terminalId).text = ''
       break
-    }
     case 'runblock': {
       const { command } = JSON.parse(v)
       // Lock the target terminal at confirmation time so a tab switch while the
