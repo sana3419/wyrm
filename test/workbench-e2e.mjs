@@ -4,6 +4,7 @@ const ROOT = new URL('..', import.meta.url).href
 const fs = await import('node:fs')
 const os = await import('node:os')
 const path = await import('node:path')
+const { fileURLToPath } = await import('node:url')
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'wyrm-wb-test-'))
 process.env.WYRM_HOME = home
 process.env.PORT = '4399'
@@ -30,7 +31,7 @@ try {
   ok('环境管理动作注册', ['environment_save', 'environment_test', 'session_environment', 'wsl_distros'].every((a) => snap.actions.includes(a)))
 
   console.log('— 本机回归：目录/文件/Git —')
-  const repo = '/workspace/wormdesk/tools/wyrm'
+  const repo = path.resolve(fileURLToPath(ROOT))
   const fl = await api('folder_list', { path: repo, environmentId: 'local' })
   ok('folder_list 本机', fl.cwd === repo && fl.dirs.includes('packages'), JSON.stringify(fl).slice(0, 120))
   const gb = await api('git_branches', { cwd: repo, environmentId: 'local' })

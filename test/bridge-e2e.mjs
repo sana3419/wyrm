@@ -6,6 +6,8 @@ const { addEnvironment, readEnvironments } = await import(ROOT+'packages/coding-
 const fs = await import('node:fs')
 const os = await import('node:os')
 const path = await import('node:path')
+const { fileURLToPath } = await import('node:url')
+const repoRoot = fileURLToPath(ROOT)
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'wyrm-env-test-'))
 let pass = 0, fail = 0
@@ -49,9 +51,9 @@ try {
   await provider.fs.remove(testFile)
 
   console.log('— fs.search / fs.grep —')
-  const sr = await provider.fs.search('/workspace/wormdesk/tools/wyrm/packages/coding-agent/src/core/env', { glob: '*.mjs', type: 'file' })
+  const sr = await provider.fs.search(path.join(repoRoot, 'packages/coding-agent/src/core/env'), { glob: '*.mjs', type: 'file' })
   ok('search 找到 env 模块', sr.matches.some((m) => m.path.endsWith('bridge-manager.mjs')), String(sr.matches.length))
-  const gr = await provider.fs.grep('/workspace/wormdesk/tools/wyrm/packages/coding-agent/src/core/env', { pattern: 'EnvironmentManager', glob: '*.mjs' })
+  const gr = await provider.fs.grep(path.join(repoRoot, 'packages/coding-agent/src/core/env'), { pattern: 'EnvironmentManager', glob: '*.mjs' })
   ok('grep 命中', gr.matches.length > 0, String(gr.matches.length))
 
   console.log('— pty 交互 —')
