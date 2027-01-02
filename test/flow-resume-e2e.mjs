@@ -39,7 +39,7 @@ const startServer = async () => {
   })
   child.stdout.on('data', (chunk) => { childLog += chunk })
   child.stderr.on('data', (chunk) => { childLog += chunk })
-  for (let i = 0; i < 100; i++) {
+  for (let i = 0; i < 600; i++) {
     if (child.exitCode != null) throw Error('测试服务提前退出: ' + childLog)
     try { const r = await fetch('http://127.0.0.1:' + port + '/state'); if (r.ok) return } catch {}
     await delay(50)

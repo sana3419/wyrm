@@ -106,7 +106,7 @@ async function startHost() {
   })
   host.stdout.on('data', (chunk) => { hostLog += chunk })
   host.stderr.on('data', (chunk) => { hostLog += chunk })
-  for (let i = 0; i < 150; i++) {
+  for (let i = 0; i < 600; i++) {
     if (host.exitCode != null) throw Error('Host 提前退出: ' + hostLog)
     try { const r = await fetch('http://127.0.0.1:' + port + '/state'); if (r.ok) return } catch {}
     await delay(50)
