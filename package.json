@@ -33,7 +33,12 @@
     "icon:build": "node scripts/render-icon.mjs",
     "dist:win": "npm run build && npm run build:bridge && npm run icon:build && electron-builder --win portable --x64 --publish never",
     "dist:win:installer": "npm run build && npm run build:bridge && npm run icon:build && electron-builder --win nsis --x64 --publish never",
-    "dist:win:all": "npm run build && npm run build:bridge && npm run icon:build && electron-builder --win --x64 --publish never"
+    "dist:win:all": "npm run build && npm run build:bridge && npm run icon:build && electron-builder --win --x64 --publish never",
+    "test": "node --test packages/coding-agent/test/provider-catalog.test.mjs",
+    "test:workbench": "node test/run.mjs",
+    "test:e2e": "node test/run.mjs model-chat model-capability attachment-lifecycle agent-native branch-integration",
+    "verify:flow": "node scripts/verify-flow-vertical.mjs",
+    "check:runtime": "tsc --noEmit --skipLibCheck --module NodeNext --target es2023 --moduleResolution NodeNext --allowJs --allowImportingTsExtensions packages/agent/src/runtime/index.ts"
   },
   "dependencies": {
     "@wyrm/agent-core": "0.6.2",
@@ -102,7 +107,9 @@
       "!**/*.key",
       "!**/*.crt",
       "!**/*.cer",
-      "!**/*.log"
+      "!**/*.log",
+      "!**/sessions/**",
+      "!**/runs/**"
     ],
     "win": {
       "target": [

@@ -1,0 +1,14 @@
+{
+  "id": "dedup-export",
+  "kind": "tool",
+  "key": "dedup_export",
+  "name": "搜索结果去重与导出",
+  "description": "对搜索结果按 URL 去重并导出结构化列表；同一处理器既是 Agent 工具也是 Flow 节点。",
+  "version": 1,
+  "runtime": "module",
+  "entry": "index.mjs",
+  "author": "Wyrm",
+  "trust": "builtin-example",
+  "permissions": ["workspace:read"],
+  "nodes": [{ "key": "dedup_export", "entry": "index.mjs", "name": "去重与导出", "description": "按 URL 去重搜索结果" }]
+}

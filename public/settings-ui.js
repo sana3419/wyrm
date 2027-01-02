@@ -116,6 +116,13 @@ function renderSettingsPanel() {
   const title = modal.querySelector('.settings-content h2').textContent
   const heading = modal.querySelector('.settings-body > h3:first-child')
   if (heading?.textContent === title) heading.remove()
+  // 工具栏等嵌套位置的同名标题也去重（媒体预设/运行环境等）：保留按钮布局，用占位替换标题。
+  for (const h of modal.querySelectorAll('.settings-body h3')) {
+    if (h.textContent !== title) continue
+    const spacer = document.createElement('span')
+    spacer.className = 'grow'
+    h.replaceWith(spacer)
+  }
   const defaultPath = modal.querySelector('[data-a=settingsdefaultcwd]')
   if (defaultPath) defaultPath.title = defaultPath.textContent
   const actions = modal.querySelector('.provider-actions')
@@ -160,7 +167,7 @@ function defaultThinkingOptions() {
 function settingsCategoryContent() {
   const cfg = data.config, st = data.settings || {}
   if (settingsCategory === 'general') return '<h3>常规</h3>' +
-    settingsRow('界面语言', settingsSelect('language', 'zh-CN', [['zh-CN', '简体中文']]), '当前版本仅提供简体中文') +
+    settingsRow('界面语言', '<span class="setting-static">简体中文</span>', '当前版本仅提供简体中文，多语言支持后再开放选择') +
     settingsRow('启动行为', settingsSelect('startup', localStorage.wyrmStartup || 'restore', [['restore', '恢复上次会话'], ['draft', '新建空白会话']])) +
     settingsRow('默认工作目录', '<button class="outline" data-a="settingsdefaultcwd">' + esc(st.defaultCwd || data.projects.find((p) => envIdOf(p) === 'local')?.cwd || '主目录（~）') + '</button>') +
     settingsRow('消息发送快捷键', settingsSelect('sendKey', localStorage.wyrmSendKey || 'enter', [['enter', 'Enter 发送 / Shift+Enter 换行'], ['ctrl-enter', 'Ctrl+Enter 发送']])) +
@@ -181,7 +188,7 @@ function settingsCategoryContent() {
     const defaults = st.modelDefaults || {}
     const otherPurposes = MODEL_PURPOSES.filter(([purpose]) => ['flow', 'title', 'summary'].includes(purpose))
     const mediaPurposes = MODEL_PURPOSES.filter(([purpose]) => ['image', 'video', 'tts', 'asr'].includes(purpose))
-    return '<h3>用途默认模型</h3><p class="hint">模型节点按「节点覆盖 → 用途默认 → chat 默认」解析；媒体用途从已配置的媒体预设中选择。</p>' +
+    return '<h3>用途默认模型</h3><p class="hint" title="详细规则：模型节点按「节点覆盖 → 用途默认 → chat 默认」解析；媒体用途从已配置的媒体预设中选择。">未指定模型时，使用对应的默认模型。</p>' +
       settingsRow('对话默认（chat）', modelPurposeSelect('chat', defaults.chat || st.defaultModel || '')) +
       settingsRow('默认推理力度', settingsSelect('defaultThinking', st.defaultThinking || 'medium', defaultThinkingOptions(), 'autosave')) +
       '<details class="settings-group"><summary>其他用途</summary>' +
@@ -263,7 +270,7 @@ function mediaPresetsHtml() {
       return '<div class="provider-row"><div class="grow"><b>' + esc(p.id) + '</b> <small>' + esc(p.kind) + ' · ' + (missing.length ? '待完善' : '已配置') + '</small>' +
         '<small>' + esc([p.provider, p.model].filter(Boolean).join(' · ') || '未指定供应商') + '</small></div>' +
         btn('presettest', '测试', 'outline tiny', p.id) + btn('presetedit', '编辑', 'outline tiny', p.id) + btn('presetdelete', '删除', 'outline tiny danger', p.id) + '</div>'
-    }).join('') : '<div class="empty-state"><p>尚未配置媒体服务</p><small>添加图片生成、视频生成或语音服务后即可使用。</small></div>')
+    }).join('') : '<div class="empty-state"><p>尚未配置媒体服务</p></div>')
 }
 function mediaPresetForm() {
   const p = mediaPresetDraft

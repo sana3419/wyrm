@@ -1156,8 +1156,10 @@ function messageBody(m, i) {
   while (prev >= 0 && (s.messages[prev].steering || ['diff', 'plan'].includes(s.messages[prev].role))) prev--
   const start = prev < 0 || s.messages[prev].role === 'user'
   const end = !s.messages[i + 1] || s.messages[i + 1].role === 'user'
+  // 回复下方不再重复「从当前会话创建分支」（顶部已有整会话入口）：改为从此条回复处分叉。
   const controls = end
-    ? '<div class="controls">' + ib('copy', 'copy', '复制回复', i) + ib('fork', 'git-fork', '从当前会话创建分支') +
+    ? '<div class="controls">' + ib('copy', 'copy', '复制回复', i) +
+      (m.id && !data.busy.includes(id) ? ib('forkturn', 'git-fork', '从此处创建分支', i) : '') +
       (m.role === 'error' ? btn('modelsettings', '连接模型', 'link') : '') + '</div>'
     : ''
   if (isToolOnly(m)) {
@@ -3718,7 +3720,7 @@ document.onclick = async (e) => {
         { label: '在此工作区新建会话', icon: 'plus', action: 'newinworkspace', value: v },
         { label: '重命名显示名称', icon: 'pencil', action: 'renameworkspace', value: v },
         { label: '复制路径', icon: 'copy', action: 'copyworkspace', value: wCwd },
-        { label: '在终端面板中打开', icon: 'terminal', action: 'terminalworkspace', value: wCwd },
+        { label: '在终端面板中打开', icon: 'terminal', action: 'terminalworkspace', value: v },
         { divider: true },
         { label: '从侧栏移除', icon: 'x', action: 'removeworkspace', value: v, danger: true },
       ], b)
@@ -3746,13 +3748,18 @@ document.onclick = async (e) => {
       closeMenu()
       toast('已复制工作区路径')
       break
-    case 'terminalworkspace':
-      if (!draft && s.cwd === v) {
+    case 'terminalworkspace': {
+      // 工作区身份 = 环境 + 路径：WSL 与 SSH 中相同路径不能混用当前会话的终端。
+      const sep = v.indexOf('::')
+      const wEnv = sep > 0 ? v.slice(0, sep) : 'local'
+      const wCwd3 = sep > 0 ? v.slice(sep + 2) : v
+      if (!draft && s.cwd === wCwd3 && envIdOf(s) === wEnv) {
         panelMode = 'terminal'
         inspector()
       } else toast('请先在该工作区打开或创建一个会话')
       closeMenu()
       break
+    }
     case 'removeworkspace': {
       const sep = v.indexOf('::')
       const wEnv = sep > 0 ? v.slice(0, sep) : 'local'
@@ -5028,6 +5035,13 @@ document.onclick = async (e) => {
       break
     case 'run': {
       const w = current()
+      // 新版 Flow 与旧版工作流共用同一目录：按类型路由执行器（与后端 isFlowWorkflow 同一判别）。
+      // Flow 进画布执行器（带环境选择与审批交互），旧版走原执行器；用户无需感知两套执行器。
+      if (w && (w.schema === 'wyrm-flow-v1' || (Array.isArray(w.nodes) && w.nodes.some((n) => n && (Object.hasOwn(n, 'params') || n.body || n.branches))))) {
+        closeMenu()
+        await openFlowCanvas(w.id, { run: true })
+        break
+      }
       const inputs = Array.isArray(w.inputs) ? w.inputs : []
       show(
         '运行 ' + w.name,

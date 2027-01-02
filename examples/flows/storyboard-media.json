@@ -1,0 +1,21 @@
+{
+  "id": "storyboard-media", "name": "分镜与媒体制作", "version": 2,
+  "description": "生成分镜图→人工选稿→批准后生成视频与配音；拒绝时不提交付费任务",
+  "inputs": { "prompt": "string" },
+  "nodes": [
+    { "id": "s", "kind": "start" },
+    { "id": "imgs", "kind": "image", "params": { "prompt": "{{input.prompt}}", "n": 2 } },
+    { "id": "pick", "kind": "human", "params": { "prompt": "选择一张分镜图" } },
+    { "id": "gate", "kind": "if", "params": { "cond": "{{nodes.pick.outputs.approved}}" }, "branches": {
+      "then": { "nodes": [
+        { "id": "vid", "kind": "video", "params": { "prompt": "{{input.prompt}}", "duration": 4 } },
+        { "id": "voice", "kind": "tts", "params": { "text": "{{input.prompt}}" } },
+        { "id": "out", "kind": "output", "params": {} }
+      ], "edges": [ {"from":"vid","to":"voice"}, {"from":"voice","to":"out"} ] },
+      "else": { "nodes": [
+        { "id": "rejected", "kind": "set", "params": { "value": { "status": "rejected", "reason": "人工未批准" } } }
+      ], "edges": [] }
+    } }
+  ],
+  "edges": [ {"from":"s","to":"imgs"}, {"from":"imgs","to":"pick"}, {"from":"pick","to":"gate"} ]
+}
