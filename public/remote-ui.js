@@ -93,7 +93,6 @@
       if (!remoteState.dialogSessionId) remoteState.dialogSessionId = sid
       if (result.paired === true) remoteState.pairingCode = ''
       remoteState.loading = false
-      remoteState.error = ''
       startPolling()
       return
     }
@@ -258,7 +257,6 @@
       pending: hasPending ? (payload.pending || previous.pending || null) : null,
     }
     remoteState.loading = false
-    remoteState.error = ''
     startPolling()
     renderAll()
     void refreshStatus(sid, { poll: true, force: true })

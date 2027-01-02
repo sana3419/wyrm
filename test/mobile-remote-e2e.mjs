@@ -486,12 +486,15 @@ try {
   console.log('  ✗ 套件异常', e.stack || e.message)
   try { console.log('server log tail:', childLog.slice(-1000)) } catch {}
 } finally {
-  try { chrome?.child?.kill('SIGKILL') } catch {}
+  const c = chrome?.child
+  if (c && c.exitCode == null && c.signalCode == null) {
+    const exited = once(c, 'exit').catch(() => {})
+    try { c.kill('SIGKILL') } catch {}
+    await Promise.race([exited, delay(3000)])
+  }
   await stopServer('SIGKILL')
   try { await stub?.close() } catch {}
-  fs.rmSync(home, { recursive: true, force: true })
-  fs.rmSync(projA, { recursive: true, force: true })
-  fs.rmSync(projB, { recursive: true, force: true })
-  fs.rmSync(chromeProfile, { recursive: true, force: true })
+  for (const dir of [home, projA, projB]) { try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }) } catch {} }
+  try { fs.rmSync(chromeProfile, { recursive: true, force: true, maxRetries: 8, retryDelay: 150 }) } catch {}
 }
 process.exit(fail ? 1 : 0)
