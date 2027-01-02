@@ -8,6 +8,7 @@ const os = await import('node:os')
 const path = await import('node:path')
 const { fileURLToPath } = await import('node:url')
 const repoRoot = fileURLToPath(ROOT)
+const pkgVersion = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'wyrm-env-test-'))
 let pass = 0, fail = 0
@@ -22,7 +23,7 @@ try {
   const provider = await mgr.getProvider(env.id)
   ok('连接建立', provider.kind === 'bridge')
   ok('远端信息', provider.info.os === 'linux' && provider.info.arch === 'amd64', JSON.stringify(provider.info))
-  ok('Bridge 版本', provider.status().bridge?.version === '0.6.2', JSON.stringify(provider.status()))
+  ok('Bridge 版本', provider.status().bridge?.version === pkgVersion, JSON.stringify(provider.status()))
 
   console.log('— exec 流式 + 退出码 —')
   let out = ''
