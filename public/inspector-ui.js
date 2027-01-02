@@ -133,9 +133,8 @@ function insEnvironmentGroup() {
   const busyConn = envBusy(envId)
   const envRow = '<div class="ins-row ins-connector">' + icon(envIcon(env?.type || (envId === 'local' ? 'local' : undefined))) +
     '<span class="grow ellipsis" title="' + esc(envName(envId)) + '">' + esc(envName(envId)) + '</span>' +
-    ib('envmanage', 'settings-2', '管理环境', '', 'tiny') +
     '<span class="ins-env-status">' +
-    (envId === 'local' ? '' : '<small>' + esc(envConnectionNames[state] || state) + '</small>') +
+    '<small>' + esc(envConnectionNames[state] || state) + '</small>' +
     envDot(envId) + '</span></div>'
   const envNotice = envId === 'local' || state === 'connected' ? '' :
     '<div class="ins-notice' + (state === 'error' || state === 'disconnected' ? ' warn' : '') + '">' +
@@ -184,7 +183,7 @@ function insEnvironmentGroup() {
       builtin('联网搜索', 'globe', 'search', search) +
       builtin('网页抓取', 'link-2', 'fetch', fetch)
   }
-  return insGroup('环境与连接器', 'server', envRow + envNotice + connectors)
+  return insGroup('环境与连接器', 'server', envRow + envNotice + connectors, ib('envmanage', 'settings-2', '管理环境', '', 'tiny'))
 }
 
 // 已完成计划默认折叠，用户手动展开的选择按会话+计划版本记忆。
