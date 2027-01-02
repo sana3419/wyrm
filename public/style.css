@@ -3745,9 +3745,16 @@ button.att-body:hover, .msg-att:hover { background: var(--soft) }
   background-image: radial-gradient(circle, var(--rule) 1px, transparent 1px); background-size: 24px 24px; cursor: default; }
 .fx-world { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
 .fx-svg { position: absolute; left: 0; top: 0; overflow: visible; pointer-events: none; }
-.fx-evis { fill: none; stroke: var(--sub); stroke-width: 1.7; pointer-events: none; }
+.fx-evis { fill: none; stroke: #7f8899; stroke-width: 2; pointer-events: none; transition: stroke 120ms ease; }
 .fx-ehit { fill: none; stroke: transparent; stroke-width: 16; pointer-events: stroke; cursor: pointer; }
-.fx-edge:hover .fx-evis { stroke: var(--fx-bad); stroke-dasharray: 5 3; }
+.fx-edge:hover .fx-evis { stroke: var(--accent); stroke-dasharray: 5 3; }
+.fx-edge-run .fx-evis { stroke: var(--accent); stroke-width: 2.2; stroke-dasharray: 8 5; animation: fx-edge-flow 900ms linear infinite; }
+.fx-edge-ok .fx-evis { stroke: var(--ok); stroke-width: 2; }
+.fx-edge-bad .fx-evis { stroke: var(--fx-bad); stroke-width: 2; }
+.fx-edge-loop .fx-evis { stroke-dasharray: 6 5; }
+.fx-edge-label rect { fill: var(--surface); stroke: var(--rule); }
+.fx-edge-label text { fill: var(--muted); font-size: 9px; }
+@keyframes fx-edge-flow { to { stroke-dashoffset: -13; } }
 .fx-preview { fill: none; stroke: var(--accent); stroke-width: 1.8; stroke-dasharray: 6 4; pointer-events: none; }
 .fx-node { position: absolute; width: 240px; height: 132px; cursor: grab; user-select: none; }
 .fx-node:active { cursor: grabbing; }
@@ -3806,6 +3813,13 @@ button.att-body:hover, .msg-att:hover { background: var(--soft) }
   background: var(--surface); border: 1px solid var(--accent); color: var(--ink); border-radius: 9px; padding: 6px 12px; font-size: 12.5px;
   box-shadow: 0 4px 16px #18102b22; pointer-events: none; max-width: 90%; }
 .fx-connecthint svg { width: 14px; height: 14px; color: var(--accent); }
+.fx-minimap { position: absolute; right: 12px; bottom: 12px; width: 140px; height: 90px; z-index: 3;
+  background: color-mix(in srgb, var(--surface) 88%, transparent); border: 1px solid var(--rule);
+  border-radius: 10px; overflow: hidden; cursor: pointer; box-shadow: 0 6px 18px #05070b45; }
+.fx-minimap svg { display: block; width: 100%; height: 100%; }
+.fx-mini-node { fill: var(--sub); opacity: .65; }
+.fx-mini-node.fx-sel { fill: var(--accent); opacity: 1; }
+.fx-mini-viewport { fill: color-mix(in srgb, var(--accent) 12%, transparent); stroke: var(--accent); stroke-width: 1; }
 .fx-tools { position: absolute; left: 10px; bottom: 10px; display: flex; align-items: center; gap: 2px;
   background: var(--surface); border: 1px solid var(--rule); border-radius: 10px; padding: 3px 6px; box-shadow: 0 3px 12px #18102b1c; }
 .fx-zoomlabel { font-size: 11.5px; color: var(--muted); min-width: 40px; text-align: center; }

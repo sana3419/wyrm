@@ -210,8 +210,11 @@
     if (wf.edges.some((e) => e.from === from && e.to === to)) return notify('两个节点已连接')
     if (wouldCycle(from, to)) return notify('会形成循环依赖；循环请用 Loop/ForEach 容器')
     pushUndo()
-    wf.edges.push({ from, to })
+    const source = nodeById(from)
+    const kind = source && ['loop', 'while', 'for', 'foreach'].includes(source.kind) ? 'loop' : source?.branches ? 'branch' : 'normal'
+    wf.edges.push({ from, to, kind })
     renderEdges()
+    renderMinimap()
     markDirty()
     log(`连线 ${from} → ${to}`)
   }
@@ -279,7 +282,7 @@
     }
     for (const [l, list] of rows) {
       list.sort((a, b) => posOf(a.id).y - posOf(b.id).y)
-      list.forEach((n, i) => setPos(n.id, 60 + l * (NW + 80), 60 + i * (NH + 48)))
+      list.forEach((n, i) => setPos(n.id, 60 + l * (NW + 140), 60 + i * (NH + 64)))
     }
     renderWorld()
     fitView()
@@ -316,7 +319,7 @@
       if (!rows.has(l)) rows.set(l, [])
       rows.get(l).push(n)
     }
-    for (const [l, list] of rows) list.forEach((n, i) => setPos(n.id, 60 + l * (NW + 80), 60 + i * (NH + 48)))
+    for (const [l, list] of rows) list.forEach((n, i) => setPos(n.id, 60 + l * (NW + 140), 60 + i * (NH + 64)))
   }
   function applyView() {
     const world = q('.fx-world'), stage = q('.fx-stage')
@@ -326,6 +329,7 @@
     stage.style.backgroundPosition = `${view.x}px ${view.y}px`
     const zl = q('.fx-zoomlabel')
     if (zl) zl.textContent = Math.round(view.z * 100) + '%'
+    renderMinimap()
   }
   function fitView() {
     const stage = q('.fx-stage')
@@ -514,6 +518,7 @@
     world.querySelectorAll('.fx-node').forEach((el) => el.remove())
     world.insertAdjacentHTML('beforeend', wf.nodes.map(nodeHtml).join(''))
     renderEdges()
+    renderMinimap()
     const empty = q('.fx-empty')
     if (empty) empty.hidden = wf.nodes.length > 0
     icons(world)
@@ -527,25 +532,69 @@
     el.style.top = p.y + 'px'
     el.outerHTML = nodeHtml(n)
     icons(q('.fx-world'))
+    renderMinimap()
   }
-  function renderStatusBadges() { for (const n of wf.nodes) updateNode(n.id) }
-  function edgeD(e) {
+  function renderStatusBadges() { for (const n of wf.nodes) updateNode(n.id); renderEdges(); renderMinimap() }
+  function edgeD(e, i = 0) {
     const a = posOf(e.from), b = posOf(e.to)
     const x1 = a.x + NW, y1 = a.y + NH / 2, x2 = b.x, y2 = b.y + NH / 2
-    const dx = Math.max(40, Math.min(160, Math.abs(x2 - x1) / 2))
+    if (x2 < x1 + 40) {
+      const bend = Math.max(90, NH * 0.9 + i * 10)
+      return `M ${x1} ${y1} C ${x1 + bend} ${y1}, ${x2 - bend} ${y2}, ${x2} ${y2}`
+    }
+    const dx = Math.max(30, Math.min(180, Math.abs(x2 - x1) * 0.35))
     return `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`
+  }
+  function edgeKind(e) {
+    if (e.kind && e.kind !== 'normal') return e.kind
+    const source = nodeById(e.from)
+    if (source && ['loop', 'while', 'for', 'foreach'].includes(source.kind)) return 'loop'
+    if (source?.branches) return 'branch'
+    return ''
+  }
+  function edgeState(e) {
+    if (runErrNode && (runErrNode === e.from || runErrNode === e.to)) return 'bad'
+    if (running) return 'run'
+    const fromDone = !!runInfo?.scope?.nodes?.[e.from]
+    const toDone = !!runInfo?.scope?.nodes?.[e.to]
+    return fromDone && toDone ? 'ok' : ''
   }
   function renderEdges() {
     const g = q('.fx-eg')
     if (!g) return
     g.innerHTML = wf.edges.map((e, i) => {
-      const d = edgeD(e)
-      return `<g class="fx-edge"><path class="fx-evis" d="${d}" marker-end="url(#fx-arrow)"/><path class="fx-ehit" data-edge="${i}" d="${d}"><title>点击断开 ${esc(e.from)} → ${esc(e.to)}</title></path></g>`
+      const d = edgeD(e, i), state = edgeState(e), kind = edgeKind(e)
+      const marker = state === 'ok' ? 'fx-arrow-ok' : state === 'run' ? 'fx-arrow-run' : state === 'bad' ? 'fx-arrow-bad' : 'fx-arrow'
+      const a = posOf(e.from), b = posOf(e.to)
+      const lx = (a.x + NW + b.x) / 2, ly = (a.y + b.y + NH) / 2
+      const label = kind ? `<g class="fx-edge-label" transform="translate(${lx},${ly})"><rect x="-24" y="-9" width="48" height="18" rx="9"/><text text-anchor="middle" dominant-baseline="central">${kind === 'loop' ? '循环' : '分支'}</text></g>` : ''
+      return `<g class="fx-edge ${state ? 'fx-edge-' + state : ''} ${kind ? 'fx-edge-' + kind : ''}"><path class="fx-evis" d="${d}" marker-end="url(#${marker})"/><path class="fx-ehit" data-edge="${i}" d="${d}"><title>点击断开 ${esc(e.from)} → ${esc(e.to)}</title></path>${label}</g>`
     }).join('')
+  }
+  let minimapTransform = null
+  function renderMinimap() {
+    const box = q('.fx-minimap svg'), stage = q('.fx-stage')
+    if (!box || !stage) return
+    if (!wf.nodes.length) { box.innerHTML = ''; minimapTransform = null; return }
+    const minX = Math.min(...wf.nodes.map((n) => posOf(n.id).x)) - 50
+    const minY = Math.min(...wf.nodes.map((n) => posOf(n.id).y)) - 50
+    const maxX = Math.max(...wf.nodes.map((n) => posOf(n.id).x + NW)) + 50
+    const maxY = Math.max(...wf.nodes.map((n) => posOf(n.id).y + NH)) + 50
+    const scale = Math.min(140 / Math.max(maxX - minX, 1), 90 / Math.max(maxY - minY, 1))
+    const ox = (140 - (maxX - minX) * scale) / 2, oy = (90 - (maxY - minY) * scale) / 2
+    minimapTransform = { minX, minY, scale, ox, oy }
+    const vx = -view.x / view.z, vy = -view.y / view.z, vw = stage.clientWidth / view.z, vh = stage.clientHeight / view.z
+    const rx = Math.max(0, Math.min(140, ox + (vx - minX) * scale))
+    const ry = Math.max(0, Math.min(90, oy + (vy - minY) * scale))
+    const rw = Math.max(0, Math.min(140 - rx, vw * scale)), rh = Math.max(0, Math.min(90 - ry, vh * scale))
+    box.innerHTML = wf.nodes.map((n) => {
+      const p = posOf(n.id), x = ox + (p.x - minX) * scale, y = oy + (p.y - minY) * scale
+      return `<rect class="fx-mini-node ${sel === n.id ? 'fx-sel' : ''}" x="${x}" y="${y}" width="${Math.max(3, NW * scale)}" height="${Math.max(2, NH * scale)}" rx="1.5"/>`
+    }).join('') + `<rect class="fx-mini-viewport" x="${rx}" y="${ry}" width="${rw}" height="${rh}" rx="2"/>`
   }
   function scheduleEdges() {
     if (edgeFrame) return
-    edgeFrame = requestAnimationFrame(() => { edgeFrame = 0; renderEdges() })
+    edgeFrame = requestAnimationFrame(() => { edgeFrame = 0; renderEdges(); renderMinimap() })
   }
 
   // —— 参数面板 ——
@@ -1133,7 +1182,12 @@
           <div class="fx-stage">
             <div class="fx-world">
               <svg class="fx-svg" width="1" height="1" aria-hidden="true">
-                <defs><marker id="fx-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="var(--sub)"/></marker></defs>
+                <defs>
+                  <marker id="fx-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#7f8899"/></marker>
+                  <marker id="fx-arrow-ok" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#5bd6a0"/></marker>
+                  <marker id="fx-arrow-run" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#8b7cf6"/></marker>
+                  <marker id="fx-arrow-bad" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7b8a"/></marker>
+                </defs>
                 <g class="fx-eg"></g>
                 <path class="fx-preview" d=""/>
               </svg>
@@ -1149,6 +1203,7 @@
               <span class="fx-zoomlabel">100%</span>
               ${ib('fc-zoomin', 'zoom-in', '放大')}
             </div>
+            <div class="fx-minimap" role="img" aria-label="画布小地图"><svg viewBox="0 0 140 90"></svg></div>
           </div>
           <aside class="fx-props"></aside>
         </div>
@@ -1193,6 +1248,18 @@
 
   // —— 事件接线 ——
   function wireEvents() {
+    const minimap = q('.fx-minimap'), miniStage = q('.fx-stage')
+    minimap?.addEventListener('pointerdown', (e) => {
+      if (!minimapTransform) return
+      const rect = minimap.getBoundingClientRect()
+      const mx = (e.clientX - rect.left) / rect.width * 140, my = (e.clientY - rect.top) / rect.height * 90
+      const t = minimapTransform
+      const wx = (mx - t.ox) / t.scale + t.minX, wy = (my - t.oy) / t.scale + t.minY
+      view.x = miniStage.clientWidth / 2 - wx * view.z
+      view.y = miniStage.clientHeight / 2 - wy * view.z
+      applyView()
+    })
+    new ResizeObserver(() => renderMinimap()).observe(miniStage)
     // 点击代理：fc-* 动作全部拦截，避免 app.js 的 document.onclick 误处理。
     dlg.addEventListener('click', (e) => {
       const b = e.target.closest('[data-a]')
