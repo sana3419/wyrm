@@ -3584,7 +3584,7 @@ button.att-body:hover, .msg-att:hover { background: var(--soft) }
 .file-row-wrap:hover .file-actions, .file-row-wrap:focus-within .file-actions { opacity: 1 }
 @media (hover: none) { .ins-hover, .file-actions { opacity: 1 } }
 .ins-connector .env-dot { margin-inline: 1px }
-.ins-env-status { margin-left: auto; display: inline-flex; align-items: center; gap: 4px; flex: none; }
+.ins-env-status { margin-left: auto; display: inline-flex; align-items: center; gap: 4px; flex: none; white-space: nowrap; }
 .ins-connector .ins-hover { opacity: 0; pointer-events: none; }
 .ins-connector:hover .ins-hover, .ins-connector:focus-within .ins-hover { opacity: 1; pointer-events: auto; }
 @media (hover: none) { .ins-connector .ins-hover { opacity: 1; pointer-events: auto; } }

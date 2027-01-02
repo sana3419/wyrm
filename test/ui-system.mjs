@@ -61,7 +61,8 @@ ok('工作流具备发布归档恢复删除入口', ['flowpublish', 'flowarchive
 ok('底部分支任务栏已移除', !app.includes('data-branch-task-input') && !app.includes('branchTaskDrafts') && !inspector.includes('branch-task-block'))
 ok('分支任务状态进入前端会话映射', app.includes("'worktree', 'task', 'failed'"))
 ok('空工作流目录仍可进入归档管理', app.includes("btn('flowarchived', icon('history') + '已归档工作流'"))
-ok('环境管理入口收敛为环境行纯图标', inspector.includes("ib('envmanage', 'settings-2', '管理环境', '', 'tiny')") && !app.includes("{ label: '管理运行环境…'"))
+ok('环境管理入口位于分区标题栏', inspector.includes("envRow + envNotice + connectors, ib('envmanage'"))
+ok('环境状态右对齐且完整显示', inspector.includes("'<small>' + esc(envConnectionNames[state] || state) + '</small>'") && css.includes('.ins-env-status { margin-left: auto; display: inline-flex; align-items: center; gap: 4px; flex: none; white-space: nowrap; }'))
 ok('执行计划创建改为区域内联编辑', inspector.includes('plan-inline-editor') && inspector.includes('bindInlinePlanEditor') && app.includes('startInlinePlanEdit') && app.includes("case 'plansaveinline'") && !app.includes("show('编辑执行计划'"))
 ok('计划步骤采用紧凑卡片与悬浮操作', inspector.includes('plan-step-index') && inspector.includes('plan-step-actions') && css.includes('.plan-edit-row:focus-within') && css.includes('.plan-step-actions button:hover'))
 
