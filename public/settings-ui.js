@@ -5,6 +5,8 @@ let settingsEditingProvider = null
 let providerDraftModels = []
 let providerModelQuery = ''
 let providerEditingModel = null
+let providerModelEditorDirty = false
+let providerModelEditorBaseline = null // 编辑器最近一次渲染时的模型快照（判断用户改动基线）
 let providerDraftId = ''
 let providerClearKey = false
 let providerFetchSeq = 0
@@ -82,6 +84,8 @@ function applyAppearance() {
 function openSettingsPanel(category = 'general') {
   settingsCategory = category
   settingsEditingProvider = null
+  providerEditingModel = null
+  providerModelEditorDirty = false
   envEditing = null
   if (category === 'environments' && typeof refreshEnvironments === 'function')
     void refreshEnvironments().then(() => {
@@ -112,6 +116,13 @@ function renderSettingsPanel() {
   const title = modal.querySelector('.settings-content h2').textContent
   const heading = modal.querySelector('.settings-body > h3:first-child')
   if (heading?.textContent === title) heading.remove()
+  // 工具栏等嵌套位置的同名标题也去重（媒体预设/运行环境等）：保留按钮布局，用占位替换标题。
+  for (const h of modal.querySelectorAll('.settings-body h3')) {
+    if (h.textContent !== title) continue
+    const spacer = document.createElement('span')
+    spacer.className = 'grow'
+    h.replaceWith(spacer)
+  }
   const defaultPath = modal.querySelector('[data-a=settingsdefaultcwd]')
   if (defaultPath) defaultPath.title = defaultPath.textContent
   const actions = modal.querySelector('.provider-actions')
@@ -156,9 +167,9 @@ function defaultThinkingOptions() {
 function settingsCategoryContent() {
   const cfg = data.config, st = data.settings || {}
   if (settingsCategory === 'general') return '<h3>常规</h3>' +
-    settingsRow('界面语言', settingsSelect('language', 'zh-CN', [['zh-CN', '简体中文']]), '当前版本仅提供简体中文') +
+    settingsRow('界面语言', '<span class="setting-static">简体中文</span>', '当前版本仅提供简体中文，多语言支持后再开放选择') +
     settingsRow('启动行为', settingsSelect('startup', localStorage.wyrmStartup || 'restore', [['restore', '恢复上次会话'], ['draft', '新建空白会话']])) +
-    settingsRow('默认工作目录', '<button class="outline" data-a="settingsdefaultcwd">' + esc(st.defaultCwd || data.projects[0]?.cwd || '未设置') + '</button>') +
+    settingsRow('默认工作目录', '<button class="outline" data-a="settingsdefaultcwd">' + esc(st.defaultCwd || data.projects.find((p) => envIdOf(p) === 'local')?.cwd || '主目录（~）') + '</button>') +
     settingsRow('消息发送快捷键', settingsSelect('sendKey', localStorage.wyrmSendKey || 'enter', [['enter', 'Enter 发送 / Shift+Enter 换行'], ['ctrl-enter', 'Ctrl+Enter 发送']])) +
     settingsRow('自动生成会话标题', '<input type="checkbox" name="autoTitle" ' + (st.autoTitle !== false ? 'checked' : '') + '>') +
     '<p class="hint">保存后应用于本机。</p>'
@@ -177,7 +188,7 @@ function settingsCategoryContent() {
     const defaults = st.modelDefaults || {}
     const otherPurposes = MODEL_PURPOSES.filter(([purpose]) => ['flow', 'title', 'summary'].includes(purpose))
     const mediaPurposes = MODEL_PURPOSES.filter(([purpose]) => ['image', 'video', 'tts', 'asr'].includes(purpose))
-    return '<h3>用途默认模型</h3><p class="hint">模型节点按「节点覆盖 → 用途默认 → chat 默认」解析；媒体用途从已配置的媒体预设中选择。</p>' +
+    return '<h3>用途默认模型</h3><p class="hint" title="详细规则：模型节点按「节点覆盖 → 用途默认 → chat 默认」解析；媒体用途从已配置的媒体预设中选择。">未指定模型时，使用对应的默认模型。</p>' +
       settingsRow('对话默认（chat）', modelPurposeSelect('chat', defaults.chat || st.defaultModel || '')) +
       settingsRow('默认推理力度', settingsSelect('defaultThinking', st.defaultThinking || 'medium', defaultThinkingOptions(), 'autosave')) +
       '<details class="settings-group"><summary>其他用途</summary>' +
@@ -259,7 +270,7 @@ function mediaPresetsHtml() {
       return '<div class="provider-row"><div class="grow"><b>' + esc(p.id) + '</b> <small>' + esc(p.kind) + ' · ' + (missing.length ? '待完善' : '已配置') + '</small>' +
         '<small>' + esc([p.provider, p.model].filter(Boolean).join(' · ') || '未指定供应商') + '</small></div>' +
         btn('presettest', '测试', 'outline tiny', p.id) + btn('presetedit', '编辑', 'outline tiny', p.id) + btn('presetdelete', '删除', 'outline tiny danger', p.id) + '</div>'
-    }).join('') : '<div class="empty-state"><p>尚未配置媒体服务</p><small>添加图片生成、视频生成或语音服务后即可使用。</small></div>')
+    }).join('') : '<div class="empty-state"><p>尚未配置媒体服务</p></div>')
 }
 function mediaPresetForm() {
   const p = mediaPresetDraft
@@ -437,6 +448,102 @@ function providerModelList() {
   }).join('')
   return rows || '<p class="hint">没有匹配的模型</p>'
 }
+// 统一渲染模型详情编辑器：重置未保存输入标记，输入即标脏（恢复自动识别不覆盖用户正在输入的内容）。
+function snapshotEditorBaseline() {
+  const m = providerDraftModels.find((x) => x.id === providerEditingModel)
+  if (!m) return null
+  return {
+    name: m.name || '', contextWindow: m.contextWindow, maxTokens: m.maxTokens, reasoning: !!m.reasoning,
+    input: Array.isArray(m.input) ? [...m.input] : ['text'],
+    thinkingLevelMap: m.thinkingLevelMap ? { ...m.thinkingLevelMap } : undefined,
+  }
+}
+function renderProviderModelEditor(editor) {
+  if (!editor) return
+  editor.innerHTML = providerModelEditor()
+  providerModelEditorDirty = false
+  providerModelEditorBaseline = snapshotEditorBaseline()
+  editor.oninput = () => { providerModelEditorDirty = true }
+}
+// 模型区域（列表+编辑器）统一重绘：若编辑器里有未保存输入则按控件名保留并在重绘后恢复，
+// 同时为新编辑器重新绑定脏标记监听。
+// 模型控件在给定基线模型下的预期值（用于判断用户是否改动过该控件）。
+function editorControlBaseline(baseline, el) {
+  if (!baseline) return undefined
+  const map = baseline.thinkingLevelMap || {}
+  const effSupported = (level) => (map[level] === undefined ? !['xhigh', 'max'].includes(level) : map[level] !== null)
+  const effVal = (level) => (typeof map[level] === 'string' ? map[level] : '')
+  const inp = Array.isArray(baseline.input) ? baseline.input : ['text']
+  switch (el.name) {
+    case 'modelName': return baseline.name || ''
+    case 'modelContext': return String(baseline.contextWindow || '')
+    case 'modelMaxOutput': return String(baseline.maxTokens || '')
+    case 'modelReasoning': return !!baseline.reasoning
+    case 'modelInputText': return inp.includes('text')
+    case 'modelInputImage': return inp.includes('image')
+    case 'modelSampling': return ''
+  }
+  if (el.name.startsWith('effort_')) return effSupported(el.name.slice(7))
+  if (el.name.startsWith('effortmap_')) return effVal(el.name.slice(10))
+  return undefined
+}
+// 模型区域（列表+编辑器）统一重绘：
+// - 编辑器有未保存输入时按控件名保留；传入 baseline 时只保留「相对基线已改动」的控件，
+//   未改动的自动字段采用合并后的新值（后台映射刷新用）；
+// - 保留 details 展开态与区域内的焦点/光标位置（编辑器输入框或模型搜索框等）。
+function renderProviderModelArea(baseline = null) {
+  const area = modal.querySelector('#providerModelArea')
+  if (!area) return
+  const oldEditor = area.querySelector('#providerModelEditor')
+  const openDetails = [...area.querySelectorAll('details')].map((d) => d.open)
+  let preserved = null
+  let focusInfo = null
+  {
+    const active = document.activeElement
+    // 焦点可能在任何被重建的区域控件里（编辑器输入框或模型搜索框 #providerModelSearch）。
+    if (active && area.contains(active) && (active.name || active.id)) {
+      focusInfo = { name: active.name || '', id: active.id || '', selStart: active.selectionStart, selEnd: active.selectionEnd }
+    }
+  }
+  if (oldEditor && providerEditingModel && providerModelEditorDirty) {
+    preserved = new Map()
+    for (const el of oldEditor.querySelectorAll('input[name],select[name],textarea[name]')) {
+      const saved = el.type === 'checkbox' ? { checked: el.checked } : { value: el.value, selStart: el.selectionStart, selEnd: el.selectionEnd }
+      if (baseline) {
+        const base = editorControlBaseline(baseline, el)
+        const cur = 'checked' in saved ? saved.checked : saved.value
+        if (base !== undefined && String(cur) === String(base)) continue // 未改动：让合并后的新值显示
+      }
+      preserved.set(el.name, saved)
+    }
+  }
+  area.innerHTML = providerModelRows()
+  ;[...area.querySelectorAll('details')].forEach((d, i) => { if (openDetails[i]) d.open = true })
+  const editor = area.querySelector('#providerModelEditor')
+  if (!editor) return
+  if (preserved) {
+    for (const el of editor.querySelectorAll('input[name],select[name],textarea[name]')) {
+      const saved = preserved.get(el.name)
+      if (!saved) continue
+      if ('checked' in saved) el.checked = saved.checked
+      else el.value = saved.value
+    }
+  }
+  providerModelEditorDirty = !!preserved && preserved.size > 0
+  providerModelEditorBaseline = snapshotEditorBaseline()
+  editor.oninput = () => { providerModelEditorDirty = true }
+  if (focusInfo) {
+    const el = focusInfo.id
+      ? area.querySelector('#' + CSS.escape(focusInfo.id))
+      : area.querySelector('[name="' + CSS.escape(focusInfo.name) + '"]')
+    if (el) {
+      el.focus({ preventScroll: true })
+      if (typeof el.setSelectionRange === 'function' && focusInfo.selStart != null) {
+        try { el.setSelectionRange(focusInfo.selStart, focusInfo.selEnd) } catch {}
+      }
+    }
+  }
+}
 function providerModelEditor() {
   const m = providerDraftModels.find((x) => x.id === providerEditingModel)
   if (!m) return ''
@@ -486,25 +593,52 @@ function providerEditForm(id) {
     '<footer class="row settings-footer provider-actions">' + btn('fetchprovider', '获取模型列表', 'outline') + btn('testprovider', '测试连接', 'outline') + btn('saveprovider', '保存供应商', 'primary') + '</footer>'
 }
 async function reloadSettingsData() {
-  data = (await (await fetch('/state')).json()).payload
+  await reloadState()
 }
-document.addEventListener('change', async (event) => {
+const modelDefaultQueue = new Map() // purpose → 串行链：同一 purpose 的提交按序执行，成功/失败不交错
+document.addEventListener('change', (event) => {
   const select = event.target.closest('select[data-model-purpose]')
   if (!select || !modal.open || settingsCategory !== 'models') return
   event.preventDefault()
   event.stopImmediatePropagation()
-  const previous = select.value, purpose = select.dataset.modelPurpose
-  const modelDefaults = { ...(data.settings?.modelDefaults || {}) }
-  modelDefaults[purpose] = select.value
-  try {
-    const saved = await api('settings_update', { modelDefaults })
-    if (saved?.modelDefaults) data.settings.modelDefaults = saved.modelDefaults
-    if (purpose === 'chat') data.settings.defaultModel = select.value
-    settingsInitial = JSON.stringify(settingsFields())
-  } catch (error) {
-    select.value = previous
-    toast('用途默认模型保存失败：' + error.message)
+  const purpose = select.dataset.modelPurpose, value = select.value
+  // 只提交本次改动的单个 purpose：后端 normalizeModelDefaults 按 key 合并，
+  // 避免把旧快照整包提交覆盖其他用途的并发修改。
+  const run = async () => {
+    try {
+      const saved = await api('settings_update', { modelDefaults: { [purpose]: value } })
+      // 只合并本次 purpose 的值：跨 purpose 响应乱序时旧快照不得覆盖其他用途的较新值。
+      if (!data.settings.modelDefaults) data.settings.modelDefaults = {}
+      data.settings.modelDefaults[purpose] = saved?.modelDefaults?.[purpose] ?? value
+      if (purpose === 'chat') data.settings.defaultModel = data.settings.modelDefaults.chat
+      // 后面还有同 purpose 的排队提交时不回写控件，避免把用户刚选的新值闪回旧值。
+      if (modelDefaultQueue.get(purpose) === current) {
+        const el = modal.querySelector('select[data-model-purpose="' + CSS.escape(purpose) + '"]')
+        if (el) el.value = data.settings.modelDefaults[purpose]
+      }
+      settingsInitial = JSON.stringify(settingsFields())
+    } catch (error) {
+      // 同 purpose 已串行：回读服务端为准，避免把更早一次成功提交回滚成旧值。
+      // 只合并本 purpose，且若后面还有排队提交则不回写控件（避免闪回旧值）。
+      try {
+        const fresh = (await (await fetch('/state')).json()).payload
+        if (fresh?.settings?.modelDefaults) {
+          if (!data.settings.modelDefaults) data.settings.modelDefaults = {}
+          data.settings.modelDefaults[purpose] = fresh.settings.modelDefaults[purpose] || ''
+        }
+        if (purpose === 'chat' && fresh?.settings?.defaultModel != null) data.settings.defaultModel = fresh.settings.defaultModel
+        if (modelDefaultQueue.get(purpose) === current) {
+          const el = modal.querySelector('select[data-model-purpose="' + CSS.escape(purpose) + '"]')
+          if (el) el.value = data.settings?.modelDefaults?.[purpose] || ''
+        }
+      } catch {}
+      toast('用途默认模型保存失败：' + error.message)
+    }
   }
+  const prev = modelDefaultQueue.get(purpose) || Promise.resolve()
+  const current = prev.then(run, run)
+  modelDefaultQueue.set(purpose, current)
+  current.finally(() => { if (modelDefaultQueue.get(purpose) === current) modelDefaultQueue.delete(purpose) })
 }, true)
 document.addEventListener('click', async (event) => {
   const button = event.target.closest('[data-a^="preset"]')

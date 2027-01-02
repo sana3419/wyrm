@@ -726,19 +726,37 @@
     walk(runInfo.outputs, 0)
     return [...found.values()]
   }
+  function b64Bytes(data) {
+    const bin = atob(data)
+    const bytes = new Uint8Array(bin.length)
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
+    return bytes
+  }
   function artifactsHtml() {
     const list = collectResources()
-    if (!list.length) return '<p class="hint fx-pad">本次运行暂无产物。图片/语音/视频节点的产物会入资源库并在此列出。</p>'
+    if (!list.length) return ''
     return `<div class="fx-pad">${list.map((r) => {
-      const kindIcon = r.mimeType.startsWith('image/') ? 'image' : r.mimeType.startsWith('audio/') ? 'volume-2' : r.mimeType.startsWith('video/') ? 'video' : 'file'
+      const mime = r.mimeType || ''
+      const kindIcon = mime.startsWith('image/') ? 'image' : mime.startsWith('audio/') ? 'volume-2' : mime.startsWith('video/') ? 'video' : attIsText(r) ? 'file-text' : 'file'
       const cached = resCache.get(r.id)
-      const preview = cached
-        ? r.mimeType.startsWith('image/') ? `<img class="fx-resimg" src="data:${esc(r.mimeType)};base64,${cached.data}" alt="${esc(r.name)}">`
-          : r.mimeType.startsWith('audio/') ? `<audio controls src="data:${esc(r.mimeType)};base64,${cached.data}"></audio>` : ''
-        : ''
+      let preview = ''
+      if (cached) {
+        if (mime.startsWith('image/')) preview = `<img class="fx-resimg" src="data:${esc(mime)};base64,${cached.data}" alt="${esc(r.name)}">`
+        else if (mime.startsWith('audio/')) preview = `<audio controls src="data:${esc(mime)};base64,${cached.data}"></audio>`
+        else if (mime.startsWith('video/')) preview = `<video controls class="fx-resvideo" src="data:${esc(mime)};base64,${cached.data}"></video>`
+        else if (attIsText(r)) {
+          let text = ''
+          try { text = new TextDecoder().decode(b64Bytes(cached.data)) } catch { text = '（文本解码失败，请下载查看）' }
+          preview = `<pre class="fx-pre">${esc(cut(text, 20000))}</pre>`
+        } else preview = '<p class="hint">该类型不支持内嵌预览，请下载查看。</p>'
+      }
+      // 所有类型共享同一套操作：查看 / 下载 / 添加到对话（与会话产物一致的资源操作机制）。
       return `<div class="fx-resrow">
-        <div class="row">${icon(kindIcon)}<b class="grow fx-ellipsis">${esc(r.name)}</b><small>${esc(r.kind || '')} · ${((Number(r.size) || 0) / 1024).toFixed(1)} KB${r.sourceNode ? ' · ' + esc(r.sourceNode) : ''}</small>
-        ${r.mimeType.startsWith('image/') || r.mimeType.startsWith('audio/') ? `<button type="button" class="outline" data-a="fc-res-view" data-v="${esc(r.id)}">${icon('eye')}查看</button>` : ''}</div>
+        <div class="row">${icon(kindIcon)}<b class="grow fx-ellipsis">${esc(r.name)}</b><small>${esc(r.kind || '')} · ${((Number(r.size) || 0) / 1024).toFixed(1)} KB${r.sourceNode ? ' · ' + esc(r.sourceNode) : ''}</small></div>
+        <div class="row fx-resactions">
+        <button type="button" class="outline" data-a="fc-res-view" data-v="${esc(r.id)}">${icon('eye')}查看</button>
+        <button type="button" class="outline" data-a="fc-res-download" data-v="${esc(r.id)}">${icon('download')}下载</button>
+        <button type="button" class="outline" data-a="fc-res-chat" data-v="${esc(r.id)}">${icon('message-square-plus')}添加到对话</button></div>
         ${preview}${cached?.truncated ? '<p class="hint">资源过大，预览已截断。</p>' : ''}
       </div>`
     }).join('')}</div>`
@@ -1443,6 +1461,38 @@
           .catch((e) => notify('读取资源失败：' + e.message))
         break
       }
+      case 'fc-res-download': {
+        const r = collectResources().find((x) => x.id === v)
+        if (!r) { notify('资源已不在本次运行产物中'); break }
+        const cached = resCache.get(v)
+        const load = cached && !cached.truncated ? Promise.resolve(cached) : api('resource_read', { id: v, maxBytes: 64 * 1024 * 1024 })
+        load
+          .then((d) => {
+            if (d.truncated) { notify('资源超过 64MB，无法完整下载'); return }
+            const url = URL.createObjectURL(new Blob([b64Bytes(d.data)], { type: r.mimeType || 'application/octet-stream' }))
+            const link = document.createElement('a')
+            link.href = url
+            link.download = r.name || r.id
+            link.click()
+            setTimeout(() => URL.revokeObjectURL(url), 5000)
+          })
+          .catch((e) => notify('下载失败：' + e.message))
+        break
+      }
+      case 'fc-res-chat': {
+        const r = collectResources().find((x) => x.id === v)
+        if (!r) { notify('资源已不在本次运行产物中'); break }
+        if (typeof attAddArtifact !== 'function') { notify('附件组件不可用'); break }
+        api('resource_read', { id: v, maxBytes: 50 * 1024 * 1024 })
+          .then(async (d) => {
+            if (d.truncated) { notify('资源超过 50MB，无法添加到对话'); return }
+            // 复用会话产物加入附件的完整生命周期（在途标记/脱离写回/失败重试）。
+            await attAddArtifact({ content: d.data, meta: { encoding: 'base64', name: r.name, mimeType: r.mimeType } })
+            notify('已添加到对话附件：' + (r.name || r.id))
+          })
+          .catch((e) => notify('添加到对话失败：' + e.message))
+        break
+      }
       case 'fc-close-cancel': q('.fx-closepop').hidden = true; break
       case 'fc-close-discard': q('.fx-closepop').hidden = true; doClose(); break
       case 'fc-close-save':
@@ -1491,9 +1541,13 @@
       ui: { pos: { start: { x: 80, y: 140 }, end: { x: 520, y: 140 } } },
     }
   }
-  async function openFlowCanvas(workflowId) {
+  async function openFlowCanvas(workflowId, opts = {}) {
     buildDialog()
-    if (dlg.open && wf && (!workflowId || workflowId === wf.id)) { q('.fx-name').focus(); return }
+    if (dlg.open && wf && (!workflowId || workflowId === wf.id)) {
+      if (opts.run) openRunPanel()
+      else q('.fx-name').focus()
+      return
+    }
     if (dlg.open && wf && workflowId && workflowId !== wf.id && isDirty()) {
       notify('当前工作流有未保存更改，请先保存或关闭')
       return
@@ -1530,7 +1584,11 @@
     openEvents()
     if (!cached) requestAnimationFrame(fitView)
     log(found ? '打开工作流 ' + wf.id : '新建工作流 ' + wf.id)
+    // 目录「运行」路由到画布时直接打开运行面板（含环境选择与参数输入）。
+    if (opts.run) openRunPanel()
   }
 
   window.openFlowCanvas = openFlowCanvas
+  // 只读暴露节点类型表，供 views.js 的拓扑缩略图取类型图标/名称。
+  window.wyrmFlowKinds = KINDS
 })()

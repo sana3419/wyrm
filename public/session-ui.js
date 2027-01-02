@@ -476,11 +476,11 @@ async function openMailbox(preferred) {
   view.input.focus()
 }
 
-function openLocalFolder(initial, intent = 'switch', query = '') {
+function openLocalFolder(initial, intent = 'switch', query = '', envOverride = null) {
   closeMenu()
   const owner = id, source = s
   // 浏览目标环境固定为打开对话框时的环境；中途切换会话/环境由 owner 守卫拦截。
-  const envId = draft ? (draft.environment || 'local') : envIdOf(source)
+  const envId = envOverride || (draft ? (draft.environment || 'local') : envIdOf(source))
   const envLabel = envName(envId)
   const dialog = document.createElement('dialog')
   dialog.className = 'folder-dialog'
@@ -500,12 +500,11 @@ function openLocalFolder(initial, intent = 'switch', query = '') {
   const list = el('.folder-browser'), path = el('[name=path]'), search = el('[type=search]'), hidden = el('[type=checkbox]')
   const up = el('[data-control=up]'), select = el('[data-control=select]'), error = el('.folder-error'), homeLabel = el('.folder-home')
   let serial = 0, parent, cwd, timer, home = envOf(envId)?.info?.home || ''
-  // 目标环境是 Windows 时用 win32 路径语义拼接子目录。
+  // 目标环境是 Windows 时用 win32 路径语义拼接子目录；归一与包含判断见 path-util.js。
   const winPaths = envOf(envId)?.info?.os === 'windows' || /^[A-Za-z]:[\\/]/.test(home)
-  const sep = winPaths ? '\\' : '/'
-  const joinDir = (base, name) => winPaths
-    ? base.replace(/[\\/]+$/, '') + sep + name
-    : (base === '/' ? '' : base) + '/' + name
+  const joinDir = (base, name) => wyrmJoinDir(base, name, winPaths)
+  const withinBase = (p) => wyrmWithinBase(p, base, winPaths)
+  const samePath = (a, b) => wyrmSamePath(a, b, winPaths)
   if (home) homeLabel.textContent = 'home：' + home
   const base = intent === 'worktree' ? initial : null
   hidden.checked = !!base
@@ -521,7 +520,7 @@ function openLocalFolder(initial, intent = 'switch', query = '') {
       const result = await api('folder_list', { path: directory, hidden: hidden.checked, query: filter, environmentId: envId })
       if (serial !== request || !dialog.open) return
       if (result.home && result.home !== home) { home = result.home; homeLabel.textContent = 'home：' + home }
-      if (base && result.cwd !== base && !result.cwd.startsWith(base === '/' ? '/' : base + '/')) {
+      if (base && !withinBase(result.cwd)) {
         list.textContent = '请选择仓库内部的文件夹，点击主页图标可返回仓库根目录。'
         return
       }
@@ -529,8 +528,9 @@ function openLocalFolder(initial, intent = 'switch', query = '') {
       path.title = cwd
       path.scrollLeft = path.scrollWidth
       parent = result.parent
-      up.disabled = !parent || cwd === base
-      select.disabled = !!filter || cwd === base
+      const atBase = !!base && samePath(cwd, base)
+      up.disabled = !parent || atBase
+      select.disabled = !!filter || atBase
       list.innerHTML = result.dirs.map((name) => '<button type="button" class="menu-item" data-dir="' +
         esc(name) + '">' + icon('folder') + '<span class="grow">' + esc(name) + '</span>' + icon('chevron-right') +
         '</button>').join('') || '<p class="hint">' + (filter ? '没有找到匹配的文件夹' : '没有子文件夹') + '</p>'
@@ -548,12 +548,20 @@ function openLocalFolder(initial, intent = 'switch', query = '') {
     select.disabled = true
     try {
       if (intent === 'worktree') {
-        if (!cwd.startsWith(base === '/' ? '/' : base + '/')) throw Error('请选择仓库内部的文件夹')
-        modal.querySelector('[name=worktreeRoot]').value = cwd.slice(base.length).replace(/^\//, '')
+        if (!withinBase(cwd)) throw Error('请选择仓库内部的文件夹')
+        modal.querySelector('[name=worktreeRoot]').value = wyrmRelativePath(cwd, base, winPaths)
       } else if (intent === 'default') {
         const result = await api('project', { path: cwd, setDefault: true, environmentId: envId })
-        data.settings.defaultCwd = result.cwd
-        modal.querySelector('[data-a=settingsdefaultcwd]').textContent = result.cwd
+        if (envId === 'local') {
+          data.settings.defaultCwd = result.cwd
+          const row = modal.querySelector('[data-a=settingsdefaultcwd]')
+          if (row) row.textContent = result.cwd
+        } else {
+          // 远程环境的默认目录存在环境配置里，不能覆盖本机全局 defaultCwd。
+          const env = envOf(envId)
+          if (env) env.defaultCwd = result.cwd
+          toast('已设为「' + envLabel + '」的默认目录：' + result.cwd)
+        }
       } else if (intent === 'project') {
         const result = await api('project', { path: cwd, environmentId: envId })
         startDraft(result.cwd, false, envId)

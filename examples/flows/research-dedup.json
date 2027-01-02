@@ -1,0 +1,17 @@
+{
+  "id": "research-dedup", "name": "研究与去重", "version": 1,
+  "description": "搜索→Python去重→不足补搜(有上限)→人工确认→报告",
+  "inputs": { "topic": "string" },
+  "nodes": [
+    { "id": "s", "kind": "start" },
+    { "id": "search", "kind": "search", "params": { "query": "{{input.topic}}" } },
+    { "id": "dedup", "kind": "code", "params": { "language": "python", "inputs": { "results": "{{nodes.search.outputs.results}}" }, "code": "def main(inputs):\n    seen=set(); out=[]\n    for r in inputs.get('results',[]):\n        u=r.get('url')\n        if u and u not in seen:\n            seen.add(u); out.append(r)\n    return {'count':len(out),'results':out,'sufficient':len(out)>=3}" } },
+    { "id": "check", "kind": "if", "params": { "cond": "{{nodes.dedup.outputs.sufficient}}" }, "branches": {
+        "then": { "nodes": [ { "id": "ok", "kind": "set", "params": { "value": "{{nodes.dedup.outputs}}" } } ], "edges": [] },
+        "else": { "nodes": [ { "id": "loop", "kind": "loop", "params": { "max": 2 }, "body": { "nodes": [ { "id": "more", "kind": "search", "params": { "query": "{{input.topic}} 补充" } } ], "edges": [] } } ], "edges": [] }
+    } },
+    { "id": "confirm", "kind": "human", "params": { "prompt": "确认报告内容？" } },
+    { "id": "out", "kind": "output" }
+  ],
+  "edges": [ {"from":"s","to":"search"}, {"from":"search","to":"dedup"}, {"from":"dedup","to":"check"}, {"from":"check","to":"confirm"}, {"from":"confirm","to":"out"} ]
+}

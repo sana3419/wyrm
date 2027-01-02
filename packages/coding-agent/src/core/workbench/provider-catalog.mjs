@@ -82,7 +82,7 @@ import path from 'node:path'
 
 const CONTEXT_FIELDS = ['max_input_tokens', 'context_window', 'context_length', 'max_context_length', 'input_token_limit', 'inputTokenLimit', 'max_input_context', 'context_size']
 const OUTPUT_FIELDS = ['max_output_tokens', 'max_tokens', 'output_token_limit', 'outputTokenLimit', 'max_completion_tokens']
-const CAP_FIELDS = ['name', 'contextWindow', 'maxTokens', 'reasoning', 'thinkingLevelMap', 'input']
+export const CAP_FIELDS = ['name', 'contextWindow', 'maxTokens', 'reasoning', 'thinkingLevelMap', 'input']
 const positive = (v) => (typeof v === 'number' && v > 0 ? v : typeof v === 'string' && /^\d+$/.test(v) ? Number(v) : undefined)
 
 export function extractModelMeta(row) {
@@ -180,7 +180,10 @@ export function resolveModelCapabilities(saved, gatewayMeta = {}, { modelsDev = 
   const sources = { ...(saved.capabilitySources || {}) }
   const mappingChanged = !!gwUp && !!saved.upstreamModel && gwUp !== saved.upstreamModel
   // 恢复自动：清除指定字段（或全部）的 user/legacy 标记。
-  if (resetFields) for (const f of resetFields === 'all' ? CAP_FIELDS : resetFields) delete sources[f]
+  const resetAll = resetFields === 'all'
+  const resetSet = resetFields && !resetAll ? new Set(Array.isArray(resetFields) ? resetFields : [resetFields]) : null
+  if (resetAll) for (const f of CAP_FIELDS) delete sources[f]
+  else if (resetSet) for (const f of resetSet) delete sources[f]
   const out = { ...saved }
   // 映射真实变化：清除旧模型自动识别字段（保留 user），避免残留旧能力。
   if (mappingChanged) for (const f of CAP_FIELDS) if (sources[f] !== 'user') delete out[f]
@@ -191,22 +194,32 @@ export function resolveModelCapabilities(saved, gatewayMeta = {}, { modelsDev = 
   if (gw.supports1m && gw.contextWindow == null) gw.contextWindow = 1000000
   const changed = []
   const nextSources = {}
+  // 旧配置可能缺 capabilitySources 或为空对象：都视为来源不明（legacy）。
+  const noSources = !saved.capabilitySources || Object.keys(saved.capabilitySources).length === 0
   for (const f of CAP_FIELDS) {
     if (sources[f] === 'user') { nextSources[f] = 'user'; continue }
-    // legacy（旧配置来源不明）保留原始值，不被自动覆盖；可经恢复自动重置。
-    const isLegacy = sources[f] === 'legacy' || (!saved.capabilitySources && saved[f] != null)
-    if (isLegacy) { nextSources[f] = 'legacy'; continue }
+    const resetHit = resetAll || (resetSet && resetSet.has(f))
+    // legacy（旧配置来源不明）保留原始值，不被自动覆盖；恢复自动（resetFields 命中）时不再按 legacy 保留。
+    const isLegacy = !resetHit && (sources[f] === 'legacy' || (noSources && saved[f] != null))
+    // 映射变更后值已被删的 legacy 字段不再保留来源，交给自动层重新识别。
+    if (isLegacy && out[f] != null) { nextSources[f] = 'legacy'; continue }
+    // 来源仍是 gateway 但网关当前未声明该字段：旧声明已过期，不保留旧值与来源。
+    const staleGateway = sources[f] === 'gateway' && gw[f] == null
     const tiers = [['gateway', gw[f]], ['catalog', catalog[f]], ['models.dev', dev[f]], ['library', lib[f]]]
     let val, src
     for (const [sname, v] of tiers) if (v != null) { val = v; src = sname; break }
     if (val != null) {
       nextSources[f] = src
       if (JSON.stringify(out[f]) !== JSON.stringify(val)) { out[f] = val; changed.push(f) }
-    } else if (sources[f]) {
+    } else if (staleGateway || resetHit) {
+      delete out[f]
+      delete nextSources[f]
+    } else if (sources[f] && out[f] != null) {
       nextSources[f] = sources[f]
     }
   }
-  out.capabilitySources = nextSources
+  if (Object.keys(nextSources).length) out.capabilitySources = nextSources
+  else delete out.capabilitySources
   if (provider) out.provider = provider
   if (gwUp) out.upstreamModel = gwUp
   return { model: out, sources: nextSources, changed, mappingChanged }

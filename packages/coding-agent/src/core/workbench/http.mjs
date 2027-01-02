@@ -41,7 +41,7 @@ import { deriveWorktree, branchOutcome, checkApplyConflicts, applyOutcome, clamp
 import { createFlowService, MODEL_PURPOSES } from './flow-service.mjs'
 import { createRuntimeManager } from '../env/runtime.mjs'
 import { pluginManager } from '../flow/plugin.mjs'
-import { addAttachment, listAttachments, getAttachment, readAttachment, removeAttachment, materializeAttachment, releaseSessionAttachments, buildAttachmentContent } from './attachments.mjs'
+import { addAttachment, listAttachments, getAttachment, readAttachment, removeAttachment, sweepAttachments, restoreAttachments, materializeAttachment, releaseSessionAttachments, releaseMessageAttachments, buildAttachmentContent } from './attachments.mjs'
 import { EnvironmentManager } from '../env/bridge-manager.mjs'
 import { readEnvironments, getEnvironment, addEnvironment, updateEnvironment, removeEnvironment, touchEnvironment, LOCAL_ENV_ID } from '../env/environments.mjs'
 import { ensureWorkspace, recentWorkspaces, migrateLegacyProjects, workspaceKey, readWorkspaces, renameWorkspace, removeWorkspaceByPath } from '../env/workspaces.mjs'
@@ -139,6 +139,50 @@ if (!state) {
   save(file, state)
 }
 const { sessions, config, projects } = state
+// 前端待发送附件登记：必须在启动恢复 pendingEdits（下方 restoreEdit）之前初始化。
+const clientPending = new Map() // clientId → { ids: Set<string>, persisted: Set<string>, at: number }（前端待发送附件登记）
+const CLIENT_PENDING_TTL = 10 * 60 * 1000 // 前端每 2 分钟心跳续期；超时视为标签页已关闭/失联
+const PERSISTED_PENDING_GRACE = 7 * 24 * 60 * 60 * 1000 // 持久化草稿附件在标签页失联后的额外保护期
+const expiredPendingIds = new Set()
+const expiredPersisted = new Map() // 持久化草稿附件 id → 登记过期时间
+function pruneClientPending() {
+  const now = Date.now()
+  for (const [k, v] of clientPending) {
+    if (now - v.at > CLIENT_PENDING_TTL) {
+      for (const id of v.ids) {
+        if (v.persisted?.has(id)) { if (!expiredPersisted.has(id)) expiredPersisted.set(id, now) }
+        else expiredPendingIds.add(id)
+      }
+      clientPending.delete(k)
+    }
+  }
+  return expiredPendingIds
+}
+function clientPendingUnion() {
+  pruneClientPending()
+  const ids = new Set()
+  for (const v of clientPending.values()) for (const id of v.ids) ids.add(id)
+  return ids
+}
+// 处理过期登记（标签页关闭/失联）：非持久化待发送附件立即判定墓碑；持久化草稿附件延长保护后再判定。
+function reapExpiredClientPending() {
+  pruneClientPending()
+  const keep = clientPendingUnion()
+  for (const id of [...expiredPendingIds]) {
+    try {
+      removeAttachment(home, id, sessions, state.pendingEdits, keep)
+      expiredPendingIds.delete(id)
+    } catch {}
+  }
+  const now = Date.now()
+  for (const [id, at] of [...expiredPersisted]) {
+    if (now - at < PERSISTED_PENDING_GRACE) continue
+    try {
+      removeAttachment(home, id, sessions, state.pendingEdits, keep)
+      expiredPersisted.delete(id)
+    } catch {}
+  }
+}
 // Reopen the original SDK cursor if a replacement was interrupted by exit.
 for (const [id, edit] of Object.entries(state.pendingEdits || {})) {
   const session = sessions.find((x) => x.id === id)
@@ -283,7 +327,20 @@ function pruneRuns() {
 }
 // Never prune history when starting empty from corrupted state: session
 // references are gone, so retention would mistake every old run for unreferenced.
-if (!recoveryNotice) pruneRuns()
+if (!recoveryNotice) {
+  pruneRuns()
+  // 与 pruneRuns 同理：工作区状态损坏/从空启动时 sessions 不完整，不能按「无引用」回收附件。
+  try { sweepAttachments(home, sessions, { pendingEdits: state.pendingEdits, keepIds: clientPendingUnion() }) } catch {}
+}
+// 长期运行时墓碑也要能到期回收（启动后不再上传附件时不能只靠 attachment_add 触发）。
+// 索引缺失/损坏恢复期间（recoveryNotice）sessions 不完整，禁止自动回收；回调异常不得带崩服务。
+setInterval(() => {
+  if (recoveryNotice) return
+  try {
+    reapExpiredClientPending()
+    sweepAttachments(home, sessions, { pendingEdits: state.pendingEdits, keepIds: clientPendingUnion() })
+  } catch {}
+}, 60 * 60 * 1000).unref?.()
 // A persisted in_progress run with no live job is an interrupted run, never an
 // automatic replay. Keep its snapshot intact so the user can inspect/resume.
 function recoverInterrupted() {
@@ -335,6 +392,18 @@ const environments = new EnvironmentManager(home, {
   onState: () => emit('environments_updated', null, { environments: environments.views() }),
 })
 const envIdOf = (x) => x?.environmentId || LOCAL_ENV_ID
+// 附件 id 统一规范化：客户端 keep/pending/edit 三处入口共用同一校验与上限。
+function normalizeAttachmentIds(value) {
+  return (Array.isArray(value) ? value : [])
+    .filter((x) => typeof x === 'string' && x.length > 0 && x.length <= 128)
+    .slice(0, 5000)
+}
+// 前端待发送（草稿/暂存草稿/会话输入框/编辑暂存）仍持有的附件 id：清空/回退/编辑重发时保留，不打墓碑。
+function clientKeepAttachments(p) {
+  const keep = new Set(normalizeAttachmentIds(p?.keepAttachments))
+  for (const id of clientPendingUnion()) keep.add(id)
+  return keep
+}
 async function providerFor(x) { return environments.getProvider(envIdOf(x)) }
 // 文件历史 Provider：远端按需连接（失败抛错），绝不因离线回落本机；本机缺省 undefined。
 async function historyProvider(x) { return envIdOf(x) !== LOCAL_ENV_ID ? providerFor(x) : undefined }
@@ -1384,7 +1453,7 @@ const GLOBAL_ACTIONS = new Set([
   'search_settings', 'search_test', 'research_tools', 'create_and_run',
   'environment_list', 'environment_save', 'environment_delete', 'environment_test', 'environment_reconnect', 'environment_redeploy', 'environment_clear_bridge', 'wsl_distros',
   'transfer_file',
-  'attachment_add', 'attachment_list', 'attachment_read', 'attachment_remove', 'attachment_materialize',
+  'attachment_add', 'attachment_list', 'attachment_read', 'attachment_remove', 'attachment_materialize', 'pending_attachments',
   'list_branches', 'inspect_branch', 'wait_branch', 'stop_branch',
   'settings_get', 'workspace_settings_get', 'session_settings_get', 'model_restore_auto', 'app_update_check',
   'capability_search', 'capability_describe', 'capability_invoke', 'flow_list', 'flow_run_list', 'flow_run_get', 'flow_versions', 'flow_version_get', 'flow_restore', 'flow_save', 'flow_validate', 'flow_run', 'flow_resume', 'flow_debug', 'flow_human_resolve', 'flow_publish', 'resource_list', 'resource_read', 'resource_transfer', 'resource_release', 'task_list', 'task_get', 'task_poll', 'task_cancel', 'task_reconcile', 'media_image', 'media_video', 'media_tts', 'media_asr', 'preset_save', 'preset_list', 'preset_test', 'preset_delete', 'plugin_list', 'plugin_inspect', 'plugin_install', 'plugin_enable', 'plugin_disable', 'plugin_rollback', 'plugin_uninstall', 'plugin_index', 'runtime_discover', 'runtime_prepare', 'runtime_install', 'runtime_cleanup', 'runtime_scripts',
@@ -1425,7 +1494,7 @@ function releaseSessionResources(s) {
   terminals.closeSession(s.id)
   for (const a of approvals.values()) if (a.view.session === s.id) a.finish(false)
 }
-function purgeConversations(selected, handling = 'promote') {
+function purgeConversations(selected, handling = 'promote', keepIds = null) {
   check(['promote', 'delete'].includes(handling), '请选择分支处理方式')
   const targets = new Set(selected)
   const roots = new Set(selected.filter((item) => !item.parent).map((item) => item.id))
@@ -1440,13 +1509,13 @@ function purgeConversations(selected, handling = 'promote') {
   }
   for (const item of targets) {
     releaseSessionResources(item)
-    purgeSessionData(item)
+    purgeSessionData(item, keepIds)
     void runHooks(hooksConfig, 'session_end', { sessionId: item.id }).catch((e) => console.error('结束钩子失败', e.message))
   }
   changed('session_purged', selected.length === 1 ? selected[0].id : undefined)
   return { purged: targets.size, branches: branches.length, branchHandling: handling }
 }
-function purgeSessionData(s) {
+function purgeSessionData(s, keepIds = null) {
   const others = sessions.filter((x) => x.id !== s.id)
   if (s.worktree?.creatorSessionId === s.id) {
     const linked = others.filter((x) => x.worktree?.path === s.worktree.path)
@@ -1458,7 +1527,9 @@ function purgeSessionData(s) {
     }
   }
   releaseHistory(home, s.messages, others)
-  releaseSessionAttachments(home, s, others)
+  // 删除会话时同步清掉其编辑中快照，避免残留 pendingEdits 误保引用或阻止回收。
+  if (state.pendingEdits) delete state.pendingEdits[s.id]
+  releaseSessionAttachments(home, s, others, state.pendingEdits, keepIds)
   const shared = new Set(others.flatMap((x) => [
     ...(x.runs || []).map((r) => r.id ?? r), x.lastRun?.id,
     ...(x.messages || []).map((m) => m.runId || m.artifact?.meta?.runId),
@@ -1565,8 +1636,9 @@ function resetBranchApproval(branch) {
 }
 // Keep the old projection and SDK leaf until the replacement succeeds.
 // pendingEdits is persisted privately and excluded from SSE snapshots.
-async function beginEdit(s, index) {
+async function beginEdit(s, index, keepAttachments = null) {
   const edit = {
+    keepAttachments: keepAttachments ? [...keepAttachments] : null,
     index, leaf: turnCheckpoint(s).leaf, file: s.file, messages: s.messages.slice(index),
     cards: structuredClone(s.messages.slice(0, index).filter((m) => m.role === 'plan')),
     plan: structuredClone(s.plan), revision: s.planRevision, approval: structuredClone(s.planApproval),
@@ -1584,15 +1656,33 @@ async function beginEdit(s, index) {
     throw error
   }
 }
+// 编辑回收附件时使用的保留集合：编辑请求时前端声明的 keepAttachments，加上各客户端登记的
+// 待发送附件（其他标签页/会话/草稿里仍持有的同内容附件）。
+function editKeepIds(edit) {
+  // 回收时点实时合并客户端待发送登记（编辑期间其他客户端丢弃的 id 不再被冻结保留）。
+  return clientKeepAttachments({ keepAttachments: edit.keepAttachments || [] })
+}
 function restoreEdit(s, edit, reason) {
   const attempted = s.messages[edit.index]
   const changes = attempted?.id !== edit.messages[0]?.id ? attempted?.fileHistory : null
+  // 本次重发尝试产生的消息（含新上传的附件）：恢复原对话后不再被引用，需回收其独占附件。
+  const discarded = s.messages
   const prefix = s.messages.slice(0, edit.index)
   for (const card of edit.cards) {
     const i = prefix.findIndex((m) => m.id === card.id)
     if (i >= 0) prefix[i] = card
   }
   s.messages = prefix.concat(edit.messages)
+  try {
+    // 前缀与恢复的原消息附件仍被 s.messages 引用，removeAttachment 会判 stillReferenced 不误删。
+    // 本次重发尝试新上传的附件：客户端仍可能在其他待发送位置（草稿/暂存/其他会话）持有同 id，
+    // 用编辑时记录的 keepAttachments（已排除本次编辑预填列表）保护；无其他引用时正常打墓碑。
+    // 注：编辑预填列表里的新附件在发送请求返回后即被前端清空，失败时打墓碑（24h 宽限期，
+    // 再次添加同内容会复活），避免无引用孤儿永久滞留。
+    releaseMessageAttachments(home, discarded, sessions, state.pendingEdits, editKeepIds(edit))
+  } catch (error) {
+    console.error('回收重发消息附件失败:', error.message)
+  }
   Object.assign(s, { file: edit.file, plan: edit.plan, planRevision: edit.revision, planApproval: edit.approval,
     freshBranch: edit.freshBranch, manualTitle: edit.manualTitle, title: edit.title })
   const note = message(s, reason, 'error')
@@ -1616,14 +1706,25 @@ function finishEdit(s, edit, aborted) {
   const failure = s.messages.slice(edit.index).findLast((m) => m.role === 'error')?.text
   if (!aborted && !s.stopped && !s.failed && !failure) {
     delete state.pendingEdits[s.id]
+    let persisted = false
     try {
       // Persist the replacement before reclaiming any original snapshots.
       flushState(true)
-      releaseHistory(home, edit.messages, sessions.filter((x) => x !== s))
-      return
+      persisted = true
     } catch (error) {
       s.failed = true
       console.error('编辑保存失败:', error.message)
+    }
+    if (persisted) {
+      // 回收旧快照/附件失败不得回滚已持久化的编辑（与 SDK leaf 保持一致），单独兜错。
+      try {
+        releaseHistory(home, edit.messages, sessions.filter((x) => x !== s))
+        // 被替换掉的旧消息里的附件：不再被任何会话/编辑快照引用时打墓碑，避免永久残留。
+        releaseMessageAttachments(home, edit.messages, sessions, state.pendingEdits, editKeepIds(edit))
+      } catch (error) {
+        console.error('回收旧快照失败:', error.message)
+      }
+      return
     }
   }
   restoreEdit(s, edit, (failure || (aborted || s.stopped ? '重新发送已停止' : '重新发送失败')) + '。已恢复原对话。')
@@ -1671,15 +1772,26 @@ async function rewind(s, p, editing = false) {
     if (!s.messages.length) s.manualTitle = true
     for (const m of s.messages) if (m.role === 'plan' && m.state === 'awaiting') m.state = 'closed'
     touchActivity(s)
-    if (!editing) releaseHistory(home, removed, sessions.filter(other => other !== s))
+    if (!editing) {
+      releaseHistory(home, removed, sessions.filter(other => other !== s))
+      // 回退丢弃的消息附件：无其他引用时打墓碑。
+      releaseMessageAttachments(home, removed, sessions, state.pendingEdits, clientKeepAttachments(p))
+    }
     changed('session_rewound', s.id)
   } else changed('files_restored', s.id)
   return { id: s.id, files: prepared?.items.length || 0 }
 }
 function forkAtMessage(s, p) {
   check(!jobs.has(s.id) && !runQueue.get(s.id)?.length, '请先等待本轮和排队任务结束')
-  const index = s.messages.findIndex((m) => m.role === 'user' && !m.steering && m.id === p.messageId)
-  check(index >= 0, '原消息已不存在')
+  // 用户消息与助手回复都可作为分叉点：助手回复归入它所属的用户轮次，
+  // 分支保留该轮完整回复，截止到下一个用户消息之前。
+  const targetIndex = s.messages.findIndex((m) =>
+    !m.steering && m.id === p.messageId && (m.role === 'user' || m.role === 'assistant'))
+  check(targetIndex >= 0, '原消息已不存在')
+  const index = s.messages[targetIndex].role === 'assistant'
+    ? s.messages.findLastIndex((m, i) => i <= targetIndex && m.role === 'user' && !m.steering)
+    : targetIndex
+  check(index >= 0, '找不到对应的用户消息')
   check(p.position === 'after', '请选择有效的分支位置')
   const next = s.messages.findIndex((m, i) => i > index && m.role === 'user' && !m.steering)
   const cut = next < 0 ? s.messages.length : next
@@ -1956,7 +2068,15 @@ async function action(p) {
       check((await provider.fs.stat(cwd)).type === 'dir', '请输入该运行环境中存在的目录')
       if (!projects.some((x) => x.cwd === cwd && envIdOf(x) === envId)) projects.push({ name: provider.paths.basename(cwd) || cwd, cwd, environmentId: envId })
       ensureWorkspace(home, envId, cwd)
-      if (p.setDefault) state.settings.defaultCwd = cwd
+      if (p.setDefault) {
+        // 默认工作目录按环境存：本机走全局 settings.defaultCwd，远程环境存进环境配置，
+        // 避免远程路径被本机草稿继承成错误的本地目录。
+        if (envId === LOCAL_ENV_ID) state.settings.defaultCwd = cwd
+        else {
+          updateEnvironment(home, envId, { defaultCwd: cwd })
+          emit('environments_updated', null, { environments: environments.views() })
+        }
+      }
       changed('projects_updated')
       return { cwd, environmentId: envId }
     }
@@ -2307,8 +2427,37 @@ async function action(p) {
       stop(t, { scope: 'session' })
       return { stopped: t.id }
     }
+    case 'pending_attachments': {
+      check(typeof p.clientId === 'string' && p.clientId.length > 0 && p.clientId.length <= 80, '客户端标识无效')
+      check(Array.isArray(p.ids), '附件列表格式无效')
+      const ids = new Set(normalizeAttachmentIds(p.ids))
+      const persisted = new Set(normalizeAttachmentIds(p.persisted))
+      for (const id of persisted) if (ids.has(id)) expiredPersisted.delete(id)
+      const prevEntry = clientPending.get(p.clientId)
+      const prev = prevEntry?.ids || new Set()
+      clientPending.set(p.clientId, { ids, persisted, at: Date.now() })
+      // 先清理过期登记并收集其附件 id，再计算本次丢弃集合。
+      const expired = new Set(pruneClientPending())
+      // 重新登记为待发送的附件清除墓碑，避免宽限期后被 sweep 回收（失败不阻断后续差分）。
+      try { restoreAttachments(home, ids) } catch {}
+      // 本次不再持有（prev/过期）且不在当前 ids 中的附件，统一走墓碑判定。
+      const droppedSet = new Set([...prev, ...expired].filter((id) => !ids.has(id)))
+      // 先登记到待回收集合：若墓碑写入失败，保留给下一次 reap 重试，不会永久丢失。
+      for (const id of droppedSet) expiredPendingIds.add(id)
+      const keep = clientPendingUnion()
+      // 客户端不再持有的附件：若已无会话/编辑/其他客户端引用则打墓碑（由 sweep 延迟回收）。
+      for (const id of [...droppedSet]) {
+        try {
+          removeAttachment(home, id, sessions, state.pendingEdits, keep)
+          expiredPendingIds.delete(id)
+          expiredPersisted.delete(id)
+        } catch {}
+      }
+      return { ok: true }
+    }
     case 'attachment_add': {
       const meta = addAttachment(home, { name: p.name, mimeType: p.mimeType, data: p.data, source: p.source, originalPath: p.originalPath, environmentId: p.environmentId })
+      if (!recoveryNotice) sweepAttachments(home, sessions, { pendingEdits: state.pendingEdits, keepIds: clientPendingUnion() })
       changed('attachments_updated')
       return meta
     }
@@ -2317,7 +2466,7 @@ async function action(p) {
     case 'attachment_read':
       return readAttachment(home, p.id, { maxBytes: Number(p.maxBytes) || 512 * 1024 })
     case 'attachment_remove':
-      return removeAttachment(home, p.id, sessions)
+      return removeAttachment(home, p.id, sessions, state.pendingEdits, clientPendingUnion())
     case 'attachment_materialize': {
       const provider = await environments.getProvider(p.environmentId || envIdOf(s))
       const target = String(p.path || '')
@@ -2590,7 +2739,7 @@ async function action(p) {
       return { deleted: true, permanent: false }
     case 'delete_session':
       check(real && p.permanent === true, '请明确确认永久删除')
-      purgeConversations([real], p.branchHandling)
+      purgeConversations([real], p.branchHandling, clientKeepAttachments(p))
       return { deleted: true, permanent: true }
     case 'restore_session':
       check(real?.deletedAt, '会话不在回收站')
@@ -2600,13 +2749,13 @@ async function action(p) {
       return { restored: true }
     case 'purge_session': {
       check(real && (real.deletedAt || p.permanent === true), '请明确确认永久删除')
-      const result = purgeConversations([real], p.branchHandling)
+      const result = purgeConversations([real], p.branchHandling, clientKeepAttachments(p))
       return { ...result, purged: true }
     }
     case 'empty_trash': {
       check(p.permanent === true, '请明确确认清空回收站')
       // Never extend empty-trash to a conversation outside the trash.
-      return purgeConversations(sessions.filter((item) => item.deletedAt), 'promote')
+      return purgeConversations(sessions.filter((item) => item.deletedAt), 'promote', clientKeepAttachments(p))
     }
     case 'clear_session':
       check(real && !real.deletedAt, '会话不存在')
@@ -2619,7 +2768,8 @@ async function action(p) {
         // entry so reopening the transcript cannot resurrect cleared context.
         persistPlanApproval(manager, null)
       }
-      releaseHistory(home, real.messages, sessions.filter((x) => x !== real))
+      const clearedMessages = real.messages
+      releaseHistory(home, clearedMessages, sessions.filter((x) => x !== real))
       real.messages = []
       real.mail = []
       real.plan = []
@@ -2632,6 +2782,8 @@ async function action(p) {
       real.freshBranch = false
       real.manualTitle = true
       real.resultRevision = (real.resultRevision || 0) + 1
+      // 清空后原消息附件不再被本会话引用：无其他引用时打墓碑。
+      releaseMessageAttachments(home, clearedMessages, sessions, state.pendingEdits, clientKeepAttachments(p))
       changed('session_cleared', real.id)
       return { cleared: true }
     case 'move_session':
@@ -2930,7 +3082,8 @@ async function action(p) {
             check(s.model, '尚未连接模型，无法重新发送；原对话未改动。请先选择模型。')
             check(backend.models.some((m) => m.key === s.model), '当前模型已失效，无法重新发送；原对话未改动。请先重选模型。')
           }
-          const edit = await beginEdit(s, index)
+          const editKeep = normalizeAttachmentIds(p.keepAttachments)
+          const edit = await beginEdit(s, index, editKeep)
           void run(s, text, false, {}, false, edit, p.attachments || [])
           return s.id
         }
@@ -3042,7 +3195,9 @@ http
       req.setEncoding('utf8')
       for await (const chunk of req) {
         data += chunk
-        check(data.length < 1000000)
+        // 附件/文件上传经 /api 以 base64 JSON 传输：50MB 原始数据约 67MB，旧 1MB 上限会让
+        // 超过约 750KB 的上传直接失败。上限放到能容纳 50MB 附件并留余量。
+        check(data.length < 72 * 1024 * 1024, '请求体过大（上限 72MB）')
       }
       const request = JSON.parse(data)
       const value = await action(request)

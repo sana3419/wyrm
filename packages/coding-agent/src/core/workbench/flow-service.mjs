@@ -248,37 +248,36 @@ export function createFlowService({ home, registry, environments, backend, store
     cancel: (task, ctx = {}) => media.cancelVideoTask(home, task, taskContext(ctx, task)),
   }
   const taskScheduler = tasks.createTaskScheduler({ home, adapter: taskAdapter, onChange: onTaskChange })
+  const requireTask = (id) => {
+    const task = tasks.getTask(home, id)
+    if (!task) throw Object.assign(Error('任务不存在'), { code: 'ENOENT' })
+    return task
+  }
+  const queryVideoTask = (task, p, c = {}) => {
+    const preset = p.preset ? presets.get(p.preset) : null
+    return media.queryVideo(home, p.config || task.config || preset || {}, task, taskContext(c, task))
+  }
   const service = {
     capability, resources, tasks, media: {
       generateImage: (p, c = {}) => mediaAction('image', p, c),
       submitVideo: (p, c = {}) => mediaAction('video', p, c),
       synthesizeSpeech: (p, c = {}) => mediaAction('tts', p, c),
       transcribeAudio: (p, c = {}) => mediaAction('asr', p, c),
-      queryVideo: (p, c = {}) => {
-        const task = tasks.getTask(home, p.id)
-        if (!task) throw Object.assign(Error('任务不存在'), { code: 'ENOENT' })
-        const preset = p.preset ? presets.get(p.preset) : null
-        return media.queryVideo(home, p.config || task.config || preset || {}, task, taskContext(c, task))
-      },
+      queryVideo: (p, c = {}) => queryVideoTask(requireTask(p.id), p, c),
       testPreset: (p, c = {}) => media.testMediaPreset(home, p.id, p, mediaContext(c)),
     }, presets,
     getTask: (id) => tasks.getTask(home, id),
     pollTask: (p, c = {}) => {
-      const task = tasks.getTask(home, p.id)
-      if (!task) throw Object.assign(Error('任务不存在'), { code: 'ENOENT' })
-      if (task.kind !== 'video') return task
-      const preset = p.preset ? presets.get(p.preset) : null
-      return media.queryVideo(home, p.config || task.config || preset || {}, task, taskContext(c, task))
+      const task = requireTask(p.id)
+      return task.kind === 'video' ? queryVideoTask(task, p, c) : task
     },
     cancelTask: (p, c = {}) => {
-      const task = tasks.getTask(home, p.id)
-      if (!task) throw Object.assign(Error('任务不存在'), { code: 'ENOENT' })
+      const task = requireTask(p.id)
       return tasks.cancelTask(home, p.id, { adapter: task.kind === 'video' ? taskAdapter : null, force: true })
     },
     reconcileTask: (p, c = {}) => {
-      const task = tasks.getTask(home, p.id)
-      if (!task) throw Object.assign(Error('任务不存在'), { code: 'ENOENT' })
-      return task.kind === 'video' ? service.pollTask(p, c) : tasks.reconcileTask(home, p.id, null, { force: true })
+      const task = requireTask(p.id)
+      return task.kind === 'video' ? queryVideoTask(task, p, c) : tasks.reconcileTask(home, p.id, null, { force: true })
     },
     taskScheduler,
     startTasks: () => taskScheduler.start(),

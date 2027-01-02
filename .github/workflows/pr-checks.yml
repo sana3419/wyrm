@@ -1,0 +1,56 @@
+name: PR checks
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-checks-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GOMAXPROCS: 2
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache-dependency-path: bridge/go.sum
+      - name: Enable passwordless SSH for bridge integration tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y openssh-server
+          sudo service ssh start
+          mkdir -p "$HOME/.ssh"
+          chmod 700 "$HOME/.ssh"
+          if [ ! -f "$HOME/.ssh/id_rsa" ]; then
+            ssh-keygen -t rsa -b 4096 -N "" -f "$HOME/.ssh/id_rsa"
+          fi
+          cat "$HOME/.ssh/id_rsa.pub" >> "$HOME/.ssh/authorized_keys"
+          chmod 600 "$HOME/.ssh/authorized_keys"
+          ssh-keyscan -H localhost >> "$HOME/.ssh/known_hosts"
+          ssh -o BatchMode=yes localhost true
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+      - name: Build bridge
+        run: npm run build:bridge
+      - name: Build workbench
+        run: npm run build
+      - name: Unit tests
+        run: npm test
+      - name: Workbench regression suite
+        run: npm run test:workbench
+      - name: Flow vertical acceptance
+        run: npm run verify:flow

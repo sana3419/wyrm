@@ -30,6 +30,7 @@ const btn = (a, txt, cl = '', v = '', title = '') => {
   '</button>'
 }
 const ib = (a, i, title, v = '', cl = '') => btn(a, icon(i), 'icon-btn icon ' + cl, v, title)
+const MODEL_CAP_FIELDS = ['name', 'contextWindow', 'maxTokens', 'reasoning', 'input', 'thinkingLevelMap']
 const nav = (a, i, txt, v = '', active = false) =>
   btn(a, icon(i) + esc(txt), 'nav ' + (active ? 'active' : ''), v)
 const richCache = new Map()
@@ -101,6 +102,8 @@ let data,
   filePath = '',
   filePreview = null,
   fileItems = null,
+  fileMoreBusy = false,
+  searchMoreBusy = false,
   panelArtifacts = [],
   changeSelections = new Map(),
   terminalId = '',
@@ -141,7 +144,10 @@ const REQUIRED_ACTIONS = [
   'mark_read', 'cancel_queued', 'export_session', 'search_sessions', 'terminal_open', 'git_changes',
   'attachment_add', 'attachment_list', 'attachment_read', 'attachment_remove',
 ]
-let compatWarned = false, recoveryShown = false
+let compatWarned = false, recoveryShown = false, modelsRefreshSeq = 0, providersRefreshSeq = 0, snapshotSeq = 0, stateReloadSeq = 0
+const restoreAutoSeq = new Map() // providerId/modelId → 最近一次恢复自动识别序号
+// 已提交永久删除的会话 id：删除请求在途/刚完成时 SSE 可能先触发切走，禁止把其输入写回 drafts。
+const purgedSessions = new Set()
 function checkServerCompat(payload) {
   if (!payload) return
   if (!recoveryShown && payload.recoveryNotice) {
@@ -161,11 +167,13 @@ function checkServerCompat(payload) {
       '。请在仓库执行 npm run build 并重启 Wyrm，否则部分按钮不可用。', 15000)
   }
 }
-async function api(action, extra = {}) {
+// sessionId 显式指定目标会话：长任务（上传循环等）必须捕获发起时的会话，
+// 不能在中途读全局 id——用户可能已切走。
+async function api(action, extra = {}, sessionId = id) {
   const res = await fetch('/api', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ id, action, ...extra }),
+    body: JSON.stringify({ id: sessionId, action, ...extra }),
   })
   const obj = await res.json()
   if (!res.ok) {
@@ -174,9 +182,146 @@ async function api(action, extra = {}) {
       ? '当前运行的服务版本较旧，重启 Wyrm 后即可使用消息回退和分支。' : reason || '操作失败')
     error.code = obj.payload?.code
     error.revision = obj.payload?.revision
+    error.http = true // 服务端已明确响应（非网络/响应丢失）
     throw error
   }
   return obj.payload
+}
+// 全量状态重载：独立序号 stateReloadSeq（快照/mapping 刷新不影响它），较旧的 /state
+// 响应不得覆盖较新的重载；若期间到达了快照（snapshotSeq 变化），重取确认，避免旧快照
+// 覆盖刚保存的设置（如不广播快照的 preset_save）。
+async function reloadState() {
+  const seq = ++stateReloadSeq
+  ++providersRefreshSeq
+  ++modelsRefreshSeq
+  let fresh = null
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const snap = snapshotSeq
+    fresh = (await (await fetch('/state')).json()).payload
+    if (seq !== stateReloadSeq) return { payload: fresh, applied: false }
+    if (snap === snapshotSeq) {
+      data = fresh
+      reconcilePendingRestoreSync()
+      return { payload: fresh, applied: true }
+    }
+  }
+  // 3 次重取期间仍持续有快照到达：保留已到达的快照数据，不用可能较旧的 /state 覆盖。
+  return { payload: fresh, applied: false }
+}
+// 重载到真正落定为止：恢复报错、过期响应、保存失败回读共用同一重试语义。
+async function reloadUntilApplied(max = 3) {
+  for (let i = 0; i < max; i++) {
+    const res = await reloadState().catch(() => null)
+    if (!res) return false
+    if (res.applied) return true
+  }
+  return false
+}
+// 把服务端最新模型自动字段并入供应商草稿：以草稿为底保留手动字段/samplingParams/清空字段，
+// 只覆盖非手动字段的来源与值（保存失败回读与后台映射刷新共用）。
+function mergeServerModelsIntoDraft(serverModels) {
+  const serverById = new Map((serverModels || []).map((m) => [m.id, m]))
+  providerDraftModels = providerDraftModels.map((m) => {
+    const sm = serverById.get(m.id)
+    if (!sm) return m
+    const manual = new Set(m.manualFields || [])
+    const merged = { ...m }
+    // 非手动能力字段以服务端为准；但「获取模型列表」刚填入、尚未保存的草稿字段要保留，
+    // 避免后台刷新/保存失败回读把它们清掉（_gatewayFilled 记录这类字段，保存前剥离）。
+    const fetched = new Set(m._gatewayFilled || [])
+    for (const k of MODEL_CAP_FIELDS) {
+      if (manual.has(k)) continue
+      if (sm[k] != null) { merged[k] = sm[k]; fetched.delete(k) }
+      else if (fetched.has(k) && m[k] != null) merged[k] = m[k]
+      else { delete merged[k]; fetched.delete(k) }
+    }
+    if (fetched.size) merged._gatewayFilled = [...fetched]
+    else delete merged._gatewayFilled
+    for (const [k, v] of Object.entries(sm)) {
+      if (k === 'manualFields' || k === 'samplingParams' || MODEL_CAP_FIELDS.includes(k) || manual.has(k)) continue
+      if (v != null) merged[k] = v
+      else delete merged[k]
+    }
+    const src = { ...(sm.capabilitySources || {}) }
+    for (const k of fetched) if (sm[k] == null && merged[k] != null) src[k] = m.capabilitySources?.[k] || 'gateway'
+    for (const k of manual) {
+      if (merged[k] != null && merged[k] !== '') src[k] = 'user'
+      else delete src[k]
+    }
+    if (Object.keys(src).length) merged.capabilitySources = src
+    else delete merged.capabilitySources
+    if (m.manualFields !== undefined) merged.manualFields = m.manualFields
+    if (m.samplingParams !== undefined) merged.samplingParams = m.samplingParams
+    return merged
+  })
+}
+// 快照到达时同步供应商编辑草稿（防止映射刷新的 /state 回调被后续快照的序号递增取消而草稿保留旧映射）。
+let lastSnapshotProviderKey = ''
+function syncProviderDraftFromSnapshot() {
+  if (!(modal.open && modal.classList.contains('settings-modal') && settingsCategory === 'models' && settingsEditingProvider)) {
+    lastSnapshotProviderKey = ''
+    return
+  }
+  const sp = (data.providers || []).find((x) => x.id === settingsEditingProvider)
+  if (!sp) return
+  const key = settingsEditingProvider + ':' + JSON.stringify(sp.models || [])
+  if (key === lastSnapshotProviderKey) return
+  lastSnapshotProviderKey = key
+  const editingMid = providerEditingModel
+  mergeServerModelsIntoDraft(sp.models || [])
+  renderProviderModelArea(editingMid !== null && providerModelEditorDirty ? providerModelEditorBaseline : null)
+}
+// 恢复请求响应丢失但服务端可能仍在执行恢复：等下一次服务端快照/映射刷新到达后再权威同步草稿。
+const pendingRestoreSync = new Map() // restoreKey → { pid, mid, rseq }
+const PENDING_RESTORE_TTL_MS = 15000
+function reconcilePendingRestoreSync() {
+  if (!pendingRestoreSync.size) return
+  const now = Date.now()
+  for (const [key, item] of [...pendingRestoreSync]) {
+    // 序号被更新（用户保存/新恢复）或超时（恢复本为空操作/请求未到达服务端）则放弃待同步，
+    // 避免之后无关字段变化被误判为恢复已落库而权威覆盖草稿里的未保存编辑。
+    if (restoreAutoSeq.get(key) !== item.rseq || now > item.expiresAt) { pendingRestoreSync.delete(key); continue }
+    // 只有服务端该模型相对发起前确实发生变化（恢复已落库/被外部改动或删除）才权威同步；
+    // 若快照早于恢复执行（状态仍等于发起前值），保留待同步继续等下一次快照/重载。
+    const current = (data.providers || []).find((x) => x.id === item.pid)?.models?.find((m) => m.id === item.mid) ?? null
+    if (JSON.stringify(current) === item.modelAtStart) continue
+    syncProviderDraftAfterExternalChange(item.pid, item.mid, { authoritative: true })
+    pendingRestoreSync.delete(key)
+  }
+}
+// 外部变化（映射刷新/另一窗口/删除）后按当前 data.providers 同步供应商草稿与界面：
+// 外部删除的模型从草稿移除（正在编辑则关闭编辑器），供应商被删则返回列表；其余模型合并最新自动字段。
+function syncProviderDraftAfterExternalChange(pid, mid = null, { authoritative = false } = {}) {
+  if (!(modal.open && modal.classList.contains('settings-modal') && settingsCategory === 'models')) return
+  if (settingsEditingProvider === pid) {
+    const sp = (data.providers || []).find((x) => x.id === pid)
+    if (sp) {
+      if (mid && !(sp.models || []).some((m) => m.id === mid)) {
+        const di = providerDraftModels.findIndex((m) => m.id === mid)
+        if (di >= 0) providerDraftModels.splice(di, 1)
+        if (providerEditingModel === mid) {
+          providerEditingModel = null
+          providerModelEditorDirty = false
+        }
+      }
+      mergeServerModelsIntoDraft(sp.models || [])
+      if (authoritative && mid) {
+        // 恢复自动识别已清服务端手动覆盖：被恢复模型以服务端条目为准（保留草稿未提交的 samplingParams）。
+        const sm = (sp.models || []).find((m) => m.id === mid)
+        const di = providerDraftModels.findIndex((m) => m.id === mid)
+        if (sm && di >= 0) {
+          const prev = providerDraftModels[di]
+          providerDraftModels[di] = { ...sm, ...(prev.samplingParams !== undefined ? { samplingParams: prev.samplingParams } : {}) }
+        }
+      }
+      renderProviderModelArea(providerModelEditorDirty ? providerModelEditorBaseline : null)
+    } else {
+      settingsEditingProvider = null
+      providerEditingModel = null
+      providerModelEditorDirty = false
+      renderSettingsPanel()
+    }
+  } else if (settingsEditingProvider === null && !envEditing) renderSettingsPanel()
 }
 function draw() {
   localIcons(document)
@@ -220,13 +365,18 @@ const draftEnvId = () => (draft ? draft.environment : envIdOf(s)) || 'local'
 function newDraft() {
   // 继承当前会话/草稿的运行环境，避免「远程会话新建草稿」落回本机却带远程目录。
   const inhEnv = (s ? (s.environmentId || s.environment) : null) || 'local'
+  const env = inhEnv !== 'local' ? envOf(inhEnv) : null
+  const localProject = data.projects.find((p) => envIdOf(p) === 'local')
+  const cwd = inhEnv !== 'local'
+    ? (s?.cwd || env?.defaultCwd || env?.info?.home || '~')
+    : (data.settings?.defaultCwd || s?.cwd || localProject?.cwd || '')
   return {
     draftId: crypto.randomUUID(),
     environment: inhEnv,
-    cwd: inhEnv !== 'local' ? (s?.cwd || '~') : (data.settings?.defaultCwd || s?.cwd || data.projects[0]?.cwd || ''),
+    cwd,
     model: data.settings?.defaultModel || data.models[0]?.key || '',
     branch: '',
-    independent: (data.settings?.defaultCwd || s?.cwd || data.projects[0]?.cwd) !== data.scratchCwd && Boolean(data.settings?.defaultWorktree),
+    independent: cwd !== data.scratchCwd && Boolean(data.settings?.defaultWorktree),
     text: '',
     attachments: [],
     messages: [],
@@ -240,14 +390,18 @@ function newDraft() {
 function loadDraft() {
   try {
     const value = JSON.parse(localStorage.wyrmDraft || 'null')
-    if (value?.draftId) return { ...newDraft(), ...value, messages: [], plan: [], children: [], runs: [] }
+    if (value?.draftId) {
+      const d = { ...newDraft(), ...value, messages: [], plan: [], children: [], runs: [] }
+      if (typeof attSanitizeDraft === 'function') attSanitizeDraft(d.attachments)
+      return d
+    }
   } catch {}
   return newDraft()
 }
 function saveDraft() {
-  if (!draft) return
+  if (!draft) return true
   draft.text = input.value
-  localStorage.wyrmDraft = JSON.stringify(draft)
+  try { localStorage.wyrmDraft = JSON.stringify(draft); return true } catch { return false } // 超配额：调用方决定是否中止切换
 }
 // Unsent drafts are stashed for recovery so "new session" can always start blank
 // without losing the previous draft's text.
@@ -255,11 +409,13 @@ function draftStash() {
   try { const v = JSON.parse(localStorage.wyrmDraftStash || '[]'); return Array.isArray(v) ? v : [] } catch { return [] }
 }
 function stashDraft(d) {
-  if (!d?.text?.trim()) return
+  if (!d?.text?.trim() && !d?.attachments?.length) return []
   const stash = draftStash().filter((x) => x.draftId !== d.draftId)
   const { draftId, text, cwd, environment, model, preferences, branch, createBranch, independent, attachments, createdAt } = d
   stash.unshift({ draftId, text, cwd, environment: environment || 'local', model, preferences, branch, createBranch, independent, attachments, createdAt: createdAt || Date.now() })
-  localStorage.wyrmDraftStash = JSON.stringify(stash.slice(0, 20))
+  const kept = stash.slice(0, 20), dropped = stash.slice(20)
+  try { localStorage.wyrmDraftStash = JSON.stringify(kept) } catch { return null } // 写失败：调用方保留当前草稿
+  return dropped
 }
 function resetDraftFolder(cwd, envId) {
   const envChanged = envId && envId !== draft.environment
@@ -275,19 +431,41 @@ function resetDraftFolder(cwd, envId) {
   gitInfo = { current: '', local: [] }
   saveDraft()
 }
-function startDraft(cwd, fresh = false, envId = null) {
+function startDraft(cwd, fresh = false, envId = null, { keepBrowse = false } = {}) {
+  const preserveBrowse = keepBrowse && browsing()
+  // 新建草稿前先暂存当前草稿（含仅附件草稿）：暂存写入失败（如配额不足）时在改动任何
+  // 界面状态之前中止并保留当前草稿，避免丢失未发送内容。
+  // 非新建（切回草稿）且当前草稿写不进 localStorage 时，在改动任何界面状态前中止。
+  if (!fresh && draft && !saveDraft()) {
+    toast('本地存储空间不足，未能保存当前草稿；已取消切换')
+    return false
+  }
+  let droppedStash = []
+  if (fresh) {
+    const prev = draft || loadDraft()
+    if (prev?.text?.trim() || prev?.attachments?.length) {
+      const stashed = stashDraft(prev)
+      if (stashed === null) {
+        toast('本地存储空间不足，未能暂存当前草稿；已保留当前草稿')
+        return false
+      }
+      droppedStash = stashed
+    }
+  }
   closeMenu()
   closeContextPopover()
   if (!draft && id) panelMemory.set(id, panelMode)
   panelMode = 'overview'
   layout.classList.remove('draftInspector')
 
-  if (!draft) drafts.set(id, input.value)
+  if (!draft) {
+    if (purgedSessions.has(id)) purgedSessions.delete(id) // 永久删除的会话不写回 drafts
+    else drafts.set(id, input.value)
+  }
   saveDraft()
   // Explicit "new session" always starts blank; the previous unsent draft is
   // stashed for recovery. Startup/switch restore the saved draft instead.
-  if (fresh) { stashDraft(draft || loadDraft()); draft = newDraft() }
-  else draft = loadDraft()
+  draft = fresh ? newDraft() : loadDraft()
   input.value = draft.text || ''
   if (envId && envId !== draft.environment) {
     // 显式换环境：切到该环境的默认目录（或 home），并清掉环境相关缓存。
@@ -301,12 +479,17 @@ function startDraft(cwd, fresh = false, envId = null) {
   }
   if (cwd && cwd !== draft.cwd) resetDraftFolder(cwd)
   saveDraft()
+  // 暂存栈超过 20 条被挤掉的旧草稿：其附件若已无其他引用则释放（此时 localStorage 草稿已换新）。
+  if (droppedStash.length && typeof attReleaseEntries === 'function')
+    for (const d of droppedStash) if (d.attachments?.length) attReleaseEntries(d.attachments)
   id = 'draft'
   gitCwd = ''
   gitInfo = { current: '', local: [] }
-  mode = 'chat'
-  flowSession = false
-  history = null
+  if (!preserveBrowse) {
+    mode = 'chat'
+    flowSession = false
+    history = null
+  }
   terminalId = ''
   filePath = ''
   filePreview = null
@@ -317,6 +500,7 @@ function startDraft(cwd, fresh = false, envId = null) {
   closePanels()
   render()
   input.focus()
+  return true
 }
 function current() {
   return history?.snapshot || data.workflows.find((w) => w.id === workflow) || data.workflows[0]
@@ -324,22 +508,44 @@ function current() {
 function closePanels() {
   layout.classList.remove('showLeft', 'showRight')
 }
-async function switchTo(next) {
-  if (next === 'draft' || !next) return startDraft()
-  if (!data.sessions.some((x) => x.id === next)) data = (await (await fetch('/state')).json()).payload
+// 会话状态切换的唯一同步实现：输入草稿、面板/文件/终端/搜索缓存与 id 全部在此
+// 一起换。switchTo 以及「归档后自动落到下一会话」都必须经它，禁止各处直接改 id/s。
+// keepBrowse：归档回落发生在用户正浏览目录（搜索/技能/流程）时，不清浏览态与 mode。
+function adoptSession(next, { keepBrowse = false } = {}) {
   closeMenu()
   closeContextPopover()
-  if (draft) saveDraft()
+  if (draft) {
+    if (!saveDraft()) {
+      // 本地存储已满：草稿快照写不进去，切换会丢失最新内容，因此中止切换并保留当前草稿。
+      toast('本地存储空间不足，未能保存当前草稿；已取消切换')
+      return false
+    }
+  } else if (purgedSessions.has(id)) purgedSessions.delete(id) // 永久删除的会话：丢弃其输入，不写回 drafts
   else drafts.set(id, input.value)
   draft = null
   if (drafts.size > 100) {
-    const oldest = drafts.keys().next().value
-    drafts.delete(oldest)
-    revisions.delete(oldest)
+    // 不淘汰正在进入的目标会话或当前会话；drafts.set 不刷新旧键顺序，命中跳过时向后找次旧键。
+    const oldest = [...drafts.keys()].find((k) => k !== next && k !== id)
+    if (oldest !== undefined) {
+      drafts.delete(oldest)
+      const evictedEdit = revisions.get(oldest)
+      if (evictedEdit) {
+        // 被淘汰的会话若在编辑中：先移出编辑态，再恢复进入编辑前的待发送列表并释放预填列表。
+        revisions.delete(oldest)
+        const cur = attPending.get(oldest)
+        if (evictedEdit.previousAttachments?.length) attPending.set(oldest, evictedEdit.previousAttachments)
+        else attPending.delete(oldest)
+        if (cur) {
+          const keep = new Set((evictedEdit.previousAttachments || []).map((x) => x.uid))
+          const original = new Set(data.sessions.find((x) => x.id === oldest)?.messages?.find((m) => m.id === evictedEdit.messageId)?.attachments || [])
+          if (typeof attReleaseEntries === 'function') attReleaseEntries(cur.filter((x) => !keep.has(x.uid)), original)
+        }
+      }
+    }
   }
   panelMemory.set(id, panelMode)
   capturePanelScroll()
-  if (!draft && panelMode === 'files') stashFileView(id)
+  if (panelMode === 'files') stashFileView(id)
   panelMode = panelMemory.get(next) || 'overview'
   const selected = data.sessions.find((item) => item.id === next)
   if (selected?.parent) {
@@ -348,30 +554,41 @@ async function switchTo(next) {
     const main = data.sessions.find((item) => item.id === root)
     if (main) folded.delete(workspaceKey(envIdOf(main), main.worktree?.root || main.cwd))
   }
-  searchHits = []
-  searchCursor = null
-  query = ''
-  hits = null
-  history = null
-  nodeId = ''
-  workflow = ''
+  if (!keepBrowse || !browsing()) {
+    searchHits = []
+    searchCursor = null
+    query = ''
+    hits = null
+    history = null
+    nodeId = ''
+    workflow = ''
+    mode = 'chat'
+    flowSession = false
+  }
   gitCwd = ''
   gitInfo = { current: '', local: [] }
   // 环境维度缓存：跨环境切换时文件/终端缓存必须失效。
   terminalBuffers.clear()
   id = localStorage.wyrmId = next
+  s = data.sessions.find((item) => item.id === id) || s
   refreshContext(next)
-  mode = 'chat'
-  flowSession = false
   terminalId = ''
   restoreFileView(next)
+  // 视图已按目标会话恢复：把当前文件归属键记为已检查，避免随后的 inspector()
+  // 因跨工作区切换（旧 inspectedScope 仍是上一会话）把刚恢复的列表清空。
+  inspectedScope = fileViewScope()
   if (panelMode !== 'terminal' && terminalMax) { terminalMax = false; applyTerminalMax() }
   panelArtifacts = []
-  history = null
   sticky = true
   input.value = drafts.get(id) || ''
   input.style.height = ''
   suggest()
+  return true
+}
+async function switchTo(next, options) {
+  if (next === 'draft' || !next) return startDraft(undefined, false, null, options)
+  if (!data.sessions.some((x) => x.id === next)) await reloadState()
+  if (!adoptSession(next, options)) return
   modal.close()
   closePanels()
   render()
@@ -605,7 +822,7 @@ async function showRewind(message) {
       if (scope !== 'conversation' && conflict && !overwrite) return false
       for (const button of form.querySelectorAll('button, select, input')) button.disabled = true
       try {
-        const result = await api('rewind', { ...request, mode: scope, token: preview.token, overwrite })
+        const result = await api('rewind', { ...request, mode: scope, token: preview.token, overwrite, keepAttachments: typeof attPendingIds === 'function' ? attPendingIds() : [] })
         modal.close()
         if (scope !== 'code') {
           drafts.set(result.id, message.text)
@@ -650,11 +867,13 @@ function beginRevision(message) {
   const previous = revisions.get(id)
   if (previous) return toast('请先取消当前编辑')
   // 附件随编辑一起管理：原消息附件预填为待发送芯片，可增删后重发。
+  // 进入编辑前未发送的附件保留在 revisions 里，取消编辑时原样恢复（不丢附件）。
+  const previousAttachments = attPending.get(id) || []
   attPending.set(id, (message.attachments || []).map((aid) => {
     const meta = attMetaCache.get(aid) || {}
     return { uid: crypto.randomUUID(), id: aid, name: meta.name || '附件', mimeType: meta.mimeType || '', size: meta.size || 0, source: meta.source || 'local', status: 'ready' }
   }))
-  revisions.set(id, { messageId: message.id, previous: input.value })
+  revisions.set(id, { messageId: message.id, previous: input.value, previousAttachments })
   input.value = message.text
   render()
   input.oninput()
@@ -665,7 +884,17 @@ function cancelRevision() {
   const edit = editingTurn()
   if (!edit || edit.sending) return
   revisions.delete(id)
-  attPending.delete(id)
+  const currentList = attPending.get(id)
+  // 取消编辑：恢复进入编辑前的待发送附件；编辑期间新加的未发送附件回收（原消息预填附件仍被
+  // 历史消息引用，跳过）。
+  const keep = edit.previousAttachments || []
+  if (keep.length) attPending.set(id, keep)
+  else attPending.delete(id)
+  if (currentList) {
+    const keepUids = new Set(keep.map((x) => x.uid))
+    const original = new Set(s.messages.find((m) => m.id === edit.messageId)?.attachments || [])
+    attReleaseEntries(currentList.filter((x) => !keepUids.has(x.uid)), original)
+  }
   input.value = edit.previous
   render()
   input.oninput()
@@ -936,8 +1165,10 @@ function messageBody(m, i) {
   while (prev >= 0 && (s.messages[prev].steering || ['diff', 'plan'].includes(s.messages[prev].role))) prev--
   const start = prev < 0 || s.messages[prev].role === 'user'
   const end = !s.messages[i + 1] || s.messages[i + 1].role === 'user'
+  // 回复下方不再重复「从当前会话创建分支」（顶部已有整会话入口）：改为从此条回复处分叉。
   const controls = end
-    ? '<div class="controls">' + ib('copy', 'copy', '复制回复', i) + ib('fork', 'git-fork', '从当前会话创建分支') +
+    ? '<div class="controls">' + ib('copy', 'copy', '复制回复', i) +
+      (m.id && !data.busy.includes(id) ? ib('forkturn', 'git-fork', '从此处创建分支', i) : '') +
       (m.role === 'error' ? btn('modelsettings', '连接模型', 'link') : '') + '</div>'
     : ''
   if (isToolOnly(m)) {
@@ -966,7 +1197,8 @@ function fileScope() {
   return JSON.stringify([id, envIdOf(s), s?.cwd, s && sessionConfig().mode === 'full'])
 }
 function refreshFileScope() {
-  const key = fileScope()
+  // 归属键不含会话 id：同工作区会话切换时保留各自恢复的文件视图（与 stash/restore 一致）。
+  const key = fileViewScope()
   if (key === inspectedScope) return false
   inspectedScope = key
   fileItems = filePreview = null
@@ -1164,7 +1396,7 @@ const confirmOverwrite = (path) =>
     // 取消 / 关闭对话框都视为不覆盖（modal.onsubmit 成功路径会先 resolve(true)）。
     modal.addEventListener('close', () => resolve(false), { once: true })
   })
-async function uploadOne(file, dir) {
+async function uploadOne(file, dir, owner) {
   if (file.size > MAX_UPLOAD_BYTES) {
     toast('「' + file.name + '」超过 50MB 上限，已跳过')
     return false
@@ -1172,34 +1404,41 @@ async function uploadOne(file, dir) {
   const relativePath = dir ? dir.replace(/\/+$/, '') + '/' + file.name : file.name
   const data = await readBase64(file)
   try {
-    await api('upload_file', { relativePath, data })
+    await api('upload_file', { relativePath, data }, owner)
   } catch (error) {
     if (error.code !== 'EEXIST') throw error
     if (!(await confirmOverwrite(relativePath))) {
       toast('已跳过「' + file.name + '」')
       return false
     }
-    await api('upload_file', { relativePath, data, overwrite: true })
+    await api('upload_file', { relativePath, data, overwrite: true }, owner)
   }
   return true
 }
 async function uploadFiles(list) {
   const files = [...(list || [])]
   if (!files.length || !s) return
+  // 捕获发起时的会话与目录：上传期间切换会话不得把文件写进别人的工作区。
+  const owner = id
   const dir = fileItems?.directory ?? filePath ?? ''
   const scope = fileScope()
   let done = 0
   for (const file of files) {
     toast('正在上传「' + file.name + '」…', 60000)
     try {
-      if (await uploadOne(file, dir)) done++
+      if (await uploadOne(file, dir, owner)) done++
     } catch (error) {
       toast('上传「' + file.name + '」失败：' + error.message)
     }
   }
   if (done) toast('已上传 ' + done + ' 个文件')
-  // 仍停留在同一文件作用域时刷新列表；否则只失效缓存。
-  fileItems = null
+  // 只失效发起上传的会话的文件列表：中途切到别的会话时不能清掉对方正在看的列表，
+  // 否则对方「加载更多」会把第一页丢掉。已暂存的旧会话视图也一并失效。
+  if (owner === id) fileItems = null
+  else {
+    const stashed = panelViewMemory.get(owner)
+    if (stashed) panelViewMemory.set(owner, { ...stashed, fileItems: null })
+  }
   if (scope === fileScope() && panelMode === 'files' && !filePreview) await loadInspectorPanel()
 }
 function childName(child) {
@@ -1869,7 +2108,7 @@ function renderWorkspace() {
   const env = envOf(envId)
   $('#context').innerHTML =
     btn('workspacepick', icon('folder') + '<span class="ellipsis">' + esc(project(s.cwd, envId).name) + '</span>' + icon('chevron-down'), 'toolbar-btn', '', s.cwd) +
-    btn('environmentpick', icon(envIcon(env?.type)) + envDot(envId) + '<span class="ellipsis">' + esc(env?.name || '本机') + '</span>' + icon('chevron-down'), 'toolbar-btn env-btn', '', '运行环境：' + (env?.name || '本机') + ' · ' + (envConnectionNames[envStateOf(envId)] || '已连接')) +
+    btn('environmentpick', icon(envIcon(env?.type)) + '<span class="ellipsis">' + esc(env?.name || '本机') + '</span>' + envDot(envId) + icon('chevron-down'), 'toolbar-btn env-btn', '', '运行环境：' + (env?.name || '本机') + ' · ' + (envConnectionNames[envStateOf(envId)] || '已连接')) +
     (git ? btn('branchpick', icon('git-branch') + '<span class="ellipsis">' + esc((draft?.independent ? '独立 · ' : '') + branch) + '</span>' + icon('chevron-down'), 'toolbar-btn', '', branch) : '')
   localIcons($('#context'))
 }
@@ -1978,11 +2217,9 @@ function render() {
   }
   if (!draft && s.archivedAt && !showArchived) {
     const next = sidebarSorted(data.sessions.filter((x) => !x.archivedAt && !x.deletedAt))[0]
-    if (next) {
-      id = localStorage.wyrmId = next.id
-      s = next
-    } else {
-      startDraft()
+    if (next) { if (!adoptSession(next.id, { keepBrowse: true })) return }
+    else {
+      startDraft(undefined, false, null, { keepBrowse: true })
       return
     }
   }
@@ -2262,8 +2499,34 @@ function syncLog() {
 function patch({ type, sessionId, payload: p }) {
   if (type === 'providers_updated' && p?.mappingChanged?.length) {
     const lines = p.mappingChanged.map((c) => (c.id || '') + ': ' + (c.from || '?') + ' → ' + (c.to || '?')).join('\n')
-    show('模型映射已更新', '<p>以下模型的上游映射发生变化，能力已重新识别：</p><pre class="output">' + esc(lines) + '</pre>', '知道了', null)
-    fetch('/state').then((r) => r.json()).then((j) => { if (j.payload?.providers) { data.providers = j.payload.providers; data.models = j.payload.models; if (modal.open && settingsCategory === 'models') renderSettingsPanel() } })
+    // 有对话框打开时不抢占 modal（避免覆盖设置/确认框），改用长 toast 提示；
+    // 通知框的「知道了」走回调关闭（callback 为 null 时提交不会关闭对话框）。
+    if (modal.open) toast('模型映射已更新：' + lines.replace(/\n/g, '；'), 15000)
+    else show('模型映射已更新', '<p>以下模型的上游映射发生变化，能力已重新识别：</p><pre class="output">' + esc(lines) + '</pre>', '知道了', () => {})
+    const pseq = ++providersRefreshSeq, mseq = ++modelsRefreshSeq
+    fetch('/state').then((r) => r.json()).then((j) => {
+      if (pseq !== providersRefreshSeq || !j.payload?.providers) return
+      data.providers = j.payload.providers
+      if (mseq === modelsRefreshSeq) data.models = j.payload.models
+      reconcilePendingRestoreSync()
+      if (modal.open && modal.classList.contains('settings-modal') && settingsCategory === 'models') {
+        if (settingsEditingProvider === null && !providerEditingModel) renderSettingsPanel()
+        else {
+          // 正在编辑供应商：不整表单重绘，但把服务端新映射/自动能力并入草稿，
+          // 避免稍后保存供应商时用草稿里的旧 upstreamModel/来源回退刚刷新的结果。
+          const sp = (data.providers || []).find((x) => x.id === settingsEditingProvider)
+          if (sp) {
+            const editingMid = providerEditingModel
+            // 基线取编辑器最近一次渲染时的快照（而非可能已被恢复自动识别合并过的草稿）。
+            const baseline = providerModelEditorBaseline
+            mergeServerModelsIntoDraft(sp.models || [])
+            // 统一走区域重绘：列表行/提示/编辑器同步刷新，保留 details 展开与焦点；
+            // 用户正在输入时按基线只保留已改动控件，未改动的自动字段采用服务端新值。
+            renderProviderModelArea(editingMid !== null && providerModelEditorDirty ? baseline : null)
+          }
+        }
+      }
+    }).catch(() => {})
     return
   }
   const target = data?.sessions.find((x) => x.id === sessionId)
@@ -2395,10 +2658,7 @@ function patch({ type, sessionId, payload: p }) {
       if (Object.keys(p).every((key) => ['readRevision','pinnedAt','pinOrder','sectionId'].includes(key))) { sidebar(); return }
       if (target.archivedAt && !showArchived) {
         const next = sidebarSorted(data.sessions.filter((x) => !x.archivedAt && !x.deletedAt))[0]
-        if (next) {
-          id = localStorage.wyrmId = next.id
-          s = next
-        }
+        if (next && !adoptSession(next.id, { keepBrowse: true })) return
       }
       render()
     } else sidebar()
@@ -2455,11 +2715,13 @@ events.onmessage = (e) => {
     patchMail(event)
     return
   }
+  const firstSnapshot = initialSnapshot && event.type === 'snapshot'
   if (initialSnapshot && event.type === 'snapshot') {
     initialSnapshot = false
     if (localStorage.wyrmStartup === 'draft') {
       data = event.payload
       startDraft()
+      if (typeof attSyncPending === 'function') attSyncPending()
       return
     }
   }
@@ -2480,6 +2742,7 @@ events.onmessage = (e) => {
       'run_finished',
       'approvals_updated',
       'environments_updated',
+      'providers_updated',
     ].includes(event.type) &&
     !event.payload.sessions
   ) {
@@ -2490,18 +2753,28 @@ events.onmessage = (e) => {
   if (event.type === 'snapshot') terminalBuffers.clear()
   const previousId = id
   const currentChanged = event.sessionId === id
+  modelsRefreshSeq++
+  providersRefreshSeq++
+  snapshotSeq++
   data = event.payload
+  reconcilePendingRestoreSync()
+  syncProviderDraftFromSnapshot()
   notifyApprovals()
   if (activeMailbox) void updateContacts(activeMailbox)
   if (!draft && previousId && !data.sessions.some((x) => x.id === previousId && !x.deletedAt && (showArchived || !x.archivedAt))) {
     const next = sidebarSorted(data.sessions.filter((x) => !x.archivedAt && !x.deletedAt))[0]
-    void switchTo(next?.id)
+    // 正在浏览目录/搜索结果时，归档当前会话只换背后会话，不打断浏览态。
+    void switchTo(next?.id, { keepBrowse: browsing() })
   } else if (event.sessionId && !currentChanged && !browsing() &&
     ['session_created', 'session_archived', 'session_deleted', 'session_purged', 'session_restored',
       'run_started', 'run_finished', 'subagent_started', 'subagent_finished'].includes(event.type)) {
     if (!draft) s = data.sessions.find((x) => x.id === id) || s
     sidebar()
   } else render()
+  // 已从快照确认消失的永久删除会话：清理守卫条目（当前会话已在 adoptSession/startDraft 中消费）。
+  for (const pid of [...purgedSessions]) if (!data.sessions.some((x) => x.id === pid)) purgedSessions.delete(pid)
+  // 每次整包快照后重新登记待发送附件（服务重启/重连后 clientPending 为空时恢复保护）。
+  if (typeof attSyncPending === 'function') attSyncPending()
   syncLog()
 }
 events.onerror = () => {
@@ -2662,9 +2935,12 @@ async function send(text, action = 'prompt') {
     const source = id
     edit.sending = true
     try {
-      await api('edit_message', { messageId: edit.messageId, text, attachments })
+      await api('edit_message', { messageId: edit.messageId, text, attachments, keepAttachments: typeof attPendingIdsExceptLists === 'function' ? attPendingIdsExceptLists([attPending.get(source), edit.previousAttachments]) : [] })
+      const prevAtts = edit.previousAttachments
       revisions.delete(source)
       attClearSent(source)
+      // 编辑已发送：进入编辑前的未发送附件不再保留，释放其存储引用。
+      if (prevAtts?.length) attReleaseEntries(prevAtts)
       if (id !== source) {
         if (drafts.get(source) === text) drafts.set(source, edit.previous)
         return
@@ -2692,17 +2968,24 @@ async function send(text, action = 'prompt') {
       const stored = localStorage.wyrmDraft
       if (stored && JSON.parse(stored).draftId === submitted.draftId) localStorage.removeItem('wyrmDraft')
       if (draft !== submitted) return
-      if (!data.sessions.some((x) => x.id === result.id)) data = (await (await fetch('/state')).json()).payload
+      if (!data.sessions.some((x) => x.id === result.id)) await reloadState()
       if (draft !== submitted) return
-      id = result.id
-      gitCwd = ''
-      localStorage.wyrmId = id
+      // 草稿已提交为会话：清空 draft 后经统一 adoptSession 切到新会话，
+      // 面板/文件/终端缓存与 id 一起换，不再手改 id。
+      const typedNow = input.value
       draft = null
-      if (input.value === text) {
+      adoptSession(result.id)
+      drafts.delete('draft')
+      if (typeof attSyncPending === 'function') attSyncPending()
+      // 等待期间用户可能续打了新内容：adoptSession 会按新会话草稿覆盖输入框，这里恢复。
+      if (typedNow === text) {
         input.value = ''
         input.style.height = ''
+        suggest()
+      } else {
+        input.value = typedNow
+        input.oninput() // 重算高度并刷新补全
       }
-      suggest()
       render()
       input.focus()
       return
@@ -2786,6 +3069,17 @@ document.addEventListener('change', async (e) => {
   const det = e.target.closest('details.provider-block')
   if (det) providerExpanded = det.open ? det.dataset.provider : null
 })
+// 永久删除/清空回收站共用的客户端附件清理：先移除编辑态，再释放待发送与编辑前暂存。
+function releasePurgedSessionAttachments(ids) {
+  for (const sid of ids) {
+    const edit = revisions.get(sid)
+    revisions.delete(sid)
+    const pending = attPending.get(sid)
+    attPending.delete(sid)
+    if (pending) attReleaseEntries(pending)
+    if (edit?.previousAttachments?.length) attReleaseEntries(edit.previousAttachments)
+  }
+}
 document.onclick = async (e) => {
   const b = e.target.closest('[data-a]') ||
     e.target.closest('#sidebar .session-row')?.querySelector('[data-a="switch"]')
@@ -2882,14 +3176,42 @@ document.onclick = async (e) => {
       startDraft(undefined, true)
       break
     case 'restoredraft': {
-      const d = draftStash().find((x) => x.draftId === v)
+      const prevStash = draftStash()
+      const targetIndex = prevStash.findIndex((x) => x.draftId === v)
+      const d = prevStash[targetIndex]
       if (!d) return toast('草稿已不存在')
-      startDraft(undefined, true)
+      // 先把目标草稿移出暂存栈，再压入当前草稿：避免栈满 20 条时把要恢复的这条挤出并被释放附件。
+      // startDraft 若抛异常则按原位置把目标放回暂存栈，超 20 条挤出的旧草稿释放其附件。
+      localStorage.wyrmDraftStash = JSON.stringify(prevStash.filter((x) => x.draftId !== v))
+      let started = false
+      try { started = startDraft(undefined, true) } catch (error) {
+        try {
+          const restored = draftStash().filter((x) => x.draftId !== v)
+          // startDraft 若已把当前草稿压入栈首（unshift），原位置整体后移一位。
+          const shift = restored.length > prevStash.length - 1 ? 1 : 0
+          restored.splice(Math.min(targetIndex + shift, restored.length), 0, d)
+          // 超 20 条时只淘汰最旧的非目标条目，绝不把用户要恢复的目标挤出并释放。
+          const dropped = []
+          for (let i = restored.length - 1; i >= 0 && restored.length > 20; i--) {
+            if (restored[i].draftId === v) continue
+            dropped.push(restored.splice(i, 1)[0])
+          }
+          localStorage.wyrmDraftStash = JSON.stringify(restored)
+          if (dropped.length && typeof attReleaseEntries === 'function')
+            for (const x of dropped) if (x.attachments?.length) attReleaseEntries(x.attachments)
+        } catch {}
+        throw error
+      }
+      if (!started) {
+        // 当前草稿未能暂存（配额不足）：把目标放回暂存栈并中止恢复，当前草稿保持原样。
+        try { localStorage.wyrmDraftStash = JSON.stringify([d, ...draftStash().filter((x) => x.draftId !== v)].slice(0, 20)) } catch {}
+        return
+      }
       draft = { ...newDraft(), branch: '', createBranch: false, independent: false, ...d,
         preferences: { ...(d.preferences || {}) }, draftId: crypto.randomUUID() }
+      if (typeof attSanitizeDraft === 'function') attSanitizeDraft(draft.attachments)
       gitCwd = ''
       input.value = d.text
-      localStorage.wyrmDraftStash = JSON.stringify(draftStash().filter((x) => x.draftId !== v))
       saveDraft()
       render()
       input.oninput()
@@ -2965,11 +3287,18 @@ document.onclick = async (e) => {
       await loadInspectorPanel()
       break
     case 'filemore': {
+      // 防抖锁：连点「加载更多」只发一次；按名称去重，游标漂移也不重复列出。
+      if (fileMoreBusy) break
       const scope = fileScope(), targetPath = filePath
-      const result = await api('list_files', { relativePath: filePath, cursor: v })
-      if (scope !== fileScope() || targetPath !== filePath) return
-      fileItems = { ...result, items: [...(fileItems?.items || []), ...result.items] }
-      await loadInspectorPanel()
+      fileMoreBusy = true
+      try {
+        const result = await api('list_files', { relativePath: filePath, cursor: v })
+        if (scope !== fileScope() || targetPath !== filePath) break
+        const prev = fileItems?.items || []
+        const seen = new Set(prev.map((x) => x.name))
+        fileItems = { ...result, items: [...prev, ...(result.items || []).filter((x) => !seen.has(x.name))] }
+        await loadInspectorPanel()
+      } finally { fileMoreBusy = false }
       break
     }
     case 'downloadfile': {
@@ -3222,10 +3551,29 @@ document.onclick = async (e) => {
     }
     case 'clearsession':
       show('清空对话', '<p>将清空「' + esc(targetSession(v).title) + '」的消息、计划和审批记录。此操作不可撤销。</p>', '清空', async () => {
-        await api('clear_session', { id: v })
-        if (id === v && revisions.has(v)) input.value = revisions.get(v).previous
+        const clearedEdit = revisions.get(v)
+        // 前端其他位置（输入框/草稿/暂存/编辑暂存）仍持有的附件告知后端保留；编辑预填列表中
+        // 即将被前端释放的附件不作为保留项。
+        let keepAttachments = typeof attPendingIds === 'function' ? attPendingIds() : []
+        if (clearedEdit) {
+          const keepSet = new Set((clearedEdit.previousAttachments || []).map((x) => x.id).filter(Boolean))
+          // 仅当该 id 不在恢复列表、也不在其他待发送位置（草稿/暂存/其他会话）时才剔除。
+          const otherRefs = new Set(typeof attPendingIdsExceptList === 'function' ? attPendingIdsExceptList(attPending.get(v)) : [])
+          const drop = new Set((attPending.get(v) || []).map((x) => x.id).filter((id) => id && !keepSet.has(id) && !otherRefs.has(id)))
+          keepAttachments = keepAttachments.filter((id) => !drop.has(id))
+        }
+        await api('clear_session', { id: v, keepAttachments })
+        if (id === v && clearedEdit) input.value = clearedEdit.previous
         revisions.delete(v)
         drafts.delete(v)
+        // 仅编辑中清空才需要处理预填列表：恢复进入编辑前的待发送附件并释放预填列表。
+        // 非编辑态的输入框待发送附件（attPending）保留，清空对话不影响尚未发送的附件。
+        if (clearedEdit) {
+          const clearedPending = attPending.get(v)
+          if (clearedEdit.previousAttachments?.length) attPending.set(v, clearedEdit.previousAttachments)
+          else attPending.delete(v)
+          if (clearedPending) attReleaseEntries(clearedPending)
+        }
         closeMenu()
         render()
       })
@@ -3246,13 +3594,20 @@ document.onclick = async (e) => {
       break
     case 'restoretrash':
       await api('restore_session', { id: v })
-      data = (await (await fetch('/state')).json()).payload
+      await reloadState()
       if (modal.open && settingsCategory === 'data') renderSettingsPanel()
       toast('已恢复会话')
       break
     case 'emptytrash':
       show('永久清空回收站？', '<p>将永久删除回收站中的会话及独占记录。保留在外的分支将成为独立主会话。此操作无法撤销。</p>', '永久清空', async () => {
-        await api('empty_trash', { permanent: true })
+        const trashed = data.sessions.filter((x) => x.deletedAt).map((x) => x.id)
+        for (const tid of trashed) purgedSessions.add(tid)
+        const keepAttachments = typeof attPendingIdsExcluding === 'function' ? attPendingIdsExcluding(trashed) : []
+        try { await api('empty_trash', { permanent: true, keepAttachments }) } catch (error) {
+          for (const tid of trashed) purgedSessions.delete(tid)
+          throw error
+        }
+        releasePurgedSessionAttachments(trashed)
         toast('回收站已清空')
       })
       break
@@ -3267,9 +3622,16 @@ document.onclick = async (e) => {
             '<option value="promote">将分支提升为独立主会话（保留）</option>' +
             '<option value="delete">一并永久删除这些分支</option></select>'
           : ''), '永久删除', async (values) => {
-        await api('purge_session', { id: v, permanent: true, branchHandling: values.branchHandling || 'promote' })
-        drafts.delete(v)
-        revisions.delete(v)
+        // 一并删除分支时，被连带删除的分支会话也要清理待发送/编辑暂存的附件。
+        const purged = [v, ...(values.branchHandling === 'delete' ? data.sessions.filter((x) => x.id !== v && rootOf(x) === v).map((x) => x.id) : [])]
+        for (const pid of purged) purgedSessions.add(pid)
+        const keepAttachments = typeof attPendingIdsExcluding === 'function' ? attPendingIdsExcluding(purged) : []
+        try { await api('purge_session', { id: v, permanent: true, branchHandling: values.branchHandling || 'promote', keepAttachments }) } catch (error) {
+          for (const pid of purged) purgedSessions.delete(pid)
+          throw error
+        }
+        for (const pid of purged) drafts.delete(pid)
+        releasePurgedSessionAttachments(purged)
         panelMemory.delete(v)
         changeSelections.delete(v)
         panelViewMemory.delete(v)
@@ -3362,7 +3724,7 @@ document.onclick = async (e) => {
         { label: '在此工作区新建会话', icon: 'plus', action: 'newinworkspace', value: v },
         { label: '重命名显示名称', icon: 'pencil', action: 'renameworkspace', value: v },
         { label: '复制路径', icon: 'copy', action: 'copyworkspace', value: wCwd },
-        { label: '在终端面板中打开', icon: 'terminal', action: 'terminalworkspace', value: wCwd },
+        { label: '在终端面板中打开', icon: 'terminal', action: 'terminalworkspace', value: v },
         { divider: true },
         { label: '从侧栏移除', icon: 'x', action: 'removeworkspace', value: v, danger: true },
       ], b)
@@ -3390,13 +3752,18 @@ document.onclick = async (e) => {
       closeMenu()
       toast('已复制工作区路径')
       break
-    case 'terminalworkspace':
-      if (!draft && s.cwd === v) {
+    case 'terminalworkspace': {
+      // 工作区身份 = 环境 + 路径：WSL 与 SSH 中相同路径不能混用当前会话的终端。
+      const sep = v.indexOf('::')
+      const wEnv = sep > 0 ? v.slice(0, sep) : 'local'
+      const wCwd3 = sep > 0 ? v.slice(sep + 2) : v
+      if (!draft && s.cwd === wCwd3 && envIdOf(s) === wEnv) {
         panelMode = 'terminal'
         inspector()
       } else toast('请先在该工作区打开或创建一个会话')
       closeMenu()
       break
+    }
     case 'removeworkspace': {
       const sep = v.indexOf('::')
       const wEnv = sep > 0 ? v.slice(0, sep) : 'local'
@@ -3419,7 +3786,7 @@ document.onclick = async (e) => {
       break
     case 'restoresession':
       await api('archive', { id: v, value: false })
-      data = (await (await fetch('/state')).json()).payload
+      await reloadState()
       renderSettingsPanel()
       render()
       break
@@ -3520,13 +3887,18 @@ document.onclick = async (e) => {
       break
     }
     case 'moresearch': {
-      const seq = searchSeq, q = query
-      const result = await api('search_sessions', { query, cursor: searchCursor, includeArchived: showArchived })
-      if (seq !== searchSeq || q !== query || mode !== 'search') return
-      searchHits.push(...result.items)
-      searchCursor = result.nextCursor
-      $('#matches').innerHTML = directoryRows()
-      draw()
+      if (searchMoreBusy) break
+      const seq = searchSeq, q = query, cursor = searchCursor
+      searchMoreBusy = true
+      try {
+        const result = await api('search_sessions', { query: q, cursor, includeArchived: showArchived })
+        if (seq !== searchSeq || q !== query || mode !== 'search') break
+        const seen = new Set(searchHits.map((x) => x.sessionId + ':' + x.messageId))
+        searchHits.push(...(result.items || []).filter((x) => !seen.has(x.sessionId + ':' + x.messageId)))
+        searchCursor = result.nextCursor
+        $('#matches').innerHTML = directoryRows()
+        draw()
+      } finally { searchMoreBusy = false }
       break
     }
     case 'export':
@@ -3970,6 +4342,8 @@ document.onclick = async (e) => {
       captureSettingsForm()
       settingsCategory = v
       settingsEditingProvider = null
+      providerEditingModel = null
+      providerModelEditorDirty = false
       envEditing = null
       if (v === 'environments') void refreshEnvironments().then(() => {
         if (modal.open && settingsCategory === 'environments' && !envEditing) renderSettingsPanel()
@@ -3994,6 +4368,8 @@ document.onclick = async (e) => {
       break
     case 'settingsback':
       settingsEditingProvider = null
+      providerEditingModel = null
+      providerModelEditorDirty = false
       envEditing = null
       renderSettingsPanel()
       break
@@ -4020,16 +4396,19 @@ document.onclick = async (e) => {
         for (const event of ['pre_tool', 'post_tool', 'session_end']) config[event] = String(form['hook_' + event] || '').split('\n').map((x) => x.trim()).filter(Boolean)
         await api('hooks', { config: JSON.stringify(config) })
       }
-      data = (await (await fetch('/state')).json()).payload
+      await reloadState()
       delete settingsDraft[savedPage]
       if (modal.open && modal.classList.contains('settings-modal')) renderSettingsPanel()
       render()
       toast('本页设置已保存')
       break
     }
-    case 'settingsdefaultcwd':
-      openLocalFolder(data.settings?.defaultCwd || data.projects[0]?.cwd || '~', 'default')
+    case 'settingsdefaultcwd': {
+      // 设置页的「默认工作目录」明确标注应用于本机：固定在本机环境选择，不受当前远程会话影响。
+      const initial = data.settings?.defaultCwd || data.projects.find((p) => envIdOf(p) === 'local')?.cwd || '~'
+      openLocalFolder(initial, 'default', '', 'local')
       break
+    }
     case 'addprovider':
       providerDraftId = ''
       settingsEditingProvider = '__new__'
@@ -4042,7 +4421,7 @@ document.onclick = async (e) => {
     case 'deleteprovider':
       show('删除供应商', '<p>将删除该供应商及其模型配置。历史会话仍保留，但需要重新选择模型。</p>', '删除', async () => {
         await api('provider_delete', { id: v })
-        data = (await (await fetch('/state')).json()).payload
+        await reloadState()
         renderSettingsPanel()
       })
       break
@@ -4050,11 +4429,22 @@ document.onclick = async (e) => {
       const provId = b.dataset.provider
       if (provId && !settingsEditingProvider) {
         const p = (data.providers || []).find((x) => x.id === provId)
-        if (p) { settingsEditingProvider = provId; providerDraftModels = p.models.map((m) => ({ ...m })); providerEditingModel = v; renderSettingsPanel() }
+        if (p) {
+          settingsEditingProvider = provId
+          providerDraftModels = p.models.map((m) => ({ ...m }))
+          renderSettingsPanel()
+          // providerEditForm 会重置 providerEditingModel，渲染后重新打开该模型编辑器。
+          providerEditingModel = v
+          const editor = modal.querySelector('#providerModelEditor')
+          if (editor) {
+            renderProviderModelEditor(editor)
+            editor.scrollIntoView({ block: 'nearest' })
+          }
+        }
         break
       }
       providerEditingModel = v
-      modal.querySelector('#providerModelEditor').innerHTML = providerModelEditor()
+      renderProviderModelEditor(modal.querySelector('#providerModelEditor'))
       modal.querySelector('#providerModelEditor').scrollIntoView({ block: 'nearest' })
       break
     }
@@ -4073,20 +4463,114 @@ document.onclick = async (e) => {
       const pid = b.dataset.provider || settingsEditingProvider
       const mid = providerEditingModel
       if (!pid || !mid) break
-      await api('model_restore_auto', { providerId: pid, modelId: mid })
-      const p = (data.providers || []).find((x) => x.id === pid)
-      if (p) providerDraftModels = p.models.map((m) => ({ ...m }))
-      modal.querySelector('#providerModelEditor').innerHTML = providerModelEditor()
-      toast('已恢复自动识别')
+      // 用后端返回的最新供应商视图重填草稿：旧 data.providers 里的能力值已过期，
+      // 用它重填会把刚恢复的能力又显示回错误值。
+      // 按「供应商/模型」序号：同一模型的连续恢复只采纳最后一次发起的响应；不同模型互不丢弃。
+      // （本操作会触发整包快照，不能用 providersRefreshSeq，否则自身响应会被误判过期。）
+      const restoreKey = pid + '/' + mid
+      const rseq = (restoreAutoSeq.get(restoreKey) || 0) + 1
+      restoreAutoSeq.set(restoreKey, rseq)
+      pendingRestoreSync.delete(restoreKey)
+      const modelAtStart = JSON.stringify((data.providers || []).find((x) => x.id === pid)?.models?.find((m) => m.id === mid) ?? null)
+      let updated
+      try {
+        updated = await api('model_restore_auto', { providerId: pid, modelId: mid })
+      } catch (error) {
+        // 已有更新的同模型恢复请求：旧请求的失败/清理不得干扰新请求。
+        if (restoreAutoSeq.get(restoreKey) !== rseq) break
+        // 供应商/模型可能已被外部删除，或服务端已生效但响应丢失：重读权威状态并清理草稿/界面。
+        const applied = await reloadUntilApplied()
+        refreshModelControl()
+        const seqOk = restoreAutoSeq.get(restoreKey) === rseq
+        const pendingItem = { pid, mid, rseq, modelAtStart, expiresAt: Date.now() + PENDING_RESTORE_TTL_MS }
+        if (applied) {
+          // 报错时服务端未必执行了恢复：若服务端该模型状态与发起前不同（说明恢复实际已生效/被外部改动）
+          // 且序号仍最新，则以服务端为准同步；否则保留草稿里的未保存编辑，仅做外部删除清理与自动字段合并。
+          const afterJson = JSON.stringify((data.providers || []).find((x) => x.id === pid)?.models?.find((m) => m.id === mid) ?? null)
+          const serverChanged = afterJson !== modelAtStart
+          syncProviderDraftAfterExternalChange(pid, mid, { authoritative: serverChanged && seqOk })
+          // 响应丢失但服务端恢复可能仍在排队执行：服务端状态暂未变化时登记待同步，
+          // 等下一次服务端快照/映射刷新到达后再权威合并草稿（期间用户若保存详情则序号失效自动放弃）。
+          // 仅网络/响应丢失类错误（非服务端明确拒绝）才登记待同步，避免校验错误后覆盖草稿未保存字段。
+          if (!serverChanged && seqOk && !error?.http) pendingRestoreSync.set(restoreKey, pendingItem)
+        } else if (seqOk && !error?.http) {
+          // 重读也未落定（网络持续失败）：仍登记待同步，等后续成功的 reloadState/快照到达再对账。
+          pendingRestoreSync.set(restoreKey, pendingItem)
+        }
+        toast('恢复自动识别失败：' + (error.message || error))
+        break
+      }
+      const freshModel = updated?.models?.find((m) => m.id === mid)
+      // 外部更新判定：当前 data.providers 中该模型既不是发起前值（否则是自身 SSE 快照尚未到达的滞后），
+      // 也不是本次响应值（否则自身快照已到），说明期间发生了外部映射刷新/另一窗口更新/删除，视为过期。
+      const currentModel = (data.providers || []).find((x) => x.id === pid)?.models?.find((m) => m.id === mid)
+      const curJson = JSON.stringify(currentModel ?? null)
+      const freshJson = JSON.stringify(freshModel ?? null)
+      const externalChanged = curJson !== modelAtStart && curJson !== freshJson
+      const seqCurrent = restoreAutoSeq.get(restoreKey) === rseq
+      if (!seqCurrent || externalChanged) {
+        // 只有 reloadState 真正落定（applied=true，data 已是最新权威状态）才合并草稿；
+        // 被并发重载取代时重试几次，仍不落定或网络失败则不改动草稿，避免用旧 data 覆盖。
+        const applied = await reloadUntilApplied()
+        refreshModelControl()
+        // 重载完成后再确认序号仍是最新（重载期间可能有人保存模型详情/发起新恢复）：
+        // 仍最新且因外部数据变化而重读时，被恢复模型以服务端为准清除草稿旧手动覆盖；
+        // 若已被更新的同模型请求/保存取代，则保留草稿里的较新编辑。
+        if (applied) syncProviderDraftAfterExternalChange(pid, mid, { authoritative: externalChanged && seqCurrent && restoreAutoSeq.get(restoreKey) === rseq })
+        break
+      }
+      const idx = (data.providers || []).findIndex((x) => x.id === pid)
+      if (freshModel && idx >= 0) {
+        const dp = data.providers[idx]
+        dp.models = (dp.models || []).map((m) => (m.id === mid ? { ...freshModel } : m))
+      }
+      // 扁平模型列表（模型选择器用的能力字段）同步刷新，但不重绘设置面板以免关掉编辑区。
+      // 带序号：连续恢复/保存时旧响应不得覆盖较新的 data.models。
+      const seq = ++modelsRefreshSeq
+      fetch('/state').then((r) => r.json()).then((j) => {
+        if (seq !== modelsRefreshSeq || !j.payload?.models) return
+        data.models = j.payload.models
+        refreshModelControl()
+      }).catch(() => {})
+      // 等待期间关闭设置/返回列表/切换供应商：只更新 data.providers 与模型列表，不回写草稿或重绘。
+      if (modal.open && modal.classList.contains('settings-modal') && settingsCategory === 'models' && settingsEditingProvider === pid) {
+        const di = providerDraftModels.findIndex((m) => m.id === mid)
+        // 只合并被恢复的模型且仅当它仍在草稿列表（等待期间被移除的不复活）；
+        // 其他模型的草稿编辑与编辑表单输入不受影响。
+        if (freshModel && di >= 0) {
+          // 服务端视图只带 hasSamplingParams、不带 samplingParams：保留草稿里未提交的采样参数修改
+          // （hasSamplingParams 仅作界面提示保留在草稿，保存供应商载荷时剥离）。
+          const prev = providerDraftModels[di]
+          providerDraftModels[di] = { ...freshModel, ...(prev.samplingParams !== undefined ? { samplingParams: prev.samplingParams } : {}) }
+        }
+        // 统一走区域重绘：行标签/提示同步刷新并保留 details/焦点；用户有未保存输入时
+        // 按编辑器最近渲染基线只保留已改动控件，其余自动字段采用恢复后的新值。
+        renderProviderModelArea(providerModelEditorDirty ? providerModelEditorBaseline : null)
+        toast('已恢复自动识别')
+      } else if (modal.open && modal.classList.contains('settings-modal') && settingsCategory === 'models' && settingsEditingProvider === null && !envEditing) {
+        // 等待期间已返回供应商列表：重绘列表以显示恢复后的能力与来源标记。
+        renderSettingsPanel()
+        toast('已恢复自动识别')
+      }
       break
     }
     case 'cancelmodel':
+      // 取消编辑不使在途恢复失效：服务端恢复已生效，响应到达后仍会合并草稿与 data.providers；
+      // 编辑器重绘由 providerModelEditorDirty 守卫，不会清掉之后重新打开的新输入。
       providerEditingModel = null
+      providerModelEditorDirty = false
       modal.querySelector('#providerModelEditor').innerHTML = ''
+      // 行列表按草稿重绘，带回编辑期间合并进来的恢复结果。
+      renderProviderModelArea()
       break
     case 'savemodel': {
       const model = providerDraftModels.find((m) => m.id === providerEditingModel)
       if (!model) return
+      // 用户刚保存的模型详情优先于在途的恢复自动识别响应（否则响应会用旧恢复值覆盖刚保存的草稿）。
+      if (settingsEditingProvider && providerEditingModel) {
+        const rk = settingsEditingProvider + '/' + providerEditingModel
+        restoreAutoSeq.set(rk, (restoreAutoSeq.get(rk) || 0) + 1)
+      }
       const before = { ...model }
       const input = []
       if (modal.querySelector('[name=modelInputText]').checked) input.push('text')
@@ -4106,19 +4590,20 @@ document.onclick = async (e) => {
       }
       Object.assign(model, {
         name: modal.querySelector('[name=modelName]').value.trim(),
-        contextWindow: Number(modal.querySelector('[name=modelContext]').value) || undefined,
-        maxTokens: Number(modal.querySelector('[name=modelMaxOutput]').value) || undefined,
+        // 清空数值字段用 null 而非 undefined：undefined 会被 JSON 丢弃导致后端保留旧值。
+        contextWindow: Number(modal.querySelector('[name=modelContext]').value) || null,
+        maxTokens: Number(modal.querySelector('[name=modelMaxOutput]').value) || null,
         reasoning: modal.querySelector('[name=modelReasoning]').checked,
         input: input.length ? input : ['text'],
         thinkingLevelMap: effortCustomized ? effortMap : undefined,
         ...(sampling ? { samplingParams: sampling } : {}),
       })
       // 仅把用户实际改动的能力字段标记为手动覆盖，其余仍自动刷新。
-      const capFields = ['name', 'contextWindow', 'maxTokens', 'reasoning', 'input', 'thinkingLevelMap']
-      const changedFields = capFields.filter((f) => JSON.stringify(model[f]) !== JSON.stringify(before[f]))
+      const changedFields = MODEL_CAP_FIELDS.filter((f) => JSON.stringify(model[f]) !== JSON.stringify(before[f]))
       model.manualFields = [...new Set([...(model.manualFields || []), ...changedFields])]
       providerEditingModel = null
-      modal.querySelector('#providerModelArea').innerHTML = providerModelRows()
+      providerModelEditorDirty = false
+      renderProviderModelArea()
       toast('模型详情已更新，保存供应商后生效')
       break
     }
@@ -4132,7 +4617,7 @@ document.onclick = async (e) => {
     case 'removemodel':
       providerDraftModels = providerDraftModels.filter((m) => m.id !== v)
       if (providerEditingModel === v) providerEditingModel = null
-      modal.querySelector('#providerModelArea').innerHTML = providerModelRows()
+      renderProviderModelArea()
       break
     case 'addmanualmodel': {
       const input = modal.querySelector('[name=manualModel]')
@@ -4141,7 +4626,7 @@ document.onclick = async (e) => {
       if (!providerDraftModels.some((m) => m.id === id)) providerDraftModels.push({ id })
       providerModelQuery = ''
       input.value = ''
-      modal.querySelector('#providerModelArea').innerHTML = providerModelRows()
+      renderProviderModelArea()
       break
     }
     case 'saveprovider': {
@@ -4151,21 +4636,78 @@ document.onclick = async (e) => {
       }
       const form = Object.fromEntries(new FormData(modal.querySelector('form')))
       const id = form.providerId || ('wyrm-' + Date.now())
-      await api('provider_save', {
-        id,
-        create: settingsEditingProvider === '__new__',
-        name: form.providerName || id,
-        baseUrl: form.providerUrl,
-        api: form.providerApi,
-        key: form.providerKey,
-        clearKey: providerClearKey,
-        headers: form.providerHeaders || undefined,
-        models: providerDraftModels.map((m) => ({ ...m, selected: undefined })),
-      })
-      data = (await (await fetch('/state')).json()).payload
-      settingsEditingProvider = null
-      renderSettingsPanel()
-      toast('供应商已保存')
+      const editingId = settingsEditingProvider
+      const draftSnapshot = JSON.stringify(providerDraftModels)
+      // 保存请求发出前就让在途的恢复自动识别响应失效：否则响应可能在保存等待期内合并草稿/弹提示，
+      // 但保存载荷是恢复前快照，随后服务端旧能力会覆盖恢复结果。
+      const bumped = providerDraftModels.map((m) => [id + '/' + m.id, restoreAutoSeq.get(id + '/' + m.id) || 0])
+      for (const [k, prev] of bumped) restoreAutoSeq.set(k, prev + 1)
+      try {
+        await api('provider_save', {
+          id,
+          create: settingsEditingProvider === '__new__',
+          name: form.providerName || id,
+          baseUrl: form.providerUrl,
+          api: form.providerApi,
+          key: form.providerKey,
+          clearKey: providerClearKey,
+          headers: form.providerHeaders || undefined,
+          models: providerDraftModels.map(({ _gatewayFilled, hasSamplingParams, ...m }) => ({ ...m, selected: undefined })),
+        })
+      } catch (error) {
+        // 保存失败：回滚序号并以服务端为准回读该供应商模型（含保存期间已完成的恢复），
+        // 避免陈旧草稿在下一次保存时覆盖服务端已恢复的能力。
+        for (const [k, prev] of bumped) if (restoreAutoSeq.get(k) === prev + 1) restoreAutoSeq.set(k, prev)
+        try {
+          // 遵守 reloadState 的序号保护：只有真正落定（applied=true，data 已是最新权威状态）才合并草稿；
+          // 被较新的重载/快照取代时重试几次，仍不落定则不改动草稿，避免用旧 payload 覆盖新映射。
+          const applied = await reloadUntilApplied()
+          if (applied && settingsEditingProvider === id) {
+            const sp = (data.providers || []).find((x) => x.id === id)
+            if (sp) {
+              // 保留用户未保存的表单/草稿输入：只把服务端最新「自动识别字段」并入草稿，
+              // 用户手动改过的字段（manualFields）与手动新增/移除的模型保持不动，
+              // 避免保存失败后陈旧草稿在下一次重试时覆盖服务端已恢复的能力。
+              mergeServerModelsIntoDraft(sp.models || [])
+              renderProviderModelArea()
+            }
+          } else if (applied && settingsEditingProvider === null && modal.open && modal.classList.contains('settings-modal') && settingsCategory === 'models' && !envEditing) {
+            // 保存等待期间用户已返回供应商列表：重绘列表以展示服务端最新状态。
+            // （新建供应商 '__new__' 或切到其他供应商时不重绘，避免清掉未保存的表单/草稿。）
+            renderSettingsPanel()
+          }
+        } catch {}
+        throw error
+      }
+      await reloadState()
+      // 仅在用户仍停留在本次保存的上下文（同一供应商表单，或已回到供应商列表）时更新界面；
+      // 保存等待期间切去编辑另一供应商时不覆盖其草稿；modal 不是设置面板（确认框等）时不覆盖。
+      let savedWithPendingEdits = false
+      if (settingsEditingProvider === editingId) {
+        const draftChanged = JSON.stringify(providerDraftModels) !== draftSnapshot
+        if (providerEditingModel !== null || draftChanged) {
+          // 保存等待期间用户打开了模型编辑器或修改了模型草稿：保留输入与编辑态，
+          // 仅把服务端新状态并入草稿；新建供应商已落库，编辑上下文切到真实 id。
+          if (settingsEditingProvider === '__new__') {
+            settingsEditingProvider = id
+            providerDraftId = ''
+          }
+          const sp = (data.providers || []).find((x) => x.id === id)
+          if (sp) {
+            mergeServerModelsIntoDraft(sp.models || [])
+            renderProviderModelArea(providerModelEditorDirty ? providerModelEditorBaseline : null)
+          }
+          savedWithPendingEdits = true
+        } else {
+          settingsEditingProvider = null
+          providerModelEditorDirty = false
+          providerModelEditorBaseline = null
+          if (modal.open && modal.classList.contains('settings-modal')) renderSettingsPanel()
+        }
+      } else if (settingsEditingProvider === null && modal.open && modal.classList.contains('settings-modal') && settingsCategory === 'models' && !envEditing) {
+        renderSettingsPanel()
+      }
+      toast(savedWithPendingEdits ? '供应商已保存；保存期间的模型改动尚未提交，请再次保存供应商' : '供应商已保存')
       break
     }
     case 'fetchprovider': {
@@ -4186,21 +4728,41 @@ document.onclick = async (e) => {
       const known = new Map(providerDraftModels.map((m) => [m.id, m]))
       // Discovery now returns capability objects; auto-fill missing fields while
       // preserving any user-set values (user override > upstream > library).
+      // 从网关补入/填充的字段标记 capabilitySources='gateway'（否则保存时会被当成 legacy 冻结）。
       for (const d of list) {
         const id = typeof d === 'string' ? d : d.id
         const meta = typeof d === 'object' && d ? d : {}
+        const fields = {}
+        for (const f of [...MODEL_CAP_FIELDS, 'provider', 'upstreamModel']) if (meta[f] != null) fields[f] = meta[f]
+        if (fields.contextWindow == null && meta.supports1m) fields.contextWindow = 1000000
         const ex = known.get(id)
-        if (!ex) { const m = { id }; for (const f of ['name', 'contextWindow', 'maxTokens', 'reasoning', 'input', 'provider', 'upstreamModel']) if (meta[f] != null) m[f] = meta[f]; m.capabilitySources = {}; for (const f of ['name', 'contextWindow', 'maxTokens', 'reasoning', 'input']) if (meta[f] != null) m.capabilitySources[f] = 'gateway'; providerDraftModels.push(m); known.set(id, m) }
-        else for (const f of ['name', 'contextWindow', 'maxTokens', 'reasoning', 'input']) if (ex[f] == null && meta[f] != null) ex[f] = meta[f]
+        if (!ex) {
+          const m = { id, ...fields, capabilitySources: {}, _gatewayFilled: [] }
+          for (const f of MODEL_CAP_FIELDS) if (fields[f] != null) { m.capabilitySources[f] = 'gateway'; m._gatewayFilled.push(f) }
+          providerDraftModels.push(m)
+          known.set(id, m)
+        } else {
+          ex.capabilitySources ??= {}
+          ex._gatewayFilled ??= []
+          for (const f of MODEL_CAP_FIELDS) {
+            if (ex[f] == null && fields[f] != null) {
+              ex[f] = fields[f]
+              ex.capabilitySources[f] = 'gateway'
+              if (!ex._gatewayFilled.includes(f)) ex._gatewayFilled.push(f)
+            }
+          }
+          if (fields.provider != null) ex.provider = fields.provider
+          if (fields.upstreamModel != null) ex.upstreamModel = fields.upstreamModel
+        }
       }
-      modal.querySelector('#providerModelArea').innerHTML = providerModelRows()
+      renderProviderModelArea()
       toast('获取到 ' + list.length + ' 个模型，能力已自动填充')
       break
     }
     case 'refreshcaps': {
       toast('正在从上游刷新模型能力…')
       await api('provider_refresh_capabilities', { id: v })
-      data = (await (await fetch('/state')).json()).payload
+      await reloadState()
       renderSettingsPanel()
       render()
       toast('模型能力已按上游声明更新')
@@ -4226,7 +4788,7 @@ document.onclick = async (e) => {
     case 'savesearch':
       await api('search_settings', searchFormDraft())
       searchKeyClear = { search: false, fetch: false }
-      data = (await (await fetch('/state')).json()).payload
+      await reloadState()
       renderSettingsPanel()
       toast('搜索设置已保存')
       break
@@ -4393,7 +4955,7 @@ document.onclick = async (e) => {
         { label: '分析项目', icon: 'folder-search', action: 'insert', value: '/scan' },
         { divider: true },
         { label: '快捷命令', icon: 'square-slash', action: 'commands' },
-        ...(draftStash().length ? [{ divider: true }, { label: '恢复未发送草稿', icon: 'history', children: draftStash().map((d) => ({ label: d.text.replace(/\s+/g, ' ').slice(0, 40), detail: new Date(d.createdAt).toLocaleDateString(), action: 'restoredraft', value: d.draftId })) }] : []),
+        ...(draftStash().length ? [{ divider: true }, { label: '恢复未发送草稿', icon: 'history', children: draftStash().map((d) => ({ label: (d.text?.trim() ? d.text : '（仅附件）').replace(/\s+/g, ' ').slice(0, 40), detail: new Date(d.createdAt).toLocaleDateString(), action: 'restoredraft', value: d.draftId })) }] : []),
       ], b)
       break
     case 'commands':
@@ -4460,6 +5022,13 @@ document.onclick = async (e) => {
       break
     case 'run': {
       const w = current()
+      // 新版 Flow 与旧版工作流共用同一目录：按类型路由执行器（与后端 isFlowWorkflow 同一判别）。
+      // Flow 进画布执行器（带环境选择与审批交互），旧版走原执行器；用户无需感知两套执行器。
+      if (w && (w.schema === 'wyrm-flow-v1' || (Array.isArray(w.nodes) && w.nodes.some((n) => n && (Object.hasOwn(n, 'params') || n.body || n.branches))))) {
+        closeMenu()
+        await openFlowCanvas(w.id, { run: true })
+        break
+      }
       const inputs = Array.isArray(w.inputs) ? w.inputs : []
       show(
         '运行 ' + w.name,

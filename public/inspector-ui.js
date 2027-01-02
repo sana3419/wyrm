@@ -21,13 +21,18 @@ function restorePanelScroll() {
   if (box && top) box.scrollTop = top
 }
 // 文件页浏览位置随会话保存（panelMemory 同款语义）；scope 变化即失效。
+// 文件视图归属按「环境+目录+权限模式」判定（不含会话 id）：同一工作区的不同会话
+// 各自恢复自己的浏览位置；换环境/换目录则不复用。
+function fileViewScope() {
+  return JSON.stringify([envIdOf(s), s?.cwd, s && sessionConfig().mode === 'full'])
+}
 function stashFileView(owner) {
   if (!owner || owner === 'draft') return
-  panelViewMemory.set(owner, { filePath, filePreview, fileItems, scope: fileScope() })
+  panelViewMemory.set(owner, { filePath, filePreview, fileItems, scope: fileViewScope() })
 }
 function restoreFileView(owner) {
   const view = panelViewMemory.get(owner)
-  const usable = view && view.scope === fileScope()
+  const usable = view && view.scope === fileViewScope()
   filePath = usable ? view.filePath : ''
   filePreview = usable ? view.filePreview : null
   fileItems = usable ? view.fileItems : null
@@ -45,9 +50,10 @@ function inspectorNav() {
 }
 
 // ── 概览 ──────────────────────────────────────────────────────────────────
-// 分区顺序固定：运行状态（含权限）→ 计划 → 环境与连接器 → Agent → 产物 → 变更。
+// 分区顺序固定：运行状态（含权限选择）→ 环境与连接器 → 计划 → Agent → 产物 → 变更。
+// 空状态尽量隐藏说明段落：无产物/无子代理/非 Git 仓库不再占据右栏滚动空间。
 function overviewPanel() {
-  return insRunGroup() + insPlanGroup() + insEnvironmentGroup() +
+  return insRunGroup() + insEnvironmentGroup() + insPlanGroup() +
     insAgentGroup() + insArtifactGroup() + insChangesGroup()
 }
 
@@ -66,26 +72,20 @@ function insPermissionState() {
   return { effective, scope }
 }
 const permissionGlyph = (mode) => ({ ask: 'shield-check', read: 'eye', plan: 'list-checks', full: 'shield-off' }[mode] || 'shield-check')
-function insPermissionPicker(effective) {
+function insPermissionPicker(effective, scope) {
+  // 固定解释移入悬停提示：行内只保留模式名，范围（工作区/Host · 环境）也并入提示。
+  const desc = permissionDescriptions[effective.mode] || ''
   return btn('permissionpick', esc(permissionNames[effective.mode] || '询问') + icon('chevron-down'),
-    'permission-picker' + (effective.mode === 'full' ? ' full-access' : ''), '', '切换当前会话的权限模式')
+    'permission-picker' + (effective.mode === 'full' ? ' full-access' : ''), '',
+    desc + '（范围：' + scope + '；点击切换）')
 }
 // 草稿态（尚无运行记录）单独展示权限；会话概览中权限并入运行状态分区。
 function insPermissionGroup() {
   const { effective, scope } = insPermissionState()
   return '<section class="ins-group ins-permission"><header class="ins-head">' +
     icon(permissionGlyph(effective.mode)) +
-    '<h3>权限</h3><span class="grow"></span>' + insPermissionPicker(effective) +
-    '</header><p class="ins-note">' + esc(permissionDescriptions[effective.mode] || '') +
-    ' <span class="ins-scope">' + esc(scope) + '</span></p></section>'
-}
-function insPermissionRow() {
-  const { effective, scope } = insPermissionState()
-  return '<div class="ins-perm"><div class="ins-row ins-line ins-perm-row">' +
-    icon(permissionGlyph(effective.mode)) +
-    '<span class="grow ellipsis">权限</span>' + insPermissionPicker(effective) +
-    '</div><p class="ins-note">' + esc(permissionDescriptions[effective.mode] || '') +
-    ' <span class="ins-scope">' + esc(scope) + '</span></p></div>'
+    '<h3>权限</h3><span class="grow"></span>' + insPermissionPicker(effective, scope) +
+    '</header></section>'
 }
 
 // 运行状态：置顶显示实时阶段。工具审批在消息输入区（allow/deny），计划审批在检查器计划区（approveplan/rejectplan）。
@@ -112,17 +112,16 @@ function insRunGroup() {
   else if (state.key === 'plan')
     extra = '<div class="ins-notice warn">' + icon('shield-alert') +
       '<div class="grow"><b>等待计划批准</b><p>请在下方「执行计划」区批准或拒绝；工具级审批仍在消息输入区确认。</p></div></div>'
-  else if (state.key === 'failed')
-    extra = '<div class="ins-notice warn">' + icon('circle-alert') +
-      '<div class="grow"><b>上次运行失败</b><p>可在对话中查看错误信息后重新发送。</p></div></div>'
-  else if (state.key === 'idle')
-    extra = '<p class="ins-note">' + ((s.messages || []).length ? '当前没有运行中的任务，可继续发送消息。' : '发送消息后开始运行。') + '</p>'
-  return insGroup('运行状态', 'activity',
-    '<div class="ins-row ins-run-state ' + state.key + '">' +
-    '<span class="env-dot ' + dot + '" aria-hidden="true"></span>' +
+  // 空闲不再附加说明段落；失败合并为单个可展开状态行，避免重复展示。
+  const permission = insPermissionState()
+  const rowInner = '<span class="env-dot ' + dot + '" aria-hidden="true"></span>' +
     '<b class="grow ellipsis">' + esc(state.label) + '</b>' +
-    (dur ? '<small>' + esc(dur) + '</small>' : '') + '</div>' +
-    extra + insPermissionRow(), actions)
+    (dur ? '<small>' + esc(dur) + '</small>' : '') + insPermissionPicker(permission.effective, permission.scope)
+  const row = state.key === 'failed'
+    ? '<details class="ins-run-details"><summary class="ins-row ins-run-state failed">' + rowInner + '</summary>' +
+      '<p class="ins-note">可在对话中查看错误信息后重新发送。</p></details>'
+    : '<div class="ins-row ins-run-state ' + state.key + '">' + rowInner + '</div>'
+  return insGroup('运行状态', 'activity', row + extra, actions)
 }
 
 // 环境与连接器：运行环境行 + 离线/失败通知 + 当前会话可用连接器（MCP 状态、内置 WebSearch/Fetch）。
@@ -134,7 +133,7 @@ function insEnvironmentGroup() {
   const busyConn = envBusy(envId)
   const envRow = '<div class="ins-row ins-connector">' + icon(envIcon(env?.type || (envId === 'local' ? 'local' : undefined))) +
     '<span class="grow ellipsis" title="' + esc(envName(envId)) + '">' + esc(envName(envId)) + '</span>' +
-    '<small>' + esc(envId === 'local' ? '本机' : (envConnectionNames[state] || state)) + '</small>' +
+    (envId === 'local' ? '' : '<small>' + esc(envConnectionNames[state] || state) + '</small>') +
     envDot(envId) +
     ib('envmanage', 'settings-2', '管理运行环境', '', 'tiny ins-hover') + '</div>'
   const envNotice = envId === 'local' || state === 'connected' ? '' :
@@ -179,7 +178,7 @@ function insEnvironmentGroup() {
     }).join('')
     connectors = (servers.length
       ? '<p class="ins-subhead">MCP 服务器 · ' + servers.length + '</p>' + mcpRows
-      : '<p class="ins-empty">' + icon('plug-zap') + '未启用 MCP 服务器</p>') +
+      : '') +
       '<p class="ins-subhead">内置工具</p>' +
       builtin('联网搜索', 'globe', 'search', search) +
       builtin('网页抓取', 'link-2', 'fetch', fetch)
@@ -257,7 +256,7 @@ function insAgentGroup() {
   const head = (running ? '<span class="ins-count">' + running + ' 运行中</span>' : '') +
     (s.parent ? '' : ib('review', 'plus', '启动子代理'))
   if (!children.length && !branches.length)
-    return insGroup('Agent', 'bot', '<p class="ins-empty">' + icon('bot') + '暂无子代理或分支' + (s.parent ? '' : btn('review', icon('plus') + '启动', 'ins-link')) + '</p>')
+    return insGroup('Agent', 'bot', '', s.parent ? '' : ib('review', 'plus', '启动子代理'))
   const branchRows = branches.map((x) => {
     const status = data.busy.includes(x.id) ? 'running' : (x.task?.status && x.task.status !== 'running' ? x.task.status : x.failed ? 'failed' : x.stopped ? 'cancelled' : (x.messages?.length ? (x.parent ? 'created' : 'completed') : 'created'))
     const dur = insDuration(x)
@@ -296,10 +295,7 @@ function overviewArtifacts() {
 }
 function insArtifactGroup() {
   const arts = overviewArtifacts()
-  if (!arts.length)
-    return insGroup('产物', 'file-text',
-      '<p class="ins-empty">' + icon('file-text') + '暂无产物 · Agent 生成的报告、图片与文件会出现在这里。</p>',
-      ib('artifacts', 'arrow-up-right', '打开产物页'))
+  if (!arts.length) return ''
   const recent = arts.slice(-3).reverse()
   return insGroup('产物', 'file-text',
     recent.map(({ a, key }) => {
@@ -396,8 +392,14 @@ async function loadOverviewSummary(key) {
   } catch (e) {
     if (owner !== id || overviewSummaryKey !== key || overviewSummaryOwner !== owner) return
     overviewSummary = null
-    overviewSummaryState = 'error'
-    overviewSummaryError = e?.message || '读取失败'
+    // 非 Git 仓库属于正常状态：隐藏变更摘要，不当作读取错误展示。
+    if (/不在 Git 仓库/.test(e?.message || '')) {
+      overviewSummaryState = 'ready'
+      overviewSummaryError = ''
+    } else {
+      overviewSummaryState = 'error'
+      overviewSummaryError = e?.message || '读取失败'
+    }
   }
   refreshChangesSlot()
 }

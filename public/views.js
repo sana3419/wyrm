@@ -240,18 +240,18 @@ function topology(nodes, edges, selected) {
   for (const n of nodes) rows[levels.get(n.id)].push(n)
   const columns = Math.max(...rows.map((row) => row.length))
   const wide = columns === 1,
-    card = wide ? 178 : 104,
+    card = wide ? 172 : 104,
     pitch = card + 12,
-    height = 46
+    height = 34
   const span = edges.some((e) => levels.get(e.to) - levels.get(e.from) > 1)
   const width = Math.max(232, columns * pitch) + (span ? 18 : 0),
-    total = rows.length * 78 - 8
+    total = rows.length * 56 - 4
   const points = new Map()
   rows.forEach((row, y) =>
     row.forEach((n, x) =>
       points.set(n.id, {
         x: (width - (span ? 18 : 0)) / 2 + (x - (row.length - 1) / 2) * pitch,
-        y: 12 + y * 78,
+        y: 10 + y * 56,
         status: n.status || 'pending',
       }),
     ),
@@ -262,16 +262,17 @@ function topology(nodes, edges, selected) {
         b = points.get(to)
       const start = a.y + height,
         end = b.y - 4
+      const bend = Math.min(18, Math.max(6, (end - start) / 2))
       const route =
         end - start > 40
           ? 'V' + (start + 12) + 'H' + (width - 9) + 'V' + (end - 11) + 'H' + b.x + 'V' + end
-          : 'C' + a.x + ' ' + (start + 18) + ' ' + b.x + ' ' + (end - 18) + ' ' + b.x + ' ' + end
+          : 'C' + a.x + ' ' + (start + bend) + ' ' + b.x + ' ' + (end - bend) + ' ' + b.x + ' ' + end
       const color =
         a.status === 'completed'
-          ? '#20a47a'
+          ? 'var(--ok)'
           : a.status === 'failed' || a.status === 'cancelled'
             ? '#d64545'
-            : '#adb4c6'
+            : 'var(--sub)'
       return (
         '<path d="M' +
         a.x +
@@ -294,13 +295,15 @@ function topology(nodes, edges, selected) {
     .map((n) => {
       const { x, y, status } = points.get(n.id)
       const title = n.title || n.id
+      // 类型图标常驻左侧，状态用右侧色点表达（Baton 式信息骨架的目录缩略版）。
+      const kindMeta = window.wyrmFlowKinds?.[n.kind] || null
       return (
         '<button type="button" data-a="node" data-v="' +
         esc(n.id) +
         '" aria-pressed="' +
         (selected === n.id) +
         '" title="' +
-        esc(title + ' · ' + (label[status] || status)) +
+        esc(title + ' · ' + (kindMeta?.label || n.kind || '节点') + ' · ' + (label[status] || status)) +
         '" class="dag-node ' +
         esc(status) +
         '" style="left:' +
@@ -312,10 +315,12 @@ function topology(nodes, edges, selected) {
         'px;height:' +
         height +
         'px">' +
-        icon(status === 'completed' ? 'circle-check' : symbol[status] || 'box') +
+        icon(kindMeta?.icon || 'box') +
         '<span class="ellipsis">' +
         esc(title) +
-        '</span></button>'
+        '</span><b class="dag-dot ' +
+        esc(status) +
+        '"></b></button>'
       )
     })
     .join('')
