@@ -13,3 +13,5 @@ bridge/bin/
 bridge/wyrm-bridge
 *.tsbuildinfo
 .claude/worktrees/
+
+public/wyrm-version.js

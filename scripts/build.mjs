@@ -26,10 +26,13 @@ try {
   fs.accessSync(path.join(stage, 'coding-agent/core/workbench/http.mjs'))
   // Build identity for the workbench snapshot: the frontend compares this with
   // its own version and warns once when the running server is an older build.
+  const version = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).version
   fs.writeFileSync(
     path.join(stage, 'coding-agent/build-info.json'),
-    JSON.stringify({ version: JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).version, builtAt: Date.now() }, null, 2),
+    JSON.stringify({ version, builtAt: Date.now() }, null, 2),
   )
+  // 前端同样由构建注入版本，避免发布版本升级后写死常量造成前后端误报。
+  fs.writeFileSync(path.join(root, 'public', 'wyrm-version.js'), 'window.WYRM_APP_VERSION = ' + JSON.stringify(version) + '\n')
   await import('./brand.mjs')
 
   for (const pkg of packages) {

@@ -136,7 +136,7 @@ function toast(t, duration = 3800) {
 window.addEventListener('unhandledrejection', (e) => toast(e.reason.message || e.reason))
 // The frontend is served straight from public/, the backend from dist/. Warn
 // once when the running server is an older build missing actions we rely on.
-const FRONTEND_VERSION = '0.6.2'
+const FRONTEND_VERSION = window.WYRM_APP_VERSION || ''
 const REQUIRED_ACTIONS = [
   'context_usage', 'context_policy', 'create_and_run', 'mcp_delete', 'research_tools',
   'start_child', 'edit_message', 'fork_at', 'rewind', 'rewind_preview', 'clear_session', 'plan',
@@ -161,9 +161,9 @@ function checkServerCompat(payload) {
   const missing = Array.isArray(payload.actions)
     ? REQUIRED_ACTIONS.filter((a) => !payload.actions.includes(a))
     : ['（服务未提供能力清单）']
-  if (missing.length || [payload.version, payload.build?.version].some((v) => v && v !== FRONTEND_VERSION)) {
+  if (missing.length || (FRONTEND_VERSION && [payload.version, payload.build?.version].some((v) => v && v !== FRONTEND_VERSION))) {
     compatWarned = true
-    toast('界面与后台服务版本不一致' + (missing.length ? '，缺少 ' + missing.join('、') : '（后台为旧构建）') +
+    toast('界面与后台服务版本不一致' + (missing.length ? '，缺少 ' + missing.join('、') : '（版本信息不一致）') +
       '。请在仓库执行 npm run build 并重启 Wyrm，否则部分按钮不可用。', 15000)
   }
 }

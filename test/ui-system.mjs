@@ -5,6 +5,8 @@ const settings = fs.readFileSync(new URL('../public/settings-ui.js', import.meta
 const inspector = fs.readFileSync(new URL('../public/inspector-ui.js', import.meta.url), 'utf8')
 const flow = fs.readFileSync(new URL('../public/flow-ui.js', import.meta.url), 'utf8')
 const index = fs.readFileSync(new URL('../public/index.html', import.meta.url), 'utf8')
+const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+const versionFile = fs.existsSync(new URL('../public/wyrm-version.js', import.meta.url)) ? fs.readFileSync(new URL('../public/wyrm-version.js', import.meta.url), 'utf8') : ''
 const registry = fs.readFileSync(new URL('../public/action-registry.js', import.meta.url), 'utf8')
 let pass = 0, fail = 0
 const ok = (name, condition) => { if (condition) { pass++; console.log('  ✓', name) } else { fail++; console.log('  ✗', name) } }
@@ -28,5 +30,7 @@ ok('Flow 恢复命名明确', flow.includes('版本恢复') && flow.includes('�
 ok('动作注册表已接入公共入口', index.includes('/action-registry.js') && registry.includes('UIActionRegistry') && app.includes('UIActionRegistry?.register'))
 ok('Flow 内联样式已迁移公共层', !flow.includes('function injectStyle') && css.includes('Flow canvas styles migrated'))
 ok('废弃连接器与文件夹动作已清理', !app.includes("case 'connectordetail'") && !app.includes("case 'changecwd'") && !app.includes("case 'addcwd'"))
+ok('前端版本由构建生成并加载', app.includes('window.WYRM_APP_VERSION') && index.includes('/wyrm-version.js'))
+ok('前端版本文件与 package 一致', versionFile.includes(JSON.stringify(pkg.version)))
 console.log(`\n结果: ${pass} 通过 / ${fail} 失败`)
 process.exit(fail ? 1 : 0)
