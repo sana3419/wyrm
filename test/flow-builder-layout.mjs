@@ -55,3 +55,20 @@ test('Flow minimap renders nodes and viewport and supports navigation', () => {
   assert.match(flow, /minimap\?\.addEventListener\('pointerdown'/)
   assert.match(css, /\.fx-minimap/)
 })
+
+test('Flow properties expose input, config, output and test tabs', () => {
+  assert.match(flow, /function inputHtml/)
+  assert.match(flow, /function outputHtml/)
+  assert.match(flow, /function testHtml/)
+  assert.match(flow, /function configHtml/)
+  assert.match(flow, /fc-prop-tab/)
+  assert.match(css, /\.fx-proptabs/)
+})
+
+test('Flow run drawer summarizes status, duration, executions and artifacts', () => {
+  assert.match(flow, /function runSummaryHtml/)
+  assert.match(flow, /fx-runsummary/)
+  assert.match(flow, /重跑/)
+  assert.match(flow, /查看产物/)
+  assert.match(css, /\.fx-runsummary/)
+})

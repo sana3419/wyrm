@@ -80,7 +80,7 @@
   let view = { x: 60, y: 60, z: 1 }
   let undoStack = [], redoStack = []
   let errs = [], runInfo = null, runError = '', runErrNode = '', running = false
-  let logs = [], activeTab = 'rec', bottomOpen = false
+  let logs = [], activeTab = 'rec', bottomOpen = false, propsTab = 'config'
   let pluginCaps = [], flowIds = []
   let humanReq = null, humanBusy = false, es = null
   const approvalQueue = new FlowApprovalQueue()
@@ -648,6 +648,40 @@
     }
     return html
   }
+  function inputHtml(n) {
+    const incoming = wf.edges.filter((e) => e.to === n.id)
+    const cards = incoming.map((e) => {
+      const source = nodeById(e.from)
+      if (!source) return ''
+      const out = runInfo?.scope?.nodes?.[source.id]?.outputs
+      return `<div class="fx-propcard"><b>${esc(source.title || metaOf(source.kind).label)}</b><code>${esc(source.id)}</code><pre class="fx-pre">${esc(out ? cut(pretty(out), 2000) : '运行后显示上游输出')}</pre></div>`
+    }).join('')
+    return `<p class="hint">上游输入与引用</p>${cards || '<p class="hint">暂无上游节点。</p>'}<p class="hint">使用 <code>{{nodes.节点ID.outputs.字段}}</code> 引用上游输出。</p>`
+  }
+  function outputHtml(n) {
+    const out = runInfo?.scope?.nodes?.[n.id]?.outputs
+    return `<p class="hint">节点输出</p><pre class="fx-pre">${esc(out ? cut(pretty(out), 8000) : '尚未运行；运行后在此查看输出。')}</pre>`
+  }
+  function testHtml(n) {
+    const debug = runInfo?.debugId === n.id ? runInfo : null
+    return `<p class="hint">使用当前参数单跑此节点，不执行下游。</p><button type="button" class="primary fx-wide" data-a="fc-node-run" data-v="${esc(n.id)}">${icon('play')}单跑此节点</button>${debug ? `<p class="hint">最近调试 · ${debug.ms} ms</p><pre class="fx-pre">${esc(cut(pretty(debug.outputs), 8000))}</pre>` : ''}`
+  }
+  function configHtml(n, m) {
+    const advFields = (m.adv || []).map((fd) => fieldHtml(fd, n.params?.[fd.key])).join('')
+    const generic = m.generic ? `<p class="hint">${esc(pluginCaps.find((c) => c.id === n.kind)?.description || m.hint)}</p>` : ''
+    return `${m.hint && !m.generic ? `<p class="hint">${esc(m.hint)}</p>` : generic}
+      <label>显示名<small>title</small></label>
+      <input type="text" data-fkey="__title" value="${esc(n.title || '')}" placeholder="${esc(m.label)}">
+      ${m.fields.map((fd) => fieldHtml(fd, n.params?.[fd.key])).join('')}
+      ${nestedHtml(n)}
+      <details class="fx-adv">
+        <summary>${icon('chevron-right')}高级</summary>
+        ${advFields}
+        <label>完整参数 JSON<small>params</small></label>
+        <textarea rows="6" class="fx-code" data-fulljson spellcheck="false">${esc(pretty(n.params || {}))}</textarea>
+        <button type="button" class="outline fx-wide" data-a="fc-applyjson">${icon('braces')}应用 JSON</button>
+      </details>`
+  }
   function renderProps(keepScroll) {
     const box = q('.fx-props')
     const scroll = keepScroll ? box.scrollTop : 0
@@ -663,23 +697,14 @@
       return
     }
     const m = metaOf(n.kind)
-    const advFields = (m.adv || []).map((fd) => fieldHtml(fd, n.params?.[fd.key])).join('')
-    const generic = m.generic ? `<p class="hint">${esc(pluginCaps.find((c) => c.id === n.kind)?.description || m.hint)}</p>` : ''
+    const tabs = [['input', '输入'], ['config', '配置'], ['output', '输出'], ['test', '测试']]
+    const tabHtml = tabs.map(([key, label]) => `<button type="button" class="${propsTab === key ? 'active' : ''}" data-a="fc-prop-tab" data-v="${key}">${label}</button>`).join('')
+    const body = propsTab === 'input' ? inputHtml(n) : propsTab === 'output' ? outputHtml(n) : propsTab === 'test' ? testHtml(n) : configHtml(n, m)
     box.innerHTML = `<div class="fx-pad">
       <h3>${icon(m.icon)}${esc(m.label)}<small class="grow"></small><button type="button" class="icon" data-a="fc-del" data-v="${esc(n.id)}" title="删除节点">${icon('trash-2')}</button></h3>
       <p class="hint fx-idrow" title="${esc(n.id)}">ID <code>${esc(n.id)}</code></p>
-      ${m.hint && !m.generic ? `<p class="hint">${esc(m.hint)}</p>` : generic}
-      <label>显示名<small>title</small></label>
-      <input type="text" data-fkey="__title" value="${esc(n.title || '')}" placeholder="${esc(m.label)}">
-      ${m.fields.map((fd) => fieldHtml(fd, n.params?.[fd.key])).join('')}
-      ${nestedHtml(n)}
-      <details class="fx-adv">
-        <summary>${icon('chevron-right')}高级</summary>
-        ${advFields}
-        <label>完整参数 JSON<small>params</small></label>
-        <textarea rows="6" class="fx-code" data-fulljson spellcheck="false">${esc(pretty(n.params || {}))}</textarea>
-        <button type="button" class="outline fx-wide" data-a="fc-applyjson">${icon('braces')}应用 JSON</button>
-      </details>
+      <div class="fx-proptabs" role="tablist">${tabHtml}</div>
+      <div class="fx-propsbody">${body}</div>
       <datalist id="fx-flowids">${flowIds.map((fid) => `<option value="${esc(fid)}">`).join('')}</datalist>
     </div>`
     icons(box)
@@ -735,6 +760,26 @@
 
   // —— 底部面板 ——
   const TABS = [['rec', '执行记录'], ['io', '输入输出'], ['log', '日志'], ['err', '错误'], ['art', '产物']]
+  function runSummaryHtml() {
+    if (!running && !runInfo) return ''
+    const r = runInfo || {}
+    const state = running ? 'run' : runError ? 'bad' : 'ok'
+    const label = running ? '运行中' : runError ? '运行失败' : '已完成'
+    const usage = r.usage || r.state?.usage || {}
+    const tokens = usage.total_tokens ?? usage.totalTokens
+    const cost = usage.cost
+    return `<div class="fx-runsummary">
+      <span class="fx-runstate fx-st-${state}">${icon(state === 'run' ? 'loader-circle' : state === 'bad' ? 'circle-alert' : 'circle-check')}${label}</span>
+      ${r.ms != null ? `<span>耗时 ${r.ms} ms</span>` : ''}
+      ${r.state?.executions != null ? `<span>执行 ${r.state.executions} 次</span>` : ''}
+      ${r.env ? `<span>${esc(envLabel(r.env))}</span>` : ''}
+      ${tokens != null ? `<span>${tokens} tok</span>` : ''}
+      ${cost != null ? `<span>$${cost}</span>` : ''}
+      <span class="grow"></span>
+      ${!running ? `<button type="button" class="outline" data-a="fc-run">${icon('rotate-cw')}重跑</button>` : ''}
+      ${collectResources().length ? `<button type="button" class="outline" data-a="fc-tab" data-v="art">${icon('package')}查看产物</button>` : ''}
+    </div>`
+  }
   function renderBottom() {
     const box = q('.fx-bottom')
     box.classList.toggle('fx-closed', !bottomOpen)
@@ -742,6 +787,7 @@
     const tabs = TABS.map(([k, t]) => `<button type="button" class="fx-tab${activeTab === k ? ' active' : ''}" data-a="fc-tab" data-v="${k}">${esc(t)}<small data-tabcount="${k}">${counts[k] || ''}</small></button>`).join('')
     box.innerHTML = `<div class="fx-bottomhead">${tabs}<span class="grow"></span>${running ? `<span class="fx-st-run">${icon('loader-circle')}运行中</span>` : ''}<button type="button" class="icon" data-a="fc-bottom-toggle" title="${bottomOpen ? '收起' : '展开'}底部面板">${icon(bottomOpen ? 'chevron-down' : 'chevron-up')}</button></div>
       ${humanReq ? humanHtml() : ''}
+      ${runSummaryHtml()}
       <div class="fx-bottombody" ${bottomOpen ? '' : 'hidden'}>${bottomContent()}</div>`
     icons(box)
     if (bottomOpen && activeTab === 'log') { const l = q('.fx-loglist'); if (l) l.scrollTop = l.scrollHeight }
@@ -771,7 +817,7 @@
       if (r.debugId && !done) return ''
       const out = done ? cut(jstr(scopeNodes[n.id]?.outputs), 110) : ''
       return `<button type="button" class="fx-recrow" data-a="fc-locate" data-v="${esc(n.id)}">
-        <span class="${done ? 'fx-st-ok' : 'fx-st-idle'}">${icon(done ? 'circle-check' : 'minus-circle')}${done ? '已执行' : '未执行'}</span>
+        <span class="${done ? 'fx-st-ok' : 'fx-st-idle'}">${icon(done ? 'circle-check' : 'minus-circle')}${done ? '已通过' : '未执行'}</span>
         <b>${esc(n.title || metaOf(n.kind).label)}</b><small>${esc(n.id)}</small>
         <span class="grow fx-ellipsis fx-recout">${esc(out)}</span></button>`
     }).join('')
@@ -1466,6 +1512,7 @@
       case 'fc-zoomin': zoomAt(1.2); break
       case 'fc-zoomout': zoomAt(1 / 1.2); break
       case 'fc-tab': activeTab = v; bottomOpen = true; renderBottom(); break
+      case 'fc-prop-tab': propsTab = v; renderProps(false); break
       case 'fc-bottom-toggle': bottomOpen = !bottomOpen; renderBottom(); break
       case 'fc-locate':
         if (v && nodeById(v)) { selectNode(v); centerOn(v) }
