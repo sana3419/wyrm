@@ -43,6 +43,7 @@ ok('预览复用终端最大化网格并保留聊天', css.includes('#layout.ter
 ok('文件与 Flow 产物复用预览工作区', app.includes('window.PreviewWorkspace?.open(preview)') && app.includes('window.wyrmPreviewArtifact') && flow.includes('window.PreviewWorkspace?.open(payload)'))
 ok('预览工作区具备工具栏、Outline 与文件树', preview.includes('data-pv-mode') && preview.includes('data-pv-outline') && preview.includes('data-pv-file'))
 ok('预览下载始终读取完整源文件', preview.indexOf("if (current.path && typeof api === 'function')") < preview.indexOf("} else if (isText()) blob"))
+ok('文件正文不再有内层固定高度', !css.includes('.file-markdown { max-height') && !css.includes('.file-preview {\n  max-height') && css.includes('.file-html, .file-pdf { width: 100%; height: 100%;'))
 ok('Flow 运行携带主会话目录并回写运行记录', app.includes('window.wyrmFlowContext') && flow.includes('window.wyrmFlowContext') && flow.includes('cwd: context.cwd'))
 ok('Flow 资源预览添加到对话前读取完整内容', preview.includes("api('resource_read'") && preview.includes("meta: { encoding: 'base64'"))
 ok('Agent 预设设置页与编辑器已接入', settings.includes('Agent 预设') && settings.includes('agentPresetsHtml') && index.includes('agentPresetDialog') && index.includes('/agent-presets-ui.js'))

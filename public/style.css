@@ -1179,8 +1179,9 @@ select {
   padding: 5px 6px; border-radius: 6px; font-size: 12px; color: var(--muted); }
 .pv-file-row:hover, .pv-outline-row:hover { background: var(--soft); color: var(--ink); }
 .pv-content { overflow: auto; padding: 14px; min-width: 0; }
+.pv-content :is(.file-html, .file-pdf) { height: 100%; min-height: 0; }
 .pv-meta { border-top: 1px solid var(--rule); padding: 6px 10px; font-size: 10.5px; color: var(--sub); flex: none; }
-.pv-image img { max-width: 100%; max-height: 65vh; object-fit: contain; }
+.pv-image img { max-width: 100%; object-fit: contain; }
 .pv-empty { text-align: center; color: var(--muted); padding: 40px; }
 @media (max-width: 760px) {
   .pv-main { grid-template-columns: minmax(0, 1fr); }
@@ -2145,22 +2146,18 @@ select {
   color: var(--sub);
   font-size: 10px;
 }
-.file-markdown { max-height: 60vh; overflow: auto; padding: 4px 2px; }
-.file-table-wrap { max-height: 60vh; overflow: auto; border: 1px solid var(--rule); border-radius: 8px; }
+.file-markdown { padding: 4px 2px; }
+.file-table-wrap { border: 1px solid var(--rule); border-radius: 8px; }
 .file-table { border-collapse: collapse; width: 100%; font-size: 12px; }
 .file-table th, .file-table td { border: 1px solid var(--rule); padding: 5px 7px; text-align: left; vertical-align: top; white-space: pre-wrap; }
 .file-table th { background: var(--soft); position: sticky; top: 0; }
-.file-html, .file-pdf { width: 100%; height: 60vh; min-height: 360px; border: 1px solid var(--rule); border-radius: 8px; background: #fff; }
-.file-media { width: 100%; max-height: 50vh; margin-top: 8px; }
+.file-html, .file-pdf { width: 100%; height: 100%; min-height: 360px; border: 1px solid var(--rule); border-radius: 8px; background: #fff; }
+.file-media { width: 100%; margin-top: 8px; }
 .code-preview .comment { color: var(--sub); }
 .code-preview i { color: var(--accent); font-style: normal; }
 .code-preview strong { color: var(--ok); font-weight: 500; }
 .code-preview u { color: var(--fx-warn, #b47d16); text-decoration: none; }
-.file-preview {
-  max-height: 55vh;
-  overflow: auto;
-  white-space: pre-wrap;
-}
+.file-preview { white-space: pre-wrap; }
 /* 文件面板拖拽上传的高亮反馈 */
 #inspector > .panel-content.drag-over {
   outline: 2px dashed var(--accent);
