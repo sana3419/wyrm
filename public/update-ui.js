@@ -20,7 +20,8 @@ function wyrmUpdatePanelHtml() {
     ? ' · ' + new Date(state.publishedAt).toLocaleDateString('zh-CN')
     : ''
   const notes = state.notes
-    ? '<details class="update-notes"><summary>更新内容</summary><pre>' + esc(state.notes) + '</pre></details>'
+    ? '<details class="update-notes"><summary>更新内容</summary><div class="md update-notes-body">' +
+      (typeof rich === 'function' ? rich(state.notes) : esc(state.notes)) + '</div></details>'
     : ''
   const progress = state.status === 'downloading'
     ? '<progress class="update-progress" max="100" value="' + Math.round(state.progress || 0) + '"></progress>'

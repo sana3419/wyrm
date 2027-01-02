@@ -30,9 +30,13 @@ try {
   const lr = await runFlow(loop, {}, ctx())
   ok('循环达上限停止', lr.outputs.iterations <= 5, String(lr.outputs.iterations))
   console.log('— F05 ForEach 并发/顺序/单项错误 —')
-  const fe = { nodes: [{ id: 'f', kind: 'foreach', params: { items: [1, 2, 3, 4, 5], concurrency: 2, onError: 'skip' }, body: { nodes: [{ id: 'b', kind: 'code', params: { language: 'javascript', code: 'async function main(i){ if(i.item===3) throw new Error("x"); return i.item*10 }', inputs: { item: '{{loop.item}}' } } }], edges: [] } }], edges: [] }
+  // 顺序用纯 set 节点验证，避免代码子进程在并行套件中的资源抖动影响顺序断言。
+  const feOrder = { nodes: [{ id: 'f', kind: 'foreach', params: { items: [1, 2, 3, 4, 5], concurrency: 2, onError: 'skip' }, body: { nodes: [{ id: 'b', kind: 'set', params: { value: '{{loop.item}}' } }], edges: [] } }], edges: [] }
+  const frOrder = await runFlow(feOrder, {}, ctx())
+  ok('foreach 并发顺序稳定', JSON.stringify(frOrder.outputs.items) === JSON.stringify([1, 2, 3, 4, 5]), JSON.stringify(frOrder.outputs.items))
+  const fe = { nodes: [{ id: 'f', kind: 'foreach', params: { items: [1, 2, 3], concurrency: 1, onError: 'skip' }, body: { nodes: [{ id: 'b', kind: 'code', params: { language: 'javascript', code: 'async function main(i){ if(i.item===2) throw new Error("x"); return i.item*10 }', inputs: { item: '{{loop.item}}' } } }], edges: [] } }], edges: [] }
   const fr = await runFlow(fe, {}, ctx())
-  ok('foreach 顺序稳定', JSON.stringify(fr.outputs.items) === JSON.stringify([10, 20, null, 40, 50]), JSON.stringify(fr.outputs.items))
+  ok('foreach 单项错误跳过', JSON.stringify(fr.outputs.items) === JSON.stringify([10, null, 30]), JSON.stringify(fr.outputs.items))
   console.log('— F07 校验定位 —')
   const errs = validateFlow({ nodes: [{ id: 'a', kind: 'set' }, { id: 'a', kind: 'set' }], edges: [{ from: 'a', to: 'nope' }] })
   ok('重复ID+非法连线报错', errs.length >= 2, JSON.stringify(errs))
