@@ -4687,11 +4687,19 @@ document.onclick = async (e) => {
       // 仅在用户仍停留在本次保存的上下文（同一供应商表单，或已回到供应商列表）时更新界面；
       // 保存等待期间切去编辑另一供应商时不覆盖其草稿；modal 不是设置面板（确认框等）时不覆盖。
       if (settingsEditingProvider === editingId) {
-        settingsEditingProvider = null
-        providerEditingModel = null
-        providerModelEditorDirty = false
-        providerModelEditorBaseline = null
-        if (modal.open && modal.classList.contains('settings-modal')) renderSettingsPanel()
+        if (providerEditingModel !== null) {
+          // 保存等待期间用户新打开了模型详情编辑器：保留其输入与编辑态，仅把服务端新状态并入草稿。
+          const sp = (data.providers || []).find((x) => x.id === id)
+          if (sp) {
+            mergeServerModelsIntoDraft(sp.models || [])
+            renderProviderModelArea(providerModelEditorDirty ? providerModelEditorBaseline : null)
+          }
+        } else {
+          settingsEditingProvider = null
+          providerModelEditorDirty = false
+          providerModelEditorBaseline = null
+          if (modal.open && modal.classList.contains('settings-modal')) renderSettingsPanel()
+        }
       } else if (settingsEditingProvider === null && modal.open && modal.classList.contains('settings-modal')) {
         renderSettingsPanel()
       }

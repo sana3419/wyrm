@@ -2429,13 +2429,15 @@ async function action(p) {
       clientPending.set(p.clientId, { ids, persisted, at: Date.now() })
       // 先清理过期登记并收集其附件 id，再计算本次丢弃集合。
       const expired = new Set(pruneClientPending())
-      // 重新登记为待发送的附件清除墓碑，避免宽限期后被 sweep 回收。
-      restoreAttachments(home, ids)
+      // 重新登记为待发送的附件清除墓碑，避免宽限期后被 sweep 回收（失败不阻断后续差分）。
+      try { restoreAttachments(home, ids) } catch {}
       // 本次不再持有（prev/过期）且不在当前 ids 中的附件，统一走墓碑判定。
       const droppedSet = new Set([...prev, ...expired].filter((id) => !ids.has(id)))
+      // 先登记到待回收集合：若墓碑写入失败，保留给下一次 reap 重试，不会永久丢失。
+      for (const id of droppedSet) expiredPendingIds.add(id)
       const keep = clientPendingUnion()
       // 客户端不再持有的附件：若已无会话/编辑/其他客户端引用则打墓碑（由 sweep 延迟回收）。
-      for (const id of droppedSet) {
+      for (const id of [...droppedSet]) {
         try {
           removeAttachment(home, id, sessions, state.pendingEdits, keep)
           expiredPendingIds.delete(id)
