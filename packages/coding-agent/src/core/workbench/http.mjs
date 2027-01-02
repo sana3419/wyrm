@@ -330,7 +330,7 @@ function pruneRuns() {
 if (!recoveryNotice) {
   pruneRuns()
   // 与 pruneRuns 同理：工作区状态损坏/从空启动时 sessions 不完整，不能按「无引用」回收附件。
-  sweepAttachments(home, sessions, { pendingEdits: state.pendingEdits, keepIds: clientPendingUnion() })
+  try { sweepAttachments(home, sessions, { pendingEdits: state.pendingEdits, keepIds: clientPendingUnion() }) } catch {}
 }
 // 长期运行时墓碑也要能到期回收（启动后不再上传附件时不能只靠 attachment_add 触发）。
 // 索引缺失/损坏恢复期间（recoveryNotice）sessions 不完整，禁止自动回收；回调异常不得带崩服务。

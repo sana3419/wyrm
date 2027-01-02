@@ -14,7 +14,14 @@ function dirs(home) {
   return { base, objects: path.join(base, 'objects'), index: path.join(base, 'index.json') }
 }
 function readIndex(home) {
-  try { const v = JSON.parse(fs.readFileSync(dirs(home).index, 'utf8')); return Array.isArray(v) ? v : [] } catch { return [] }
+  try {
+    const v = JSON.parse(fs.readFileSync(dirs(home).index, 'utf8'))
+    return Array.isArray(v) ? v : []
+  } catch (e) {
+    // 文件不存在（首次使用）视为空索引；读取/解析失败向上抛出，避免墓碑写入被静默跳过。
+    if (e?.code === 'ENOENT') return []
+    throw e
+  }
 }
 function writeIndex(home, list) {
   const d = dirs(home)

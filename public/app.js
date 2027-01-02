@@ -4637,6 +4637,7 @@ document.onclick = async (e) => {
       const form = Object.fromEntries(new FormData(modal.querySelector('form')))
       const id = form.providerId || ('wyrm-' + Date.now())
       const editingId = settingsEditingProvider
+      const draftSnapshot = JSON.stringify(providerDraftModels)
       // 保存请求发出前就让在途的恢复自动识别响应失效：否则响应可能在保存等待期内合并草稿/弹提示，
       // 但保存载荷是恢复前快照，随后服务端旧能力会覆盖恢复结果。
       const bumped = providerDraftModels.map((m) => [id + '/' + m.id, restoreAutoSeq.get(id + '/' + m.id) || 0])
@@ -4686,24 +4687,32 @@ document.onclick = async (e) => {
       await reloadState()
       // 仅在用户仍停留在本次保存的上下文（同一供应商表单，或已回到供应商列表）时更新界面；
       // 保存等待期间切去编辑另一供应商时不覆盖其草稿；modal 不是设置面板（确认框等）时不覆盖。
+      let savedWithPendingEdits = false
       if (settingsEditingProvider === editingId) {
-        if (providerEditingModel !== null) {
-          // 保存等待期间用户新打开了模型详情编辑器：保留其输入与编辑态，仅把服务端新状态并入草稿。
+        const draftChanged = JSON.stringify(providerDraftModels) !== draftSnapshot
+        if (providerEditingModel !== null || draftChanged) {
+          // 保存等待期间用户打开了模型编辑器或修改了模型草稿：保留输入与编辑态，
+          // 仅把服务端新状态并入草稿；新建供应商已落库，编辑上下文切到真实 id。
+          if (settingsEditingProvider === '__new__') {
+            settingsEditingProvider = id
+            providerDraftId = ''
+          }
           const sp = (data.providers || []).find((x) => x.id === id)
           if (sp) {
             mergeServerModelsIntoDraft(sp.models || [])
             renderProviderModelArea(providerModelEditorDirty ? providerModelEditorBaseline : null)
           }
+          savedWithPendingEdits = true
         } else {
           settingsEditingProvider = null
           providerModelEditorDirty = false
           providerModelEditorBaseline = null
           if (modal.open && modal.classList.contains('settings-modal')) renderSettingsPanel()
         }
-      } else if (settingsEditingProvider === null && modal.open && modal.classList.contains('settings-modal')) {
+      } else if (settingsEditingProvider === null && modal.open && modal.classList.contains('settings-modal') && settingsCategory === 'models' && !envEditing) {
         renderSettingsPanel()
       }
-      toast('供应商已保存')
+      toast(savedWithPendingEdits ? '供应商已保存；保存期间的模型改动尚未提交，请再次保存供应商' : '供应商已保存')
       break
     }
     case 'fetchprovider': {
