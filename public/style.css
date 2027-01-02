@@ -1179,6 +1179,9 @@ select {
   padding: 5px 6px; border-radius: 6px; font-size: 12px; color: var(--muted); }
 .pv-file-row:hover, .pv-outline-row:hover { background: var(--soft); color: var(--ink); }
 .pv-content { overflow: auto; padding: 14px; min-width: 0; }
+.pv-content :is(.file-markdown, .file-preview, .file-table-wrap) { max-height: none; overflow: visible; }
+.pv-content :is(.file-html, .file-pdf) { height: 100%; min-height: 0; }
+.pv-content .file-media, .pv-content .pv-image img { max-height: none; }
 .pv-meta { border-top: 1px solid var(--rule); padding: 6px 10px; font-size: 10.5px; color: var(--sub); flex: none; }
 .pv-image img { max-width: 100%; max-height: 65vh; object-fit: contain; }
 .pv-empty { text-align: center; color: var(--muted); padding: 40px; }
