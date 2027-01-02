@@ -5,6 +5,8 @@ import path from 'node:path'
 import net from 'node:net'
 
 const root = path.resolve(import.meta.dirname, '..')
+const bundleFile = path.join(root, 'packages', 'coding-agent', 'dist', 'core', 'workbench', 'http.bundle.mjs')
+const bundleSource = fs.readFileSync(bundleFile, 'utf8')
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'wyrm-backend-bundle-'))
 const port = await new Promise((resolve, reject) => {
   const server = net.createServer()
@@ -28,6 +30,8 @@ const api = async (action, params = {}) => {
   return json.payload
 }
 try {
+  ok('单包不含构建机绝对路径', !bundleSource.includes('file:///') && !bundleSource.includes(root.replaceAll('\\', '/')))
+  ok('路径敏感模块使用运行时相对导入', bundleSource.includes('../extensions/loader.js') && bundleSource.includes('../env/bridge-manager.mjs') && fs.existsSync(path.join(root, 'packages', 'coding-agent', 'dist', 'core', 'env', 'local-provider.mjs')))
   const deadline = Date.now() + 15000
   let ready = false
   while (Date.now() < deadline) {

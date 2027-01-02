@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 import fs from 'node:fs'
 import path from 'node:path'
-import { pathToFileURL } from 'node:url'
 import { build } from 'esbuild'
 
 const root = path.resolve(import.meta.dirname, '..')
@@ -11,8 +10,8 @@ const outfile = path.join(dist, 'core', 'workbench', 'http.bundle.mjs')
 if (!fs.existsSync(entry)) throw new Error('缺少后台构建产物，请先运行 node scripts/build.mjs')
 
 // These modules resolve assets or plugin entrypoints relative to their own
-// file location. Keep them as normal files; the bundle imports them by absolute
-// file URL so their import.meta.url remains correct in the packaged app.
+// file location. Keep them as normal files and import them relative to the
+// bundle output so the packaged app never embeds a build-machine absolute path.
 const externalFiles = new Set([
   path.join(dist, 'core', 'env', 'bridge-manager.mjs'),
   path.join(dist, 'core', 'env', 'local-provider.mjs'),
@@ -46,7 +45,10 @@ await build({
       build.onResolve({ filter: /.*/ }, (args) => {
         if (!args.path.startsWith('.') && !path.isAbsolute(args.path)) return
         const resolved = path.resolve(args.resolveDir, args.path)
-        if (externalFiles.has(resolved)) return { path: pathToFileURL(resolved).href, external: true }
+        if (externalFiles.has(resolved)) {
+          const relative = path.relative(path.dirname(outfile), resolved).split(path.sep).join('/')
+          return { path: relative.startsWith('.') ? relative : './' + relative, external: true }
+        }
       })
     },
   }],
