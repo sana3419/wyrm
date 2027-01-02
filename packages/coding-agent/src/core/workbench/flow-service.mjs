@@ -23,6 +23,10 @@ function safeId(value, label) {
   }
   return id
 }
+const flowError = (code, message) => Object.assign(Error(message), { code })
+const cancelledError = () => flowError('ECANCELLED', 'Flow 已取消')
+const isCancelledError = (error, signal) => !!signal?.aborted || error?.code === 'ECANCELLED'
+const isRejectedError = (error) => error?.code === 'EHUMANREJECTED' || error?.code === 'E_HUMAN_REJECTED'
 function writeJson(file, value) {
   fs.mkdirSync(path.dirname(file), { recursive: true })
   const tmp = file + '.tmp'
@@ -115,25 +119,45 @@ export function createFlowService({ home, registry, environments, backend, store
   const humanKey = (runId, nodePath) => runId + '/' + nodePath
   const waitingItems = (run) => Array.isArray(run?.waitingAll) ? run.waitingAll : run?.waiting ? [run.waiting] : []
   const writeWaiting = (runId, items, status, extra = {}) => writeRun(runId, { status, waiting: items[0] || null, waitingAll: items, ...extra })
-  const waitHuman = async (n, p, ctx) => {
+  const waitHuman = (n, p, ctx) => {
     const run = readRun(ctx.runId)
     const nodePath = ctx.nodePath || n.id
-    if (run?.resolutions && Object.hasOwn(run.resolutions, nodePath)) return run.resolutions[nodePath]
-    if (!ctx.nodePath && run?.resolutions && Object.hasOwn(run.resolutions, n.id)) return run.resolutions[n.id]
+    if (run?.resolutions && Object.hasOwn(run.resolutions, nodePath)) return Promise.resolve(run.resolutions[nodePath])
+    if (!ctx.nodePath && run?.resolutions && Object.hasOwn(run.resolutions, n.id)) return Promise.resolve(run.resolutions[n.id])
+    if (ctx.signal?.aborted) return Promise.reject(cancelledError())
     const key = humanKey(ctx.runId, nodePath)
     const prompt = p.prompt || p.title || '需要人工确认'
-    const item = { nodeId: n.id, nodePath, prompt }
+    // 策略字段（rejectStops/onReject）由引擎唯一计算后传入，随等待项持久化并进入 SSE，UI 直接消费。
+    const policy = { rejectStops: ctx.rejectStops === true, onReject: ctx.onReject || '' }
+    const item = { nodeId: n.id, nodePath, prompt, ...policy }
     const items = [...waitingItems(run).filter((entry) => (entry.nodePath || entry.nodeId) !== nodePath), item]
     if (humanWaiters.has(key)) {
       writeWaiting(ctx.runId, items, 'waiting', { resolutions: run?.resolutions || {} })
-      onHumanWaiting?.({ runId: ctx.runId, nodeId: n.id, nodePath, prompt })
+      onHumanWaiting?.({ runId: ctx.runId, nodeId: n.id, nodePath, prompt, ...policy })
       return humanWaiters.get(key).promise
     }
-    let resolveWaiter
-    const promise = new Promise((resolve) => { resolveWaiter = resolve })
-    humanWaiters.set(key, { promise, resolve: resolveWaiter })
+    let resolveWaiter, rejectWaiter
+    const promise = new Promise((resolve, reject) => { resolveWaiter = resolve; rejectWaiter = reject })
+    const waiter = { promise, resolve: resolveWaiter, reject: rejectWaiter, cleanup: () => {} }
+    humanWaiters.set(key, waiter)
+    if (ctx.signal) {
+      // 等待审批期间取消：移除等待项并以 ECANCELLED 拒绝，不把取消误当批准/拒绝决定。
+      const onAbort = () => {
+        if (humanWaiters.get(key) !== waiter) return
+        humanWaiters.delete(key)
+        const current = readRun(ctx.runId)
+        if (current && current.status === 'waiting') {
+          const rest = waitingItems(current).filter((entry) => (entry.nodePath || entry.nodeId) !== nodePath)
+          writeWaiting(ctx.runId, rest, rest.length ? 'waiting' : 'running', {})
+        }
+        rejectWaiter(cancelledError())
+      }
+      ctx.signal.addEventListener('abort', onAbort, { once: true })
+      waiter.cleanup = () => ctx.signal.removeEventListener('abort', onAbort)
+      if (ctx.signal.aborted) onAbort()
+    }
     writeWaiting(ctx.runId, items, 'waiting', { resolutions: run?.resolutions || {} })
-    onHumanWaiting?.({ runId: ctx.runId, nodeId: n.id, nodePath, prompt })
+    onHumanWaiting?.({ runId: ctx.runId, nodeId: n.id, nodePath, prompt, ...policy })
     return promise
   }
   const resolveHuman = (runId, nodeId, value, nodePath) => {
@@ -152,6 +176,7 @@ export function createFlowService({ home, registry, environments, backend, store
     const remaining = items.filter((entry) => (entry.nodePath || entry.nodeId) !== keyPath)
     if (waiter) {
       humanWaiters.delete(key)
+      waiter.cleanup?.()
       writeWaiting(runId, remaining, remaining.length ? 'waiting' : 'running', { resolutions: { ...(run?.resolutions || {}), [keyPath]: value } })
       waiter.resolve(value)
       return true
@@ -162,10 +187,28 @@ export function createFlowService({ home, registry, environments, backend, store
     }
     return false
   }
-  async function executeRun(wf, params, { runId, environmentId, cwd, owner, signal, resumeValues, model: defaultModel } = {}) {
+  // 可恢复状态（产品策略）：取消/完成/拒绝为终态，不允许隐式重放；主动重跑必须使用新的运行 ID。
+  // running 仅在进程内仍活动（activeRuns）时可被同一运行的恢复请求并入；无活动执行的 running 不可恢复。
+  const RESUMABLE_FLOW_STATUSES = new Set(['waiting', 'ready', 'interrupted', 'failed'])
+  const activeRuns = new Map()
+  const resumeGateError = (prior) => {
+    if (!prior) return null
+    const status = prior.status || ''
+    if (status === 'rejected') return flowError('EHUMANREJECTED', '该运行已被拒绝，不能恢复')
+    if (status === 'cancelled') return flowError('ENOTRESUMABLE', '该运行已取消，请重新运行（使用新的运行 ID）')
+    if (status === 'completed') return flowError('ENOTRESUMABLE', '运行已完成，无需恢复')
+    if (status === 'running' && !activeRuns.has(prior.runId)) return flowError('ENOTRESUMABLE', '运行正在执行或状态未知，无法恢复')
+    if (!RESUMABLE_FLOW_STATUSES.has(status) && status !== 'running') return flowError('ENOTRESUMABLE', '该运行当前状态不可恢复：' + status)
+    return null
+  }
+  async function executeRun(wf, params, { runId, environmentId, cwd, owner, sessionId, workflowId, signal, resumeValues, model: defaultModel } = {}) {
     const rid = safeId(runId || ('fr-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8)), '运行')
     const prior = readRun(rid)
-    if (prior && !resumeValues) throw Object.assign(Error('运行 ID 已存在，请使用 flow_resume 恢复或新建 runId'), { code: 'EEXIST' })
+    if (prior && !resumeValues) throw Object.assign(Error('运行 ID 已存在，请使用新的运行 ID 重新运行（仅等待/中断/失败的运行可恢复）'), { code: 'EEXIST' })
+    if (resumeValues && prior) {
+      const gateError = resumeGateError(prior)
+      if (gateError) throw gateError
+    }
     wf = wf || prior?.workflow || null
     if (!wf) throw Object.assign(Error('工作流不存在'), { code: 'ENOENT' })
     if (!isFlowWorkflow(wf)) throw Object.assign(Error('旧版工作流请从工作流目录运行；Flow 画布支持查看、编辑与保存'), { code: 'EINVAL' })
@@ -173,11 +216,15 @@ export function createFlowService({ home, registry, environments, backend, store
     const effectiveModel = defaultModel || prior?.model || null
     const effectiveParams = params ?? prior?.params ?? {}
     const effectiveCwd = cwd || prior?.cwd || provider.info.home
-    const effectiveOwner = owner ?? prior?.owner ?? null
+    const effectiveOwner = owner ?? prior?.owner ?? prior?.sessionId ?? null
+    const effectiveSessionId = sessionId ?? prior?.sessionId ?? prior?.owner ?? null
+    const effectiveWorkflowId = workflowId ?? prior?.workflowId ?? wf?.id ?? null
     const effectiveEnvironmentId = environmentId || prior?.environmentId || 'local'
     writeRun(rid, {
-      workflow: wf, params: effectiveParams, environmentId: effectiveEnvironmentId, cwd: effectiveCwd,
-      owner: effectiveOwner, model: effectiveModel, status: 'running', waiting: null, waitingAll: [],
+      workflow: wf, workflowId: effectiveWorkflowId, params: effectiveParams, environmentId: effectiveEnvironmentId, cwd: effectiveCwd,
+      owner: effectiveOwner, sessionId: effectiveSessionId, model: effectiveModel, status: 'running', waiting: null, waitingAll: [],
+      ...(resumeValues ? { resumedAt: Date.now() } : {}),
+      error: null, cancelledAt: null, rejectedAt: null, rejectedNode: null,
     })
     fs.mkdirSync(runDir(rid), { recursive: true })
     const persist = (key, out) => {
@@ -207,7 +254,7 @@ export function createFlowService({ home, registry, environments, backend, store
           let task = await mediaAction('video', p, { ...c, runId: rid, owner: effectiveOwner })
           if (task.status === 'unknown') throw Object.assign(Error('视频任务状态未知，请先对账'), { code: 'MEDIA_TASK_UNKNOWN' })
           while (!tasks.TERMINAL_TASK_STATUSES.includes(task.status)) {
-            if (signal?.aborted) throw Object.assign(Error('Flow 已取消'), { code: 'ECANCELLED' })
+            if (signal?.aborted) throw cancelledError()
             await new Promise((resolve) => setTimeout(resolve, 250))
             task = tasks.getTask(home, task.id)
             if (!task) throw Object.assign(Error('视频任务记录丢失'), { code: 'ENOENT' })
@@ -240,16 +287,32 @@ export function createFlowService({ home, registry, environments, backend, store
     }
     try {
       const result = await runFlow(wf, effectiveParams, ctx)
+      if (isCancelledError(null, signal)) throw cancelledError()
       writeJson(path.join(runDir(rid), 'result.json'), result.outputs ?? null)
       writeRun(rid, { status: 'completed', waiting: null, waitingAll: [], result: result.outputs ?? null, logs: result.state.logs })
       return { runId: rid, ...result }
     } catch (error) {
+      const cancelled = isCancelledError(error, signal)
+      const rejected = !cancelled && isRejectedError(error)
+      if (cancelled) {
+        // 取消：写 cancelled 终态（保留已完成节点状态供恢复跳过），不报 failed。
+        writeRun(rid, { status: 'cancelled', waiting: null, waitingAll: [], cancelledAt: Date.now(), error: null })
+        throw cancelledError()
+      }
+      if (rejected) {
+        // 人工拒绝：写 rejected 终态，记录拒绝节点；该运行不可恢复。
+        writeRun(rid, {
+          status: 'rejected', waiting: null, waitingAll: [], rejectedAt: Date.now(),
+          rejectedNode: error.nodeId ? { nodeId: error.nodeId, nodePath: error.nodePath || null } : null,
+          error: error.message,
+        })
+        throw error
+      }
       console.error('Flow 运行失败:', error.stack || error.message)
       writeRun(rid, { status: 'failed', waiting: null, waitingAll: [], error: error.message })
       throw error
     }
   }
-  const activeRuns = new Map()
   async function run(wf, params, opts = {}) {
     const rid = safeId(opts.runId || ('fr-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8)), '运行')
     if (activeRuns.has(rid)) return activeRuns.get(rid)
@@ -261,9 +324,42 @@ export function createFlowService({ home, registry, environments, backend, store
   }
   const resume = (wf, params, opts = {}) => {
     const prior = readRun(opts.runId)
+    const gateError = resumeGateError(prior)
+    if (gateError) return Promise.reject(gateError)
     return run(prior?.workflow || wf, params ?? prior?.params, {
-      ...opts, resumeValues: new Map(Object.entries(readState(opts.runId))),
+      ...opts,
+      sessionId: opts.sessionId ?? prior?.sessionId ?? prior?.owner ?? null,
+      workflowId: opts.workflowId ?? prior?.workflowId ?? prior?.workflow?.id ?? null,
+      owner: opts.owner ?? prior?.owner ?? prior?.sessionId ?? null,
+      model: opts.model ?? prior?.model ?? null,
+      cwd: opts.cwd ?? prior?.cwd ?? null,
+      environmentId: opts.environmentId ?? prior?.environmentId ?? null,
+      resumeValues: new Map(Object.entries(readState(opts.runId))),
     })
+  }
+  // 派生：从来源工作流原子创建一个独立副本（新 ID、version 1、独立版本链、不触碰来源）。
+  // 来源字段统一为 sourceWorkflowId；来源不存在报错。副本记录 sourceWorkflowId 供追溯。
+  function deriveFlow(sourceWorkflowId, name) {
+    const sourceId = safeId(sourceWorkflowId, '工作流')
+    const source = store.get(sourceId)
+    if (!source) throw flowError('ENOENT', '来源工作流不存在：' + sourceId)
+    const copy = structuredClone(source)
+    delete copy.id
+    delete copy.version
+    delete copy.updatedAt
+    delete copy.restoredFrom
+    let id
+    do { id = 'wf-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6) } while (store.get(id))
+    const given = typeof name === 'string' ? name.trim() : ''
+    const next = {
+      ...copy,
+      id,
+      name: given ? given.slice(0, 100) : String(source.name || sourceId).slice(0, 92) + ' 副本',
+      version: 1,
+      sourceWorkflowId: sourceId,
+      ...(isFlowWorkflow(copy) ? { schema: FLOW_WORKFLOW_SCHEMA } : {}),
+    }
+    return saveFlow(next)
   }
   const taskContext = (ctx = {}, task = {}) => mediaContext({
     ...ctx, owner: task.owner ?? ctx.owner, runId: task.runId ?? ctx.runId,
@@ -308,7 +404,7 @@ export function createFlowService({ home, registry, environments, backend, store
     taskScheduler,
     startTasks: () => taskScheduler.start(),
     stopTasks: () => taskScheduler.stop(),
-    validate, saveFlow, loadFlow,
+    validate, saveFlow, loadFlow, deriveFlow,
     archiveFlow, restoreFlow, deleteFlow, listArchivedFlows,
     listFlows: () => store.search(''),
     listVersions: (id) => store.versions(safeId(id, '工作流')),
@@ -316,7 +412,7 @@ export function createFlowService({ home, registry, environments, backend, store
     restoreVersion: (id, version) => store.restoreVersion(safeId(id, '工作流'), version),
     listRuns: () => fs.readdirSync(runRoot).map((id) => readRun(id)).filter(Boolean).sort((a, b) => b.updatedAt - a.updatedAt),
     getRun: (rid) => { const run = readRun(rid); return run ? { ...run, state: readState(rid) } : null },
-    run, resume, resolveHuman,
+    run, resume, resolveHuman, isActive: (rid) => activeRuns.has(rid),
     debugNode: async (wf, nodeId, params, opts) => {
       const node = (wf.nodes || []).find((n) => n.id === nodeId)
       if (!node) throw Error('节点不存在')

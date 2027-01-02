@@ -1,0 +1,118 @@
+/* A · v1.0 第一波：命令面板与输入区 @ 文件引用样式（独立文件，使用全局 token，兼容缩放/深浅/窄屏） */
+.cmd-palette {
+  position: fixed;
+  inset: 0;
+  z-index: 95;
+  display: grid;
+  place-items: start center;
+  padding: 10vh 12px 0;
+  background: rgba(20, 21, 26, 0.32);
+  zoom: var(--ui-scale, 1);
+  width: calc(100vw / var(--ui-scale, 1));
+  height: calc(100dvh / var(--ui-scale, 1));
+  box-sizing: border-box;
+}
+.cmd-palette[hidden] { display: none; }
+:root[data-theme="dark"] .cmd-palette { background: rgba(0, 0, 0, 0.5); }
+.cmd-panel {
+  width: min(680px, 100%);
+  max-height: min(70vh, calc(var(--ui-vh, 100vh) - 120px));
+  display: flex;
+  flex-direction: column;
+  background: var(--surface-2, #fff);
+  border: 1px solid var(--rule, #e7e8ec);
+  border-radius: 14px;
+  box-shadow: 0 18px 50px rgba(24, 20, 50, 0.22);
+  overflow: hidden;
+}
+.cmd-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--rule, #e7e8ec);
+  color: var(--muted, #62646e);
+}
+.cmd-search svg { width: 16px; height: 16px; flex: none; }
+.cmd-input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  font: inherit;
+  font-size: 14px;
+  color: var(--ink, #202126);
+  padding: 4px 0;
+}
+.cmd-list { overflow-y: auto; padding: 6px; scrollbar-width: thin; }
+.cmd-group {
+  padding: 8px 8px 4px;
+  font-size: 11px;
+  color: var(--sub, #8a8d98);
+  letter-spacing: 0.02em;
+}
+.cmd-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--ink, #202126);
+  text-align: left;
+  cursor: pointer;
+}
+.cmd-item:hover { background: var(--ui-hover-bg, var(--soft)); }
+.cmd-item.active { background: var(--ui-selected-bg, var(--soft)); }
+.cmd-item:focus-visible { outline: 2px solid var(--accent, #6046c9); outline-offset: -2px; }
+.cmd-item.disabled { color: var(--muted, #62646e); cursor: not-allowed; }
+.cmd-item.disabled .cmd-ico { color: var(--sub, #8a8d98); }
+.cmd-ico { display: grid; place-items: center; width: 24px; height: 24px; flex: none; color: var(--muted, #62646e); }
+.cmd-ico svg { width: 16px; height: 16px; }
+.cmd-copy { display: flex; flex-direction: column; min-width: 0; flex: 1; gap: 1px; }
+.cmd-label { font-size: 13.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cmd-copy small { font-size: 11.5px; color: var(--sub, #8a8d98); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cmd-key,
+.cmd-foot kbd {
+  font: inherit;
+  font-size: 11px;
+  padding: 1px 5px;
+  border: 1px solid var(--rule, #e7e8ec);
+  border-radius: 5px;
+  background: var(--bg, #f2f3f5);
+  color: var(--muted, #62646e);
+}
+.cmd-empty { padding: 22px 12px; text-align: center; color: var(--muted, #62646e); font-size: 13px; }
+.cmd-foot {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 12px;
+  border-top: 1px solid var(--rule, #e7e8ec);
+  color: var(--sub, #8a8d98);
+  font-size: 11.5px;
+}
+.cmd-foot .grow { flex: 1; }
+
+/* 输入区 @ 项目文件引用（复用 #suggest 容器） */
+#suggest .fm-head { display: flex; align-items: center; gap: 6px; padding: 4px 8px 6px; font-size: 12px; color: var(--muted, #62646e); }
+#suggest .fm-head svg { width: 13px; height: 13px; }
+#suggest .fm-head small { margin-left: auto; max-width: 60%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--sub, #8a8d98); }
+#suggest .fm-note { margin: 0; padding: 8px; font-size: 12px; color: var(--muted, #62646e); }
+#suggest .fm-note.fm-err { color: var(--error, #d3554e); }
+#suggest .fm-item { width: 100%; justify-content: flex-start; gap: 8px; }
+#suggest .fm-item small { color: var(--sub, #8a8d98); font-size: 11px; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#suggest .fm-item.active { background: var(--ui-selected-bg, var(--soft)); }
+#suggest .fm-item svg { width: 14px; height: 14px; flex: none; }
+@media (max-width: 640px) {
+  .cmd-palette { padding-top: 6vh; }
+  .cmd-foot span:not(.grow):not(:last-child) { display: none; }
+}
+
+/* 顶栏命令面板入口按钮（与项目规则快捷入口一致的克制样式） */
+.cmd-btn { flex: none; color: var(--muted, #62646e); }
+.cmd-btn:hover,
+.cmd-btn:focus-visible { color: var(--ink, #202126); background: var(--ui-hover-bg, var(--soft)); }

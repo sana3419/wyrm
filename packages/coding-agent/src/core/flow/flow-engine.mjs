@@ -115,12 +115,52 @@ export function validateFlow(wf, limits = FLOW_LIMITS, knownKind = null) {
 }
 
 // 执行引擎。ctx: {runId, cwd, environmentId, provider, capability, media, callModel, authorize, humanInput, persist, signal, budget, resumeValues, callPath}
+function flowError(code, message) { return Object.assign(Error(message), { code }) }
+const cancelledError = () => flowError('ECANCELLED', 'Flow 已取消')
+function throwIfCancelled(signal) { if (signal?.aborted) throw cancelledError() }
+// 人工节点的“拒绝”取值：false / {approved:false} / {rejected:true} / {decision:'reject'}。
+function isRejectedDecision(value) {
+  if (value === false) return true
+  if (!value || typeof value !== 'object') return false
+  return value.approved === false || value.rejected === true || value.decision === 'reject'
+}
+function collectAllNodes(nodes, out = []) {
+  for (const n of Array.isArray(nodes) ? nodes : []) {
+    if (!n) continue
+    out.push(n)
+    for (const [, g] of childGraphs(n)) collectAllNodes(g?.nodes, out)
+  }
+  return out
+}
+// 审批门 vs 采集选择（明确语义优先于推断）：
+// 1) 显式 params.onReject: 'stop' | 'continue' 永远优先；
+// 2) kind:'approval' 是显式审批门：有普通后继时默认拒绝即终止（除非 onReject:'continue'）；
+// 3) kind:'human' 无后继时保持旧行为（返回决策值继续，无下游可阻断）；
+// 4) kind:'human' 有后继时，只有“全部引用方都是显式分支/输出消费者（if/switch/output/end）”
+//    才视为采集选择（旧流程按布尔输出分流）；任一普通或副作用节点（set/http/code/model/
+//    media/artifact/subflow/...）引用人工输出都不算采集选择，按审批门拒绝终止。
+const COLLECT_CONSUMER_KINDS = new Set(['if', 'switch', 'output', 'end'])
+function humanRejectStops(node, graph, allNodes) {
+  const onReject = node?.params?.onReject
+  if (onReject === 'continue') return false
+  if (onReject === 'stop') return true
+  const outgoing = (graph?.edges || []).filter((e) => e && e.from === node.id)
+  if (outgoing.length === 0) return false
+  if (node?.kind === 'approval') return true
+  const needle = 'nodes.' + node.id + '.'
+  const referencing = allNodes.filter((n) => n.id !== node.id && JSON.stringify(n.params || {}).includes(needle))
+  if (referencing.length === 0) return true
+  return !referencing.every((n) => COLLECT_CONSUMER_KINDS.has(n.kind))
+}
 export async function runFlow(wf, params, ctx) {
   const errors = validateFlow(wf, FLOW_LIMITS, ctx.capability?.has ? (kind) => ctx.capability.has(kind) : null)
   if (errors.length) { const e = Error('工作流校验失败: ' + errors.map((x) => x.message).join('; ')); e.errors = errors; throw e }
-  const state = { nodes: {}, executions: 0, logs: [] }
+  throwIfCancelled(ctx.signal)
+  const allNodes = collectAllNodes(wf.nodes || [])
+  const state = ctx.state || { nodes: {}, executions: 0, logs: [] }
   const scope = { input: params || {}, nodes: {}, workflow: { runId: ctx.runId }, environment: { cwd: ctx.cwd } }
-  const result = await execGraph(wf.nodes || [], wf.edges || [], scope, ctx, state, ctx.callPath || '')
+  const result = await execGraph(wf.nodes || [], wf.edges || [], scope, { ...ctx, allNodes, state }, state, ctx.callPath || '')
+  throwIfCancelled(ctx.signal)
   return { outputs: result, state, scope }
 }
 
@@ -133,6 +173,7 @@ async function execGraph(nodes, edges, scope, ctx, state, pathStr) {
   const queue = [...ready]
   let last = null
   while (queue.length) {
+    throwIfCancelled(ctx.signal)
     const n = queue.shift()
     const inputs = {}
     for (const e of incoming.get(n.id)) inputs[e.fromPort || e.from] = done.get(e.from)
@@ -140,7 +181,7 @@ async function execGraph(nodes, edges, scope, ctx, state, pathStr) {
     const key = nodePath
     if (ctx.resumeValues && ctx.resumeValues.has(key)) { done.set(n.id, ctx.resumeValues.get(key)); scope.nodes[n.id] = { outputs: done.get(n.id) } }
     else {
-      const out = await execNode(n, inputs, scope, ctx, state, nodePath)
+      const out = await execNode(n, inputs, scope, ctx, state, nodePath, { nodes, edges })
       done.set(n.id, out)
       scope.nodes[n.id] = { outputs: out }
       if (ctx.persist) ctx.persist(key, out)
@@ -151,12 +192,13 @@ async function execGraph(nodes, edges, scope, ctx, state, pathStr) {
       if (indeg.get(e.to) === 0) queue.push(byId.get(e.to))
     }
   }
+  throwIfCancelled(ctx.signal)
   return last
 }
 
-async function execNode(n, inputs, scope, ctx, state, nodePath) {
+async function execNode(n, inputs, scope, ctx, state, nodePath, graph = null) {
   if (++state.executions > (ctx.budget?.maxExecutions || FLOW_LIMITS.maxExecutions)) throw Error('执行次数超预算')
-  ctx.signal?.throwIfAborted()
+  throwIfCancelled(ctx.signal)
   const raw = n.params || {}
   const p = resolveParams(raw, scope)
   const kind = n.kind
@@ -187,6 +229,7 @@ async function execNode(n, inputs, scope, ctx, state, nodePath) {
       const items = []
       let iterations = 0
       for (let i = 0; i < max; i++) {
+        throwIfCancelled(ctx.signal)
         const ls = { item: items[i - 1], index: i, state: loopState }
         const sub = await execGraph(n.body?.nodes || [], n.body?.edges || [], childScope(scope, { loop: ls }), ctx, state, nodePath + '#' + i)
         iterations++
@@ -205,13 +248,19 @@ async function execNode(n, inputs, scope, ctx, state, nodePath) {
       let idx = 0
       const workers = Array.from({ length: conc }, async () => {
         while (idx < arr.length) {
+          throwIfCancelled(ctx.signal)
           const i = idx++
           const ls = { item: arr[i], index: i }
           try { results[i] = await execGraph(n.body?.nodes || [], n.body?.edges || [], childScope(scope, { loop: ls }), ctx, state, nodePath + '#' + i) }
-          catch (e) { if (p.onError === 'skip') results[i] = null; else throw e }
+          catch (e) {
+            // 取消与人工拒绝不是“单条失败”，不受 onError:'skip' 影响，必须终止整个运行。
+            if (ctx.signal?.aborted || e?.code === 'ECANCELLED' || e?.code === 'EHUMANREJECTED') throw e
+            if (p.onError === 'skip') results[i] = null; else throw e
+          }
         }
       })
       await Promise.all(workers)
+      throwIfCancelled(ctx.signal)
       return { items: results, count: arr.length }
     }
     case 'parallel': {
@@ -223,12 +272,22 @@ async function execNode(n, inputs, scope, ctx, state, nodePath) {
         ctx.signal?.addEventListener('abort', abortAll, { once: true })
         try {
           const attempts = branches.map(([k, b], i) => execGraph(b.nodes || [], b.edges || [], childScope(scope), { ...ctx, signal: controllers[i].signal }, state, nodePath + ':' + k).then((value) => ({ key: k, value })))
-          const winner = await Promise.any(attempts).catch((error) => { throw Error('并行分支全部失败', { cause: error }) })
+          const winner = await Promise.any(attempts).catch((error) => {
+            throwIfCancelled(ctx.signal)
+            const reasons = error?.errors || []
+            const rejected = reasons.find((r) => r?.code === 'EHUMANREJECTED')
+            if (rejected) throw rejected
+            throw Error('并行分支全部失败', { cause: error })
+          })
           controllers.forEach((controller) => { if (controller !== controllers[branches.findIndex(([k]) => k === winner.key)]) controller.abort('parallel-any-finished') })
+          throwIfCancelled(ctx.signal)
           return winner.value
         } finally { ctx.signal?.removeEventListener('abort', abortAll) }
       }
       const settled = await Promise.allSettled(branches.map(([k, b]) => execGraph(b.nodes || [], b.edges || [], childScope(scope), ctx, state, nodePath + ':' + k)))
+      throwIfCancelled(ctx.signal)
+      const rejected = settled.find((r) => r.status === 'rejected' && r.reason?.code === 'EHUMANREJECTED')
+      if (rejected) throw rejected.reason
       const failed = settled.find((result) => result.status === 'rejected')
       if (failed && p.onError !== 'skip') throw failed.reason
       const out = {}
@@ -236,28 +295,47 @@ async function execNode(n, inputs, scope, ctx, state, nodePath) {
       return out
     }
     case 'wait': {
-      await new Promise((resolve) => setTimeout(resolve, Math.min(p.ms || 0, 60000)))
+      const ms = Math.min(Math.max(Number(p.ms) || 0, 0), 60000)
+      await new Promise((resolve, reject) => {
+        if (ctx.signal?.aborted) return reject(cancelledError())
+        const onAbort = () => { clearTimeout(timer); reject(cancelledError()) }
+        const timer = setTimeout(() => { ctx.signal?.removeEventListener('abort', onAbort); resolve() }, ms)
+        ctx.signal?.addEventListener('abort', onAbort, { once: true })
+      })
       return { waited: p.ms || 0 }
     }
     case 'human': case 'approval': {
       if (!ctx.humanInput) throw Error('人工节点需要人工输入通道')
-      return await ctx.humanInput(n, p, { ...ctx, nodeId: n.id, nodePath })
+      // 唯一策略来源：引擎按显式 onReject / kind / 引用规则算出“拒绝是否终止”，
+      // 随 humanInput 上下文传给 flow-service（落入 waiting/waitingAll 与 SSE），UI 不再自行推断。
+      const onReject = p.onReject === 'stop' || p.onReject === 'continue' ? p.onReject : ''
+      const rejectStops = humanRejectStops({ ...n, params: { ...raw, onReject } }, graph, ctx.allNodes || [])
+      const value = await ctx.humanInput(n, p, { ...ctx, nodeId: n.id, nodePath, rejectStops, onReject })
+      if (isRejectedDecision(value) && rejectStops) {
+        // 审批门拒绝：终止普通后继并落 rejected 终态（不执行任何下游节点）。
+        const error = flowError('EHUMANREJECTED', '人工节点已拒绝：' + (p.prompt || p.title || n.id))
+        error.nodeId = n.id
+        error.nodePath = nodePath
+        throw error
+      }
+      return value
     }
     case 'code': case 'script': {
       const executeCode = ctx.runCode || ((options, context) => runCode(ctx.provider, options, context))
       const r = await executeCode({ language: p.language || 'python', code: p.code, scriptPath: p.scriptPath, inputs: p.inputs || inputs, interpreter: p.interpreter, cwd: p.cwd || ctx.cwd, timeoutMs: p.timeoutMs, envKey: p.envKey, cacheKey: p.cacheKey, env: p.env }, ctx)
+      throwIfCancelled(ctx.signal)
       if (!r.ok) throw Error('代码节点失败: ' + r.error)
       if (r.logs) state.logs.push({ nodeId: n.id, logs: r.logs })
       return r.outputs
     }
-    case 'search': return ctx.capability.invoke('web.search', { query: p.query }, ctx)
-    case 'fetch': return ctx.capability.invoke('web.fetch', { url: p.url }, ctx)
-    case 'http': return ctx.capability.invoke('http.request', p, ctx)
-    case 'model': case 'llm': return ctx.callModel ? ctx.callModel(p, inputs, ctx) : { text: '' }
-    case 'image': return ctx.media.generateImage(p, ctx)
-    case 'video': return ctx.media.submitVideo(p, ctx)
-    case 'tts': return ctx.media.synthesizeSpeech(p, ctx)
-    case 'asr': return ctx.media.transcribeAudio(p, ctx)
+    case 'search': return await thenCancel(ctx, ctx.capability.invoke('web.search', { query: p.query }, ctx))
+    case 'fetch': return await thenCancel(ctx, ctx.capability.invoke('web.fetch', { url: p.url }, ctx))
+    case 'http': return await thenCancel(ctx, ctx.capability.invoke('http.request', p, ctx))
+    case 'model': case 'llm': return await thenCancel(ctx, ctx.callModel ? ctx.callModel(p, inputs, ctx) : { text: '' })
+    case 'image': return await thenCancel(ctx, ctx.media.generateImage(p, ctx))
+    case 'video': return await thenCancel(ctx, ctx.media.submitVideo(p, ctx))
+    case 'tts': return await thenCancel(ctx, ctx.media.synthesizeSpeech(p, ctx))
+    case 'asr': return await thenCancel(ctx, ctx.media.transcribeAudio(p, ctx))
     case 'artifact': {
       if (!ctx.putArtifact) throw Error('产物节点需要资源服务')
       const value = p.value !== undefined ? p.value : inputs[Object.keys(inputs)[0]]
@@ -268,13 +346,20 @@ async function execNode(n, inputs, scope, ctx, state, nodePath) {
       const sub = ctx.loadFlow ? ctx.loadFlow(p.workflow) : null
       if (!sub) throw Error('子流程不存在: ' + p.workflow)
       const r = await runFlow(sub, p.params || {}, { ...ctx, callPath: nodePath + '>' + p.workflow, resumeValues: null })
+      throwIfCancelled(ctx.signal)
       return r.outputs
     }
     default: {
-      if (ctx.capability && ctx.capability.has(kind)) return ctx.capability.invoke(kind, p, ctx)
+      if (ctx.capability && ctx.capability.has(kind)) return await thenCancel(ctx, ctx.capability.invoke(kind, p, ctx))
       throw Error('未注册节点类型 ' + kind)
     }
   }
+}
+// 节点等待外部结果后，若期间已取消则不再把结果当成功继续。
+async function thenCancel(ctx, promise) {
+  const value = await promise
+  throwIfCancelled(ctx.signal)
+  return value
 }
 function childScope(scope, extra = {}) { return { ...scope, nodes: { ...scope.nodes }, ...extra } }
 function truthy(v) { return v !== false && v != null && v !== '' && v !== 0 }

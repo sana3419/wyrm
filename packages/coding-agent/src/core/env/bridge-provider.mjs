@@ -208,7 +208,7 @@ export class BridgeProvider {
             if (closed) return;
             closed = true;
             self.conn.unregisterChannel(ch);
-            onExit?.({ code: data.code ?? 0 });
+            onExit?.({ code: data.code ?? null });
           } else if (ev === "connection_lost") {
             if (closed) return;
             closed = true;

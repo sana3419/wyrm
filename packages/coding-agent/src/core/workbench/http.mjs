@@ -42,8 +42,12 @@ import {
 } from './agent-presets.mjs'
 import { resourceCatalog } from './catalog.mjs'
 import { gitChanges } from './git-changes.mjs'
-import { withFileHistory, prepareRewind, releaseHistory, restoreFiles } from '../tools/file-history.mjs'
+import { withFileHistory, prepareRewind, releaseHistory, restoreFiles, takeRecordedOp, finishTurnChanges } from '../tools/file-history.mjs'
 import { resolveSessionOptions, validateSessionPatch, permissionModes } from './session-options.mjs'
+import { resolveProjectPolicy, resolvePolicyForSession, publicPolicy, computeProjectRoot, setTrust, validInstructionChars, pickThinkingLevel, policyResolverReady, memoryResolverReady, MAX_INSTRUCTION_DEFAULT } from './project-policy.mjs'
+import * as checkpoints from './checkpoints.mjs'
+import { createMobileCompanion } from './mobile-companion.mjs'
+import { listProjectMemories, createProjectMemory, updateProjectMemory, setProjectMemoryEnabled, deleteProjectMemory } from './project-memory.mjs'
 import { probeMcp } from './mcp-probe.mjs'
 import { TerminalManager } from './terminal.mjs'
 import { deriveWorktree, branchOutcome, checkApplyConflicts, applyOutcome, clampPermission, withRepoLock, snapshotTree } from './branches.mjs'
@@ -150,6 +154,8 @@ if (!state) {
 const { sessions, config, projects } = state
 // 前端待发送附件登记：必须在启动恢复 pendingEdits（下方 restoreEdit）之前初始化。
 const clientPending = new Map() // clientId → { ids: Set<string>, persisted: Set<string>, at: number }（前端待发送附件登记）
+// 同 draftId 的并发创建合并到第一次请求（同步登记，避免双提交各建一个会话）。
+const pendingDrafts = new Map() // draftId → Promise<{ id }>
 const CLIENT_PENDING_TTL = 10 * 60 * 1000 // 前端每 2 分钟心跳续期；超时视为标签页已关闭/失联
 const PERSISTED_PENDING_GRACE = 7 * 24 * 60 * 60 * 1000 // 持久化草稿附件在标签页失联后的额外保护期
 const expiredPendingIds = new Set()
@@ -380,6 +386,44 @@ const jobs = new Scheduler(
   approvals = new Map(),
   clients = new Set()
 const mailbox = createMailbox(sessions, jobs, changed, wakeSession)
+// 手机远程 companion（默认不监听；仅 remote_start 后绑定 127.0.0.1；不持久化，桌面重启即撤销）。
+// 仅回环分享单个显式会话；手机消息先进入桌面待确认；完全访问模式会话拒绝手机提交（仅同步普通对话）。
+const mobileCompanion = createMobileCompanion({
+  onUpdate: (payload) => changed('remote_updated', payload.sessionId || undefined, payload),
+  getSession: (sid) => sessions.find((x) => x.id === sid && !x.deletedAt && !x.archivedAt) || null,
+  isBusy: (sid) => jobs.has(sid),
+  getRunId: (sid) => {
+    const job = jobs.get(sid)
+    return job ? (job.turnId || job.flowRunId || null) : null
+  },
+  getPermissionMode: (sid) => {
+    const target = sessions.find((x) => x.id === sid)
+    return target ? resolveSessionOptions(target, config).mode : ''
+  },
+  stopRun: (sid, runId) => {
+    const target = sessions.find((x) => x.id === sid && !x.deletedAt)
+    check(target, '会话已不可用')
+    const job = jobs.get(sid)
+    const current = job ? (job.turnId || job.flowRunId || null) : null
+    check(job && current && current === runId, '运行已变化或已结束')
+    stop(target, { scope: 'session' })
+    return true
+  },
+  acceptPrompt: (sid, text) => {
+    const target = sessions.find((x) => x.id === sid && !x.deletedAt && !x.archivedAt)
+    check(target, '会话已不可用')
+    if (resolveSessionOptions(target, config).mode === 'full') {
+      throw Object.assign(Error('该会话为完全访问模式，手机远程仅支持普通对话（只读/询问/计划），已拒绝该手机消息'), { rejectPending: true })
+    }
+    const value = String(text || '').trim()
+    check(value && Array.from(value).length <= 4000, '手机消息无效')
+    check(!value.startsWith('/'), '手机端不支持斜杠命令')
+    check(!jobs.has(sid), '会话正在运行，请等待完成后再确认')
+    assertWorkspaceNotRestoring(target)
+    void run(target, value, false, {}, false, null, []).catch((e) => console.error('手机远程消息执行失败:', e.message))
+    return true
+  },
+})
 // Explicit "send and request reply" only: start an idle main/branch session to
 // process its inbox. The woken run is marked so it can never request replies
 // itself — no infinite wake loops, no quota burn on plain delivery.
@@ -425,9 +469,104 @@ const runtimeManager = createRuntimeManager({ home, environments })
 const flowService = createFlowService({
   home, registry: plugins, environments, backend, store, runtimeManager,
   getModelDefaults: () => state.settings.modelDefaults,
-  onHumanWaiting: ({ runId, nodeId, nodePath, prompt }) => emit('flow_human_waiting', null, { runId, nodeId, nodePath, prompt }),
+  onHumanWaiting: ({ runId, nodeId, nodePath, prompt, rejectStops, onReject }) => emit('flow_human_waiting', null, { runId, nodeId, nodePath, prompt, rejectStops: rejectStops === true, onReject: onReject || '' }),
   onTaskChange: (task) => { if (task?.id) emit('task_updated', null, { task }) },
 })
+// 重启修复：flow-runs 是 Flow 运行的权威记录。启动时按记录纠正会话投影（同一 runId 以权威终态为准，
+// 避免已完成被写成 interrupted），补录崩溃窗口（250ms 防抖未落盘）缺失的会话运行历史与 lastRun。
+function reconcileFlowRuns() {
+  let dirty = false
+  let runs = []
+  try { runs = flowService.listRuns() } catch { return }
+  const byId = new Map(runs.map((r) => [r.runId, r]))
+  const bySession = new Map()
+  for (const run of runs) {
+    const owner = run?.sessionId ?? run?.owner ?? null
+    if (!owner) continue
+    if (!bySession.has(owner)) bySession.set(owner, [])
+    bySession.get(owner).push(run)
+  }
+  for (const s of sessions) {
+    const list = bySession.get(s.id) || []
+    // 1) lastRun：同一 runId 有权威记录时以记录状态为准（running 已由 flowService 启动归一为 interrupted）。
+    const last = s.lastRun
+    if (last?.id) {
+      const rec = byId.get(last.id)
+      if (rec) {
+        const want = rec.status || last.status
+        if (last.status !== want) { last.status = want; dirty = true }
+        if (want === 'interrupted' && !last.interruptedAt) { last.interruptedAt = rec.interruptedAt || Date.now(); dirty = true }
+        if (want === 'cancelled') {
+          if (!last.cancelledAt) { last.cancelledAt = rec.cancelledAt || Date.now(); dirty = true }
+          if (!s.stopped) { s.stopped = true; dirty = true }
+        }
+        if (want === 'rejected') {
+          if (!last.rejectedAt) { last.rejectedAt = rec.rejectedAt || Date.now(); dirty = true }
+          if (!last.rejectedNode && rec.rejectedNode) { last.rejectedNode = rec.rejectedNode; dirty = true }
+          if (!s.failed) { s.failed = true; dirty = true }
+        }
+        if (want === 'waiting' && rec.waiting && !last.waiting) { last.waiting = rec.waiting; dirty = true }
+        if (rec.updatedAt && (!last.updatedAt || rec.updatedAt > last.updatedAt)) { last.updatedAt = rec.updatedAt; dirty = true }
+      } else if (last.status === 'running') {
+        // 无权威记录可查的旧投影：仍按“无活动执行”归一为中断（旧 in_progress 已在上方处理）。
+        last.status = 'interrupted'; last.interruptedAt ??= Date.now(); dirty = true
+      }
+    }
+    // 2) 补录缺失的会话运行历史（不覆盖已有条目；按时间倒序，上限 100）。
+    s.runs ||= []
+    const existing = new Set(s.runs.map((r) => (typeof r === 'string' ? r : r?.id)))
+    let added = false
+    for (const run of list) {
+      if (existing.has(run.runId)) continue
+      const wf = run.workflow || {}
+      const wfId = run.workflowId || wf.id || null
+      const title = String(run.params?.question || (wfId && store.get(wfId)?.name) || wf.name || '工作流').slice(0, 60)
+      s.runs.push({ id: run.runId, title, time: run.createdAt || run.updatedAt || Date.now() })
+      existing.add(run.runId)
+      added = true
+    }
+    if (added) {
+      const timeOf = (r) => (typeof r === 'object' && r?.time) || 0
+      s.runs.sort((a, b) => timeOf(b) - timeOf(a))
+      if (s.runs.length > 100) s.runs.length = 100
+      dirty = true
+    }
+    // 3) 缺失的最新运行比现有 lastRun 更新时，按运行记录重建 lastRun（终态以记录为准）。
+    const newest = [...list].sort((a, b) => (b.createdAt || b.updatedAt || 0) - (a.createdAt || a.updatedAt || 0))[0]
+    if (newest) {
+      let existingTime = s.lastRun?.startedAt || s.lastRun?.updatedAt || s.lastRun?.created || 0
+      if (!existingTime && s.lastRun?.id) {
+        const rec = byId.get(s.lastRun.id)
+        existingTime = rec?.createdAt || rec?.updatedAt || s.runs.find((r) => (typeof r === 'string' ? r : r?.id) === s.lastRun.id)?.time || 0
+      }
+      const newestTime = newest.createdAt || newest.updatedAt || 0
+      if (!s.lastRun || (newest.runId !== s.lastRun.id && newestTime > existingTime)) {
+        const wf = newest.workflow || { nodes: [] }
+        const view = flowRunView(wf, { runId: newest.runId }, {
+          runId: newest.runId,
+          workflowId: newest.workflowId || wf.id || null,
+          sessionId: newest.sessionId ?? newest.owner ?? null,
+          environmentId: newest.environmentId || 'local',
+          cwd: newest.cwd,
+          model: newest.model || null,
+          params: newest.params || {},
+          startedAt: newest.createdAt || newest.updatedAt || Date.now(),
+        }, newest.status || 'interrupted', newest.error ? Error(newest.error) : null)
+        view.updatedAt = newest.updatedAt || view.updatedAt
+        if (newest.interruptedAt) view.interruptedAt = newest.interruptedAt
+        if (newest.cancelledAt) view.cancelledAt = newest.cancelledAt
+        if (newest.rejectedAt) view.rejectedAt = newest.rejectedAt
+        if (newest.rejectedNode) view.rejectedNode = newest.rejectedNode
+        if (newest.waiting) view.waiting = newest.waiting
+        s.lastRun = view
+        if (view.status === 'rejected' && !s.failed) s.failed = true
+        if (view.status === 'cancelled' && !s.stopped) s.stopped = true
+        dirty = true
+      }
+    }
+  }
+  if (dirty) { try { scheduleSave() } catch {} }
+}
 process.on('exit', () => flowService.stopTasks())
 // 目标环境路径解析：~ 按该环境 home 展开（远端 Bridge 不展开 ~）。
 async function realEnvPath(provider, p) {
@@ -469,6 +608,12 @@ function resolveHookConfig() {
 resolveHookConfig()
 let wfCache = null
 const templates = () => (wfCache ??= store.search(''))
+// UI 专用动作仅在对应后端实现就绪时对外声明（flow_derive 依赖 C 的 flowService.deriveFlow）。
+function advertisedActions() {
+  return [...SERVER_ACTIONS].filter((name) =>
+    (name !== 'flow_derive' || typeof flowService.deriveFlow === 'function') &&
+    (name !== 'plugin_preview' || typeof pluginsMgr.preview === 'function'))
+}
 function snapshot() {
   return {
     sessions,
@@ -485,7 +630,7 @@ function snapshot() {
     desktop: process.env.WYRM_DESKTOP === '1',
     platform: process.platform,
     build: buildInfo || { builtAt: null, source: true },
-    actions: [...SERVER_ACTIONS],
+    actions: advertisedActions(),
     recoveryNotice,
     models: backend.models,
     providers: backend.providers,
@@ -539,6 +684,8 @@ const scheduleSave = () => {
   saveTimer ??= setTimeout(flushState, 250)
 }
 process.on('exit', flushState)
+// 在持久化函数就绪后执行启动对账/补录（flowService 已在前面创建并完成 running→interrupted 归一）。
+reconcileFlowRuns()
 // Plan cards are authoritative messages generated here, never client-side
 // fabrications, so SSE message indexes and persisted history stay aligned.
 function syncPlanCards(s, approval) {
@@ -652,6 +799,11 @@ function stop(s, p = {}) {
       for (const a of approvals.values()) if (a.view.session === key) a.finish(false)
     })
     return
+  }
+  // 带 runId 时只允许停止该会话当前登记的那个 Flow 运行，避免过期/错误 runId 误停会话内的其他任务。
+  if (p.runId) {
+    const activeJob = jobs.get(s.id)
+    check(activeJob && activeJob.flowRunId === p.runId, '该运行不在当前会话运行中')
   }
   // Detach first: the current job's finally must not drain a cleared queue.
   if (p.scope === 'session') runQueue.delete(s.id)
@@ -850,6 +1002,115 @@ function mimeFor(file, paths = path) {
     }[ext] || 'application/octet-stream'
   )
 }
+// ── 受控位图读取（第二阶段图片闭环）─────────────────────────────────────────
+// 自动加载只允许：当前会话工作区内的相对路径位图（即使 full 模式也不放行外部文件）、
+// 当前会话工具结果里的图片块（结构化 toolCallId，不解析自然语言）、
+// 当前会话运行/消息拥有的资源 res-*。返回 data URL 仅在响应中，不写入 s.messages/workspace.json。
+const BITMAP_MIME_BY_EXT = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.bmp': 'image/bmp' }
+const MAX_INLINE_IMAGE_BYTES = 8 * 1024 * 1024
+const isBitmapMime = (m) => ['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/bmp'].includes(String(m || '').toLowerCase())
+const looksLikeExternalPath = (raw) => /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw) || raw === '~' || raw.startsWith('~/') || raw.startsWith('~\\')
+// 始终限定在会话工作区内（不因 full 模式放宽）：相对路径、无 .. 段、realpath 仍在 cwd 内。
+async function controlledWorkspacePath(s, provider, relativePath) {
+  const paths = provider.paths
+  const raw = String(relativePath ?? '')
+  check(raw && !raw.includes('\0'), '请提供图片路径')
+  check(!looksLikeExternalPath(raw), '仅支持会话工作区内的相对路径')
+  check(!paths.isAbsolute(raw), '仅支持会话工作区内的相对路径')
+  check(!raw.split(/[\\/]/).includes('..'), '路径越出工作区')
+  const root = await provider.fs.realpath(s.cwd)
+  const resolved = paths.resolve(root, raw)
+  check(paths.within(root, resolved), '路径越出工作区')
+  const target = await provider.fs.realpath(resolved)
+  check(paths.within(root, target), '路径越出工作区')
+  return { target, root, paths }
+}
+async function controlledWorkspaceImage(s, provider, relativePath) {
+  const { target, root, paths } = await controlledWorkspacePath(s, provider, relativePath)
+  const stat = await provider.fs.stat(target)
+  check(stat.type === 'file', '目标不是普通文件')
+  const mime = BITMAP_MIME_BY_EXT[paths.extname(target).toLowerCase()]
+  check(mime, '仅支持位图（png/jpeg/gif/webp/bmp）')
+  check(stat.size <= MAX_INLINE_IMAGE_BYTES, '图片超过 8MB 上限')
+  const chunks = []
+  let off = 0
+  while (off < stat.size) {
+    const r = await provider.fs.read(target, { offset: off, length: Math.min(256 * 1024, stat.size - off) })
+    if (!r.data.length) break
+    chunks.push(r.data)
+    off += r.data.length
+    if (r.eof) break
+  }
+  const data = Buffer.concat(chunks)
+  check(data.length > 0 && data.length <= MAX_INLINE_IMAGE_BYTES, '图片超过 8MB 上限')
+  return { path: paths.relative(root, target), mime, size: data.length, image: 'data:' + mime + ';base64,' + data.toString('base64') }
+}
+function sessionRunIds(s) {
+  return new Set([...(s.runs || []).map((r) => (typeof r === 'string' ? r : r?.id)), s.lastRun?.id].filter(Boolean))
+}
+// 资源归属：只认当前会话消息里的 artifact、会话自身 lastRun 投影，或当前会话 runs 的
+// run.json(result) / state.json(各节点输出) 中出现过的 res id；无可靠归属则不展示。
+function resourceOwnedBySession(s, id) {
+  const needle = '"' + id + '"'
+  const has = (v) => { try { return JSON.stringify(v ?? null).includes(needle) } catch { return false } }
+  if ((s.messages || []).some((m) => m.artifact?.id === id)) return true
+  if (has(s.lastRun)) return true
+  for (const rid of sessionRunIds(s)) {
+    if (!/^[a-f0-9-]{36}$/.test(rid)) continue
+    const dir = path.join(home, 'runs', rid)
+    if (has(load(path.join(dir, 'run.json'), null))) return true
+    if (has(load(path.join(dir, 'state.json'), null))) return true
+  }
+  return false
+}
+function loadToolResultImage(s, src) {
+  const toolCallId = typeof src.toolCallId === 'string' ? src.toolCallId : ''
+  check(toolCallId && toolCallId.length <= 200, '缺少工具调用 ID')
+  // 归属：该工具调用必须属于当前会话已投影的消息（结构化字段，不解析工具输出文本）。
+  const owner = (s.messages || []).some((m) => (m.tools || []).some((t) => t && t.id === toolCallId))
+  check(owner, '该图片不属于当前会话的工具结果')
+  check(s.file && fs.existsSync(s.file), '会话没有可读取的模型记录')
+  const manager = SessionManager.open(s.file, path.dirname(s.file))
+  const entry = manager
+    .getEntries()
+    .filter((e) => e.type === 'message' && e.message?.role === 'toolResult' && e.message?.toolCallId === toolCallId)
+    .at(-1)
+  check(entry, '找不到该工具结果的记录')
+  const blocks = (Array.isArray(entry.message.content) ? entry.message.content : []).filter((c) => c && c.type === 'image' && typeof c.data === 'string')
+  const index = Number.isInteger(src.index) ? src.index : 0
+  const block = blocks[index]
+  check(block, '该工具结果没有对应的图片')
+  const mime = String(block.mimeType || '').toLowerCase()
+  check(isBitmapMime(mime), '仅支持位图（png/jpeg/gif/webp/bmp）')
+  const size = Buffer.byteLength(block.data, 'base64')
+  check(size > 0 && size <= MAX_INLINE_IMAGE_BYTES, '图片超过 8MB 上限')
+  return { source: 'tool-result', toolCallId, index, mime, size, image: 'data:' + mime + ';base64,' + block.data }
+}
+function loadSessionResourceImage(s, src) {
+  const id = typeof src.id === 'string' ? src.id : ''
+  check(/^res-[A-Za-z0-9-]{1,80}$/.test(id), '资源 ID 无效')
+  check(resourceOwnedBySession(s, id), '资源不属于当前会话')
+  const meta = flowService.resources.getResource(home, id)
+  check(meta, '资源不存在')
+  const mime = String(meta.mimeType || '').toLowerCase()
+  check(isBitmapMime(mime), '仅支持位图（png/jpeg/gif/webp/bmp）')
+  check((meta.environmentId || LOCAL_ENV_ID) === envIdOf(s), '资源属于其他运行环境')
+  check(meta.size <= MAX_INLINE_IMAGE_BYTES, '图片超过 8MB 上限')
+  const r = flowService.resources.readResource(home, id, { maxBytes: MAX_INLINE_IMAGE_BYTES })
+  check(!r.truncated && r.size <= MAX_INLINE_IMAGE_BYTES, '图片超过 8MB 上限')
+  return { source: 'resource', id, name: meta.name || id, mime, size: r.size, image: 'data:' + mime + ';base64,' + r.data }
+}
+async function readSessionImage(s, p) {
+  const src = p && typeof p.source === 'object' && !Array.isArray(p.source) ? p.source : {}
+  const type = String(src.type || '')
+  if (type === 'workspace') {
+    const provider = await providerFor(s)
+    return { source: 'workspace', ...(await controlledWorkspaceImage(s, provider, src.path)) }
+  }
+  if (type === 'tool-result') return loadToolResultImage(s, src)
+  if (type === 'resource') return loadSessionResourceImage(s, src)
+  throw Error('未知图片引用类型')
+}
 function sessionArtifacts(s) {
   const items = []
   const seen = new Set()
@@ -968,13 +1229,13 @@ function projectEvent(s, job, { type, payload }) {
       if (s.runs.length > 100) s.runs.length = 100
     }
     if (type === 'workflow_finished') {
-      if (payload.status === 'failed') s.failed = true
+      if (payload.status === 'failed' || payload.status === 'rejected') s.failed = true
       if (['cancelled', 'skipped'].includes(payload.status)) s.stopped = true
       touchActivity(s)
       const m = message(
         s,
         '工作流' +
-          { completed: '已完成', failed: '执行失败', skipped: '已停止', cancelled: '已停止' }[payload.status] +
+          { completed: '已完成', failed: '执行失败', skipped: '已停止', cancelled: '已停止', rejected: '已被拒绝' }[payload.status] +
           '。',
         'assistant', job.turnId,
       )
@@ -1069,13 +1330,224 @@ async function createSessionBranchUnified(source, opts = {}) {
   }
   return result
 }
+// 项目规则/有效配置：每次打开轮次时解析一次并快照（修改/撤销只影响下一轮，不改变正在运行的会话提示）。
+function pluginInstructionFiles() {
+  try { return typeof pluginsMgr.instructionFiles === 'function' ? pluginsMgr.instructionFiles() || [] : [] } catch { return [] }
+}
+function policyForSession(s) {
+  const thinkingLevels = backend.models.find((m) => m.key === s.model)?.efforts || []
+  return resolvePolicyForSession({ home, session: s, globalSettings: state.settings, plugins: pluginsMgr, thinkingLevels })
+}
+function policyForTarget(target) {
+  const levels = target.session ? (backend.models.find((m) => m.key === target.session.model)?.efforts || []) : []
+  const preferences = { ...(target.preferences || {}) }
+  if (levels.length) preferences.supportedThinkingLevels = levels
+  return resolveProjectPolicy({
+    home, cwd: target.cwd, environmentId: target.environmentId, preferences,
+    globalSettings: state.settings, pluginInstructions: pluginInstructionFiles(),
+  })
+}
+// project_policy_get/set 的目标解析：会话按 id；草稿/无会话只接受已登记项目或现有会话的目录（不信任客户端任意路径）。
+function policyTarget(p) {
+  if (p.id != null) {
+    const target = sessions.find((x) => x.id === p.id && !x.deletedAt)
+    check(target, '会话不存在')
+    return { session: target, cwd: target.cwd, environmentId: envIdOf(target), preferences: target.preferences || {} }
+  }
+  const environmentId = p.environmentId || LOCAL_ENV_ID
+  const rawCwd = typeof p.cwd === 'string' ? p.cwd : ''
+  check(rawCwd && path.isAbsolute(rawCwd), '请先选择会话或已登记的项目目录')
+  let cwd = rawCwd
+  if (environmentId === LOCAL_ENV_ID) {
+    try { cwd = fs.realpathSync(rawCwd) } catch { throw Error('项目目录不存在') }
+  }
+  const same = (candidate) => {
+    if (candidate === rawCwd || candidate === cwd) return true
+    if (environmentId !== LOCAL_ENV_ID) return false
+    try { return fs.realpathSync(candidate) === cwd } catch { return false }
+  }
+  const known = projects.some((x) => envIdOf(x) === environmentId && same(x.cwd)) ||
+    sessions.some((x) => !x.deletedAt && envIdOf(x) === environmentId && same(x.cwd))
+  check(known, '只能查看已登记项目或会话的工作目录')
+  return { session: null, cwd, environmentId, preferences: {} }
+}
+// ── 工作区恢复互斥（检查点恢复期间阻止同一工作区新任务）──────────────────────────
+const restoringWorkspaces = new Map() // sessionId → { id, cwd, environmentId }
+function realCwdOf(s) { try { return fs.realpathSync(s.cwd) } catch { return s.cwd || '' } }
+function workspaceRootOf(s) {
+  try {
+    const info = computeProjectRoot({ cwd: s.cwd, environmentId: envIdOf(s), home })
+    return info.supported ? info.root : realCwdOf(s)
+  } catch { return realCwdOf(s) }
+}
+function pathsOverlap(a, b) {
+  if (!a || !b) return false
+  return a === b || a.startsWith(b + path.sep) || b.startsWith(a + path.sep)
+}
+function sameWorkspace(a, b) {
+  if (!a || !b) return false
+  if (envIdOf(a) !== envIdOf(b)) return false
+  const ca = realCwdOf(a), cb = realCwdOf(b)
+  if (pathsOverlap(ca, cb)) return true
+  const ra = workspaceRootOf(a), rb = workspaceRootOf(b)
+  return !!ra && !!rb && ra === rb
+}
+function workspaceBusyFor(target) {
+  for (const other of sessions) {
+    if (!other || other.deletedAt || other.id === target.id) continue
+    if (!jobs.has(other.id)) continue
+    if (sameWorkspace(target, other)) return other
+  }
+  return null
+}
+function workspaceRestoringFor(target) {
+  for (const entry of restoringWorkspaces.values()) {
+    if (entry.id === target.id) return true
+    if (sameWorkspace(target, entry)) return true
+  }
+  return false
+}
+function assertWorkspaceNotRestoring(target) {
+  if (target && workspaceRestoringFor(target)) throw Error('同一工作区正在恢复检查点，请稍后再试')
+}
+// ── 项目记忆动作辅助（用户数据区，按 env::真实根 隔离；仅本地可靠根）──────────────
+function memoryTarget(p) {
+  const target = policyTarget(p)
+  const rootInfo = computeProjectRoot({ cwd: target.cwd, environmentId: target.environmentId, home })
+  check(rootInfo.supported, rootInfo.reason || '项目记忆暂不可用')
+  return { target, root: rootInfo.root, environmentId: target.environmentId || LOCAL_ENV_ID }
+}
+function charCountOf(text) { return Array.from(String(text ?? '')).length }
+function publicMemoryItem(item) {
+  return {
+    id: item.id, title: item.title, content: item.content, chars: charCountOf(item.content),
+    enabled: item.enabled === true, createdAt: item.createdAt, updatedAt: item.updatedAt,
+  }
+}
+function emitMemoryUpdated(target, root, environmentId) {
+  changed('project_memory_updated', target.session?.id, {
+    sessionId: target.session?.id || null, root, environmentId, ...(target.session ? {} : { cwd: target.cwd }),
+  })
+}
+// 检查点动作目标：会话必须存在且未移入回收站（新增动作仅 UI，GLOBAL_ACTIONS 内自行校验）。
+function checkpointTarget(p) {
+  if (p.id == null) throw Error('请先选择会话')
+  const target = sessions.find((x) => x.id === p.id)
+  if (!target) throw Error('会话不存在')
+  if (target.deletedAt) throw Error('会话已移入回收站')
+  return target
+}
+// ── 上下文运行时解释（只读；字符与 token 分开，未知值不伪造）──────────────────────
+function contextExplain(s, base) {
+  const policy = policyForSession(s)
+  const windowKnown = !!(base?.contextWindow > 0)
+  const thresholdTokens = base?.threshold ?? null
+  const tokenTotal = base?.tokens ?? null
+  const measured = !!base?.measured
+  const tokenUsage = {
+    estimated: tokenTotal == null ? null : measured ? (base.trailingTokens ?? null) : tokenTotal,
+    measured: measured ? (base.usageTokens ?? null) : null,
+    percent: base?.percent ?? null,
+    source: tokenTotal == null ? 'unknown' : measured ? 'provider' : 'estimated',
+    providerAnchored: measured,
+  }
+  const rulesBudget = policy.budget || { used: 0, max: 0 }
+  const ruleFiles = policy.rules?.files || (Array.isArray(policy.files) ? policy.files : [])
+  const ruleDiagnostics = policy.rules?.diagnostics || (Array.isArray(policy.diagnostics) ? policy.diagnostics : [])
+  const mem = policy.memory || { items: [], diagnostics: [], budget: { used: 0, max: Math.max(0, (rulesBudget.max || 0) - (rulesBudget.used || 0)) } }
+  const memoryBudget = { used: mem.budget?.used || 0, max: mem.budget?.max ?? Math.max(0, (rulesBudget.max || 0) - (rulesBudget.used || 0)) }
+  const chars = {
+    instructions: {
+      enabled: policy.enabled === true,
+      root: policy.root || null,
+      supported: policy.supported === true,
+      reason: policy.reason || '',
+      budget: { used: rulesBudget.used || 0, max: rulesBudget.max || 0 },
+      files: ruleFiles,
+      diagnostics: ruleDiagnostics,
+      sources: policy.sources || {},
+    },
+    memory: {
+      enabled: policy.enabled === true,
+      projectEnabled: policy.enabled === true,
+      budget: memoryBudget,
+      items: (mem.items || []).map((it) => ({ id: it.id, title: it.title, chars: it.chars, status: it.status })),
+      diagnostics: mem.diagnostics || [],
+    },
+    total: { used: (rulesBudget.used || 0) + memoryBudget.used, max: rulesBudget.max || 0 },
+  }
+  const sectionNames = Array.isArray(base?.sections?.names) ? base.sections.names : []
+  const sectionChars = base?.sections?.chars && typeof base.sections.chars === 'object' ? base.sections.chars : {}
+  const hasSection = (name) => sectionNames.includes(name)
+  const pinned = []
+  if (hasSection('preamble') || hasSection('tools') || hasSection('rules')) {
+    pinned.push({
+      kind: 'tools', label: '系统提示与工具规则', source: 'system',
+      chars: (sectionChars.preamble || 0) + (sectionChars.tools || 0) + (sectionChars.rules || 0),
+      present: true, survivesCompaction: true,
+    })
+  }
+  if (hasSection('project_context')) {
+    pinned.push({
+      kind: 'rules', label: '项目规则与插件指令',
+      source: policy.enabled ? 'project' : 'stale-session',
+      chars: policy.enabled ? (rulesBudget.used || 0) : (sectionChars.project_context || 0),
+      present: true, survivesCompaction: true,
+    })
+    if (policy.enabled && (mem.items || []).length) {
+      pinned.push({ kind: 'memory', label: '项目记忆', source: 'memory', chars: memoryBudget.used, present: true, survivesCompaction: true })
+    }
+  }
+  if (hasSection('output_style')) {
+    const os = policy.sources?.outputStyle
+    pinned.push({
+      kind: 'outputStyle', label: '输出风格',
+      source: typeof os === 'string' ? os : (os?.source || 'default'),
+      chars: sectionChars.output_style || 0, present: true, survivesCompaction: true,
+    })
+  }
+  if (hasSection('skills')) pinned.push({ kind: 'skills', label: '技能', source: 'skills', chars: sectionChars.skills || 0, present: true, survivesCompaction: true })
+  const compaction = {
+    autoThresholdPercent: base?.compactPercent ?? null,
+    thresholdTokens,
+    afterCompaction: !!base?.afterCompaction,
+    hasSummary: !!base?.hasSummary,
+    providerAnchored: measured,
+    estimated: !measured,
+  }
+  const sources = [
+    { key: 'system', label: '系统提示与固定项', source: 'system', chars: Object.values(sectionChars).reduce((n, v) => n + (Number(v) || 0), 0), tokens: null },
+    { key: 'instructions', label: '项目规则与插件指令', source: policy.enabled ? 'project' : 'disabled', chars: rulesBudget.used || 0, tokens: null },
+    { key: 'memory', label: '项目记忆', source: policy.enabled && (mem.items || []).length ? 'memory' : 'disabled', chars: memoryBudget.used, tokens: null },
+    { key: 'conversation', label: '对话与工具结果', source: tokenUsage.source, chars: null, tokens: tokenTotal },
+  ]
+  const unknowns = []
+  if (!windowKnown) unknowns.push({ key: 'window', reason: '当前模型未配置上下文窗口' })
+  if (tokenTotal == null) unknowns.push({ key: 'tokens', reason: '暂无可用上下文估算（未连接模型或会话尚未打开）' })
+  else if (!measured) unknowns.push({ key: 'tokens.measured', reason: '模型尚未上报用量，当前为本地估算（含尾部消息估算）' })
+  if (!policy.supported) unknowns.push({ key: 'instructions', reason: policy.reason || '项目规则暂不可用' })
+  else if (policy.enabled && !policy.rules) unknowns.push({ key: 'instructions', reason: '规则解析器未就绪' })
+  if (policy.enabled && !memoryResolverReady()) unknowns.push({ key: 'memory', reason: '项目记忆模块未就绪' })
+  if (hasSection('project_context') && !policy.enabled) unknowns.push({ key: 'instructions.stale', reason: '当前对话仍保留上一轮的项目指令段；下一轮将按最新授权重建' })
+  return {
+    ...base,
+    window: {
+      model: s.model || '', contextWindow: windowKnown ? base.contextWindow : null,
+      thresholdPercent: base?.compactPercent ?? null, thresholdTokens,
+      known: windowKnown, source: windowKnown ? 'model' : 'unknown',
+    },
+    tokenUsage, chars, pinned, compaction, sources, unknowns,
+  }
+}
 function bindings(s, job) {
+  const policy = policyForSession(s)
   return {
     changed,
+    projectFiles: policy.agentsFiles,
     config: {
       ...resolveSessionOptions(s, config),
-      outputStyle: s.preferences?.outputStyle ?? state.settings.outputStyle,
-      thinkingLevel: effectiveEffort(s),
+      outputStyle: s.preferences?.outputStyle ?? policy.values.outputStyle,
+      thinkingLevel: effectiveEffort(s, policy.values.defaultThinking),
     },
     hooks: hooksConfig,
     scheduler: jobs,
@@ -1165,9 +1637,10 @@ function localRuntime(s, job, cwdOverride, provider) {
             runs: [],
             preferences: { permissionMode: mode },
           }
+          const parentBindings = bindings(s, job)
           const childBindings = {
-            ...bindings(s, job),
-            config: { ...resolveSessionOptions(s, config), mode, thinkingLevel: preset?.effort || effectiveEffort(s) },
+            ...parentBindings,
+            config: { ...parentBindings.config, mode, thinkingLevel: preset?.effort || effectiveEffort(s) },
             systemPrompt: preset?.systemPrompt || undefined,
             // Route the child's approvals back to the owning session, labelled.
             ask: (e, sig) => (job.controller.signal.aborted ? false : ask(s, { ...e, childName: info.name }, sig)),
@@ -1189,13 +1662,25 @@ function localRuntime(s, job, cwdOverride, provider) {
   })
   return runtime
 }
+// 规范化工作区相对 POSIX 路径（仅工作区内；否则 null）。用于 diff 消息与 TurnOp/TurnFile 的 path 字段。
+function relativePosixPath(cwd, input) {
+  if (!cwd || typeof input !== 'string' || !input) return null
+  try {
+    const rel = path.relative(path.resolve(cwd), path.resolve(cwd, input))
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return null
+    return rel.split(path.sep).join('/')
+  } catch { return null }
+}
 async function run(s, input, delegated = false, reviewOptions = {}, woken = false, edit = null, attachments = []) {
+  assertWorkspaceNotRestoring(s)
   const job = { controller: new AbortController(), parent: s.parentAgent, woken }
   const turnId = uid()
   job.turnId = turnId
   const turnStart = s.messages.length
   const signal = job.controller.signal
   let turnMessage
+  // 本轮 write/edit 的单次 op 记录（toolCallId ↔ 单次 +/− ↔ diff 消息 id），轮末并入 turnChanges.ops。
+  const opsLog = []
   jobs.set(s.id, job)
   try {
     s.updated = Date.now()
@@ -1297,29 +1782,47 @@ async function run(s, input, delegated = false, reviewOptions = {}, woken = fals
       const tools = new Map()
       job.tools = new Set()
       agent.subscribe((e) => {
+        const turnMeta = { turnId, turnStartedAt: turnMessage.time }
         if (e.type === 'message_update' && e.assistantMessageEvent.type === 'text_delta') {
           ensure().text += e.assistantMessageEvent.delta
-          emit('message_delta', s.id, { index, delta: e.assistantMessageEvent.delta })
+          emit('message_delta', s.id, { index, delta: e.assistantMessageEvent.delta, ...turnMeta })
         } else if (e.type === 'tool_execution_start') {
           const tool = { id: e.toolCallId, name: e.toolName, args: e.args, output: '', done: false }
           ;(ensure().tools ??= []).push(tool)
           tools.set(e.toolCallId, { tool, index })
           job.tools.add(e.toolCallId)
-          emit('tool_started', s.id, { index, tool })
+          emit('tool_started', s.id, { index, tool, toolCallId: e.toolCallId, ...turnMeta })
         } else if (e.type === 'tool_execution_end') {
           job.tools.delete(e.toolCallId)
           const record = tools.get(e.toolCallId)
           const tool = record?.tool
           tools.delete(e.toolCallId)
-          if (tool)
-            Object.assign(tool, { done: true, error: e.isError, output: extract(e.result).slice(0, 50000) })
-          const diff = e.result?.details?.diff
+          if (tool) {
+            // 结构化图片引用投影（只记元数据，不持久化 base64）：位图块来自工具结果本身，供前端按 toolCallId 受控读取。
+            const images = (Array.isArray(e.result?.content) ? e.result.content : [])
+              .filter((c) => c && c.type === 'image' && typeof c.data === 'string' && isBitmapMime(c.mimeType))
+              .map((c, index) => ({ index, mimeType: String(c.mimeType).toLowerCase(), size: Math.floor(c.data.length * 3 / 4) }))
+            Object.assign(tool, { done: true, error: e.isError, output: extract(e.result).slice(0, 50000), ...(images.length ? { images } : {}) })
+          }
+          // 单次 write/edit 关联：记录 op（toolCallId ↔ 规范化 path ↔ 单次 +/−），write 有实际变化时补发 diff 消息。
+          const fileTool = !!tool && (tool.name === 'write' || tool.name === 'edit')
+          const op = fileTool ? takeRecordedOp(turnMessage, tool.args?.path, s.cwd) : null
+          const canonicalPath = op?.path || relativePosixPath(s.cwd, tool?.args?.path)
+          const detailsDiff = e.result?.details?.diff
+          let lines = null
+          if (tool && !e.isError) {
+            if (detailsDiff) lines = detailsDiff.split('\n').map((l) => [l[0], l.slice(1).replace(/^\s*\d+ /, '')])
+            else if (op?.single?.status === 'changed' && op.single.lines?.length) lines = op.single.lines
+          }
           const added = []
-          if (diff && tool?.args?.path)
+          if (lines?.length && tool?.args?.path)
             added.push({
               role: 'diff',
               file: tool.args.path,
-              lines: diff.split('\n').map((l) => [l[0], l.slice(1).replace(/^\s*\d+ /, '')]),
+              ...(canonicalPath ? { path: canonicalPath } : {}),
+              toolCallId: e.toolCallId,
+              lines,
+              ...(op?.single?.truncated && !detailsDiff ? { truncated: true } : {}),
             })
           current = null
           const start = s.messages.length
@@ -1329,6 +1832,20 @@ async function run(s, input, delegated = false, reviewOptions = {}, woken = fals
             d.turnId = turnId
           }
           s.messages.push(...added)
+          if (fileTool && !(e.isError && !op && !added.length)) {
+            const single = op?.single
+            const fallbackChanged = !!added.length
+            const count = (sign) => (lines || []).filter((l) => l[0] === sign).length
+            opsLog.push({
+              toolCallId: e.toolCallId,
+              path: canonicalPath || '',
+              tool: tool.name,
+              status: single?.status || (fallbackChanged ? 'changed' : 'unknown'),
+              added: single ? single.added : fallbackChanged ? count('+') : null,
+              removed: single ? single.removed : fallbackChanged ? count('-') : null,
+              diffMessageId: added[0]?.id || null,
+            })
+          }
           scheduleSave()
           if (record)
             emit('tool_finished', s.id, {
@@ -1337,6 +1854,8 @@ async function run(s, input, delegated = false, reviewOptions = {}, woken = fals
               start,
               added,
               executing: job.tools.size > 0 || !!job.workflow,
+              toolCallId: e.toolCallId,
+              ...turnMeta,
             })
         } else if (e.type === 'message_end' && e.message.role === 'assistant') {
           if (current && e.message.usage) current.usage = e.message.usage
@@ -1382,6 +1901,11 @@ async function run(s, input, delegated = false, reviewOptions = {}, woken = fals
     } catch (e) {
       console.error('会话清理失败:', e.message)
     }
+    // 轮末净变更统计：首前→末后写入用户消息 turnChanges；随 session_updated 持久化，并由 run_finished 的 messages 切片送达前端。
+    if (turnMessage) {
+      try { finishTurnChanges(home, turnMessage, opsLog) }
+      catch (error) { console.error('轮末变更统计失败:', error.message) }
+    }
     if (jobs.get(s.id) === job) {
       if (edit) finishEdit(s, edit, signal.aborted)
       finishTopLevel(s)
@@ -1398,7 +1922,7 @@ const runQueue = new Map()
 const branchWaiters = new Map()
 function notifyBranchWaiters(id) { const set = branchWaiters.get(id); if (set) { for (const r of set) r(); branchWaiters.delete(id) } }
 function sessionStatus(x) {
-  if (jobs.has(x.id)) return 'running'
+  if (jobs.has(x.id)) return jobs.get(x.id)?.cancelling ? 'cancelling' : 'running'
   if (runQueue.get(x.id)?.length) return 'queued'
   if ([...approvals.values()].some((a) => a.view.session === x.id)) return 'waiting_approval'
   if (x.failed) return 'failed'
@@ -1429,6 +1953,7 @@ async function waitBranches(ids, mode = 'all', timeoutMs = 120000) {
   return { done: check(), branches: targets.map(branchView) }
 }
 async function startRun(s, p) {
+  assertWorkspaceNotRestoring(s)
   const controller = new AbortController()
   const job = { controller, turnId: uid() }
   const turnStart = s.messages.length
@@ -1443,17 +1968,21 @@ async function startRun(s, p) {
     emitRunState('run_started', s, turnStart)
     return await execute(s, p, turn)
   } catch (error) {
-    s.stopped = controller.signal.aborted
+    s.stopped = controller.signal.aborted || error?.code === 'ECANCELLED'
     s.failed = !s.stopped
-    message(s, s.stopped ? '工作流已停止。' : error.message, s.stopped ? 'assistant' : 'error', job.turnId)
+    // 取消/拒绝终态已由 executeFlowAction 写入会话消息，这里不重复追加。
+    if (error?.code !== 'ECANCELLED') message(s, s.stopped ? '工作流已停止。' : error.message, s.stopped ? 'assistant' : 'error', job.turnId)
     if (!s.stopped) throw error
   } finally {
     if (jobs.get(s.id) === job) {
-      finishTopLevel(s)
-      changed('session_updated', s.id, { resultRevision: s.resultRevision, activityAt: s.activityAt, failed: !!s.failed, stopped: !!s.stopped, title: s.title })
-      jobs.delete(s.id)
-      emitRunState('run_finished', s, turnStart)
-      drainQueue(s)
+      settleFlowJob(job, () => {
+        if (jobs.get(s.id) !== job) return
+        finishTopLevel(s)
+        changed('session_updated', s.id, { resultRevision: s.resultRevision, activityAt: s.activityAt, failed: !!s.failed, stopped: !!s.stopped, title: s.title })
+        jobs.delete(s.id)
+        emitRunState('run_finished', s, turnStart)
+        drainQueue(s)
+      })
     }
   }
 }
@@ -1466,6 +1995,8 @@ function drainQueue(s) {
 }
 async function resumeDirectory(s, runId) {
   check(s.runs.some((r) => (r.id ?? r) === runId), '运行不存在')
+  const flowRun = flowService.getRun(runId)
+  if (flowRun) throw flowResumeRedirectError(flowRun)
   const prior = store.history(runId)
   check(prior?.id === runId && prior.cwd, '运行记录缺少工作目录，无法续跑。')
   check((prior.environmentId || 'local') === envIdOf(s), '该运行属于其他运行环境，请在原环境会话中续跑。')
@@ -1490,7 +2021,9 @@ function flowRunView(wf, result, opts, status, error = null) {
   })
   return {
     id: result?.runId || opts.runId,
-    workflowId: wf?.id || null,
+    runId: result?.runId || opts.runId,
+    workflowId: wf?.id || opts.workflowId || null,
+    sessionId: opts.sessionId ?? null,
     name: wf?.name || 'Flow 工作流',
     status,
     params: opts.params || {},
@@ -1503,38 +2036,208 @@ function flowRunView(wf, result, opts, status, error = null) {
     ...(error ? { error: error.message } : {}),
   }
 }
-function publishFlowRun(s, wf, result, opts, status, error = null) {
+function publishFlowRun(s, wf, result, opts, status, error = null, job = null) {
   if (!s?.id) return
   const payload = flowRunView(wf, result, opts, status, error)
   // Reuse the same session projection as /run and model-driven workflows so the
   // inspector history, artifacts and completion message cannot drift apart.
-  projectEvent(s, { turnId: uid() }, { type: status === 'running' ? 'workflow_started' : 'workflow_finished', payload })
+  projectEvent(s, job || { turnId: uid() }, { type: status === 'running' ? 'workflow_started' : 'workflow_finished', payload })
 }
-async function executeFlowAction(s, p, mode) {
+function flowCancelledError() {
+  const error = Error('Flow 运行已停止')
+  error.code = 'ECANCELLED'
+  return error
+}
+// 拒绝终态（人工节点拒绝）由 C 引擎抛出并写入 run 记录；E 统一映射为 rejected，
+// 与 failed/cancelled 区分，且拒绝后的运行不得恢复或显示完成。
+const FLOW_REJECT_CODES = new Set(['EHUMANREJECTED', 'E_HUMAN_REJECTED', 'HUMAN_REJECTED', 'REJECTED'])
+const flowRejected = (error, prior) => (!!prior && prior.status === 'rejected') || FLOW_REJECT_CODES.has(error?.code)
+function newFlowRunId() {
+  return 'fr-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8)
+}
+// 活动 Flow 运行登记：runId → { controller, job, sessionId, environmentId }。flow_cancel 按 runId 精确中止对应控制器，
+// 晚到/过期 runId 不会触碰其它运行或会话当前任务；注册发生在任何异步操作之前（运行文件尚未落盘也可取消）。
+const activeFlowRuns = new Map()
+// 旧 resume 动作遇到 Flow 运行时的明确分流错误（旧 uuid 运行不走这里，保持原行为）。
+function flowResumeRedirectError(run) {
+  const status = run?.status || ''
+  if (status === 'rejected') return Error('该运行已被拒绝，不能恢复')
+  if (status === 'cancelled') return Error('该运行已取消，请重新运行（使用新的运行 ID）')
+  if (status === 'completed') return Error('运行已完成，无需续跑')
+  return Error('该运行由 Flow 画布运行，请在画布「运行恢复」中继续')
+}
+// 在登记作业之前同步解析并校验请求（无 await），非法输入不会把会话标成失败。
+// 恢复只按 runId 取 run 记录的冻结快照（不读当前编辑中的工作流），并校验归属：
+// sessionId（旧记录回落 owner）、workflowId（旧记录回落 workflow.id）、environmentId；
+// 等待审批（waiting/ready）可恢复，已拒绝（rejected）不可恢复。
+function resolveFlowRequest(s, p, mode) {
+  const runId = p.runId || newFlowRunId()
+  const sessionId = s?.id ?? null
+  if (mode === 'resume') {
+    const prior = flowService.getRun(runId)
+    check(prior, '运行不存在')
+    if (flowRejected(null, prior)) throw Error('该运行已被拒绝，不能恢复')
+    // 恢复状态门控：仅 waiting/ready/interrupted/failed 可恢复；cancelled/completed 等终态不允许隐式重放。
+    const priorStatus = prior.status || ''
+    const priorActive = typeof flowService.isActive === 'function' && flowService.isActive(runId)
+    if (priorStatus === 'cancelled') throw Object.assign(Error('该运行已取消，请重新运行（使用新的运行 ID）'), { code: 'ENOTRESUMABLE' })
+    if (priorStatus === 'completed') throw Object.assign(Error('运行已完成，无需恢复'), { code: 'ENOTRESUMABLE' })
+    if (priorStatus === 'running' && !priorActive) throw Object.assign(Error('运行正在执行或状态未知，无法恢复'), { code: 'ENOTRESUMABLE' })
+    if (!['waiting', 'ready', 'interrupted', 'failed', 'running'].includes(priorStatus)) throw Object.assign(Error('该运行当前状态不可恢复：' + priorStatus), { code: 'ENOTRESUMABLE' })
+    const priorSession = prior.sessionId ?? prior.owner ?? null
+    if (priorSession && sessionId && priorSession !== sessionId) throw Error('该运行属于其他会话，不能在此恢复')
+    if (p.sessionId && priorSession && p.sessionId !== priorSession) throw Error('运行所属会话不一致，不能恢复')
+    const priorWorkflowId = prior.workflowId ?? prior.workflow?.id ?? null
+    if (p.workflowId && priorWorkflowId && p.workflowId !== priorWorkflowId) throw Error('工作流与运行快照不一致，不能恢复')
+    const wf = prior.workflow || p.workflow || null
+    check(wf, '运行快照缺失，无法恢复')
+    const priorEnv = prior.environmentId || 'local'
+    if (p.environmentId && p.environmentId !== priorEnv) throw Error('运行环境不一致，不能恢复')
+    const owner = priorSession ?? sessionId
+    return {
+      runId,
+      wf,
+      opts: {
+        runId,
+        sessionId: owner,
+        workflowId: priorWorkflowId ?? wf.id ?? null,
+        environmentId: priorEnv,
+        cwd: prior.cwd || p.cwd || s.cwd,
+        owner,
+        model: prior.model || p.model || s.model || undefined,
+        params: p.params ?? prior.params ?? {},
+        startedAt: Date.now(),
+      },
+    }
+  }
+  // 同一 runId 不得重复新建或跨会话复用：已有运行记录或活动运行（含未落盘占位）一律要求新的运行 ID。
+  if (flowService.getRun(runId) || (typeof flowService.isActive === 'function' && flowService.isActive(runId)) || activeFlowRuns.has(runId))
+    throw Object.assign(Error('运行 ID 已存在，请使用新的运行 ID'), { code: 'EEXIST' })
   const wf = p.workflow || flowService.loadFlow(p.id)
   check(wf, '工作流不存在')
-  const runId = p.runId || ('fr-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8))
-  const opts = {
+  return {
     runId,
-    environmentId: p.environmentId || envIdOf(s),
-    cwd: p.cwd || s.cwd,
-    owner: s.id,
-    model: p.model || s.model || undefined,
-    params: p.params || {},
-    startedAt: Date.now(),
+    wf,
+    opts: {
+      runId,
+      sessionId,
+      workflowId: wf.id ?? null,
+      environmentId: p.environmentId || envIdOf(s),
+      cwd: p.cwd || s.cwd,
+      owner: sessionId,
+      model: p.model || s.model || undefined,
+      params: p.params || {},
+      startedAt: Date.now(),
+    },
   }
-  if (mode !== 'debug') publishFlowRun(s, wf, null, opts, 'running')
+}
+// 等待 Flow 调用，但停止作业后立即结束等待。底层调用仍挂着处理器：晚到的
+// resolve/reject 被忽略，取消后不可能再发布“已完成”。
+function awaitFlowWithAbort(promise, signal) {
+  if (!signal) return promise
+  if (signal.aborted) {
+    promise.catch(() => {})
+    return Promise.reject(flowCancelledError())
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => { cleanup(); reject(flowCancelledError()) }
+    const cleanup = () => signal.removeEventListener('abort', onAbort)
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then((value) => { cleanup(); resolve(value) }, (error) => { cleanup(); reject(error) })
+  })
+}
+async function executeFlowAction(s, p, mode, job = null, resolved = null) {
+  const { runId, wf, opts } = resolved || resolveFlowRequest(s, p, mode)
+  // 同步占位：在首个 await 之前登记/复用控制器。同一 runId 已有活动条目（如活动等待被恢复并入）时
+  // 复用其控制器，绝不覆盖已有控制器；会话附着运行复用 job.controller（stop/flow_cancel 共用同一 signal）。
+  const existingActive = activeFlowRuns.get(runId)
+  const controller = existingActive?.controller || job?.controller || new AbortController()
+  const signal = controller.signal
+  if (job && !job.flowRunId) job.flowRunId = runId
+  let entry = existingActive
+  if (!entry) {
+    entry = { controller, job, sessionId: s?.id ?? null, environmentId: opts.environmentId || null }
+    activeFlowRuns.set(runId, entry)
+  }
+  let execution
   try {
-    const result = mode === 'resume'
-      ? await flowService.resume(wf, p.params, opts)
+    if (mode !== 'debug') publishFlowRun(s, wf, null, opts, 'running', null, job)
+    const flowOpts = { ...opts, signal }
+    execution = Promise.resolve(mode === 'resume'
+      ? flowService.resume(wf, flowOpts.params, flowOpts)
       : mode === 'debug'
-        ? await flowService.debugNode(wf, p.nodeId, p.params, opts)
-        : await flowService.run(wf, p.params, opts)
-    if (mode !== 'debug') publishFlowRun(s, wf, result, opts, 'completed')
+        ? flowService.debugNode(wf, p.nodeId, flowOpts.params, flowOpts)
+        : flowService.run(wf, flowOpts.params, flowOpts))
+  } catch (error) {
+    if (!existingActive && activeFlowRuns.get(runId) === entry) activeFlowRuns.delete(runId)
+    throw error
+  }
+  // 记录真实引擎结束点：取消后作业要等它结束才注销，期间不允许同会话再次运行；活动登记同样等引擎落定才移除。
+  const engineDone = execution.then(() => undefined, () => undefined)
+  if (job) job.engineDone = engineDone
+  void engineDone.then(() => { if (activeFlowRuns.get(runId) === entry) activeFlowRuns.delete(runId) })
+  try {
+    const result = await awaitFlowWithAbort(execution, signal)
+    if (signal?.aborted) throw flowCancelledError()
+    if (mode !== 'debug') publishFlowRun(s, wf, result, opts, 'completed', null, job)
     return result
   } catch (error) {
-    if (mode !== 'debug') publishFlowRun(s, wf, null, opts, 'failed', error)
+    const cancelled = !!signal?.aborted || error?.code === 'ECANCELLED'
+    const rejected = !cancelled && flowRejected(error, null)
+    if (mode !== 'debug')
+      publishFlowRun(s, wf, null, opts, cancelled ? 'cancelled' : rejected ? 'rejected' : 'failed', cancelled ? null : error, job)
+    if (cancelled) throw flowCancelledError()
     throw error
+  }
+}
+// 作业清理：未取消时立即清理；已取消时保持作业登记（cancelling）直到真实引擎结束，
+// 避免引擎仍在运行就允许同会话再次执行。
+function settleFlowJob(job, cleanup) {
+  if (job.engineDone && job.controller.signal.aborted) {
+    job.cancelling = true
+    void job.engineDone.then(() => { job.cancelling = false; cleanup() })
+    return
+  }
+  cleanup()
+}
+// 所有会话 Flow 入口（run/resume/debug）登记作业：同会话一次只跑一个；可见于
+// busy/executing，运行期间归档/回收站/Git 变更会被拒绝，stop 可中止。同 runId 的
+// 恢复在同一会话内并入已运行作业，不重复执行；校验在合并前完成（归属不符直接拒绝）。
+async function runFlowAction(s, p, mode) {
+  if (!s?.id) return await executeFlowAction(s, p, mode)
+  assertWorkspaceNotRestoring(s)
+  const request = { ...p, runId: p.runId || newFlowRunId() }
+  const resolved = resolveFlowRequest(s, request, mode)
+  const existing = jobs.get(s.id)
+  if (existing) {
+    if (existing.cancelling) throw Error('会话正在停止，请等待当前运行结束后再试')
+    if (mode === 'resume' && existing.flowRunId === request.runId && existing.promise) return await existing.promise
+    throw Error('会话正在执行任务，请等待完成或先停止')
+  }
+  const job = { controller: new AbortController(), turnId: uid(), flowRunId: request.runId, workflow: false }
+  const turnStart = s.messages.length
+  jobs.set(s.id, job)
+  s.failed = s.stopped = false
+  emitRunState('run_started', s, turnStart)
+  try {
+    job.promise = executeFlowAction(s, request, mode, job, resolved)
+    return await job.promise
+  } catch (error) {
+    if (error?.code === 'ECANCELLED') { s.stopped = true; s.failed = false }
+    else if (mode !== 'debug') s.failed = true
+    throw error
+  } finally {
+    if (jobs.get(s.id) === job) {
+      settleFlowJob(job, () => {
+        if (jobs.get(s.id) !== job) return
+        if (job.controller.signal.aborted) s.stopped = true
+        finishTopLevel(s)
+        changed('session_updated', s.id, { resultRevision: s.resultRevision, activityAt: s.activityAt, failed: !!s.failed, stopped: !!s.stopped, title: s.title })
+        jobs.delete(s.id)
+        emitRunState('run_finished', s, turnStart)
+        drainQueue(s)
+      })
+    }
   }
 }
 async function execute(s, p, turn) {
@@ -1547,11 +2250,12 @@ async function execute(s, p, turn) {
   if (template && isFlowWorkflow(template)) {
     const result = await executeFlowAction(s, {
       workflow: template,
+      runId: p.runId,
       params: p.params,
       environmentId: envIdOf(s),
       cwd: job.cwd,
       model: s.model,
-    }, 'run')
+    }, 'run', job)
     return result.runId
   }
   const provider = await providerFor(s)
@@ -1584,25 +2288,25 @@ const GLOBAL_ACTIONS = new Set([
   'list_branches', 'inspect_branch', 'wait_branch', 'stop_branch', 'branch_task_save', 'branch_task_run', 'branch_task_clear',
   'settings_get', 'workspace_settings_get', 'session_settings_get', 'model_restore_auto', 'app_update_check',
   'agent_preset_list', 'agent_preset_save', 'agent_preset_delete', 'agent_preset_duplicate', 'agent_preset_restore_builtin',
-  'capability_search', 'capability_describe', 'capability_invoke', 'flow_list', 'flow_run_list', 'flow_run_get', 'flow_versions', 'flow_version_get', 'flow_restore', 'flow_save', 'flow_validate', 'flow_run', 'flow_resume', 'flow_debug', 'flow_human_resolve', 'flow_publish', 'flow_archive', 'flow_unarchive', 'flow_archive_list', 'flow_delete', 'resource_list', 'resource_read', 'resource_transfer', 'resource_release', 'task_list', 'task_get', 'task_poll', 'task_cancel', 'task_reconcile', 'media_image', 'media_video', 'media_tts', 'media_asr', 'preset_save', 'preset_list', 'preset_test', 'preset_delete', 'plugin_list', 'plugin_inspect', 'plugin_install', 'plugin_enable', 'plugin_disable', 'plugin_rollback', 'plugin_uninstall', 'plugin_index', 'runtime_discover', 'runtime_prepare', 'runtime_install', 'runtime_cleanup', 'runtime_scripts',
+  'capability_search', 'capability_describe', 'capability_invoke', 'flow_list', 'flow_run_list', 'flow_run_get', 'flow_versions', 'flow_version_get', 'flow_restore', 'flow_save', 'flow_validate', 'flow_derive', 'flow_run', 'flow_resume', 'flow_cancel', 'flow_debug', 'flow_human_resolve', 'flow_publish', 'flow_archive', 'flow_unarchive', 'flow_archive_list', 'flow_delete', 'resource_list', 'resource_read', 'resource_transfer', 'resource_release', 'task_list', 'task_get', 'task_poll', 'task_cancel', 'task_reconcile', 'media_image', 'media_video', 'media_tts', 'media_asr', 'preset_save', 'preset_list', 'preset_test', 'preset_delete', 'plugin_list', 'plugin_inspect', 'plugin_install', 'plugin_enable', 'plugin_disable', 'plugin_rollback', 'plugin_uninstall', 'plugin_index', 'plugin_preview', 'project_policy_get', 'project_policy_set', 'project_memory_list', 'project_memory_save', 'project_memory_set_enabled', 'project_memory_delete', 'checkpoint_list', 'checkpoint_create', 'checkpoint_rename', 'checkpoint_delete', 'checkpoint_preview', 'checkpoint_restore', 'remote_status', 'remote_start', 'remote_stop', 'remote_decide', 'runtime_discover', 'runtime_prepare', 'runtime_install', 'runtime_cleanup', 'runtime_scripts',
 ])
 // The capability contract the frontend checks against. Every name here must
 // have a case in action(); unknown names are rejected before any state change.
 const SERVER_ACTIONS = new Set([
   ...GLOBAL_ACTIONS,
   'git_checkout', 'session_cwd', 'create_worktree', 'cleanup_worktree', 'stop', 'cancel_queued', 'allow', 'steer',
-  'mark_read', 'compact', 'context_usage', 'context_policy', 'terminal_open', 'terminal_input', 'terminal_resize', 'terminal_close', 'terminal_read', 'terminal_list',
+  'mark_read', 'compact', 'context_usage', 'context_policy', 'terminal_open', 'terminal_input', 'terminal_resize', 'terminal_close', 'terminal_read', 'terminal_list', 'session_image',
   'list_peers', 'send_message', 'mail_seen', 'rewind_preview', 'rewind', 'export_session', 'approve_plan', 'reject_plan', 'child_log',
   'session_settings', 'pin', 'archive', 'delete_session', 'trash_session', 'restore_session', 'purge_session', 'clear_session',
   'move_session', 'history', 'start_child', 'prompt', 'plan', 'rename', 'fork', 'edit_message', 'fork_at', 'model', 'run', 'resume',
   'session_environment',
   'download_file', 'upload_file', 'transfer_file', 'model_restore_auto',
-  'capability_search', 'capability_describe', 'capability_invoke', 'flow_list', 'flow_run_list', 'flow_run_get', 'flow_versions', 'flow_version_get', 'flow_restore', 'flow_save', 'flow_validate', 'flow_run', 'flow_resume', 'flow_debug', 'flow_human_resolve', 'resource_list', 'resource_read', 'resource_transfer', 'resource_release', 'task_list', 'task_get', 'task_poll', 'task_cancel', 'task_reconcile', 'media_image', 'media_video', 'media_tts', 'media_asr', 'preset_save', 'preset_list', 'preset_test', 'preset_delete',
+  'capability_search', 'capability_describe', 'capability_invoke', 'flow_list', 'flow_run_list', 'flow_run_get', 'flow_versions', 'flow_version_get', 'flow_restore', 'flow_save', 'flow_validate', 'flow_run', 'flow_resume', 'flow_cancel', 'flow_debug', 'flow_human_resolve', 'resource_list', 'resource_read', 'resource_transfer', 'resource_release', 'task_list', 'task_get', 'task_poll', 'task_cancel', 'task_reconcile', 'media_image', 'media_video', 'media_tts', 'media_asr', 'preset_save', 'preset_list', 'preset_test', 'preset_delete',
   'create_branch_advanced', 'branch_task_save', 'branch_task_run', 'branch_task_clear', 'branch_diff', 'check_conflicts', 'apply_branch',
   'attachment_add', 'attachment_list', 'attachment_read', 'attachment_remove', 'attachment_materialize',
   'settings_get',
   'model_restore_auto',
-  'plugin_list', 'plugin_inspect', 'plugin_install', 'plugin_enable', 'plugin_disable', 'plugin_rollback', 'plugin_uninstall', 'plugin_index', 'flow_publish', 'runtime_discover', 'runtime_prepare', 'runtime_install', 'runtime_cleanup', 'runtime_scripts',
+  'plugin_list', 'plugin_inspect', 'plugin_install', 'plugin_enable', 'plugin_disable', 'plugin_rollback', 'plugin_uninstall', 'plugin_index', 'plugin_preview', 'project_policy_get', 'project_policy_set', 'project_memory_list', 'project_memory_save', 'project_memory_set_enabled', 'project_memory_delete', 'checkpoint_list', 'checkpoint_create', 'checkpoint_rename', 'checkpoint_delete', 'checkpoint_preview', 'checkpoint_restore', 'remote_status', 'remote_start', 'remote_stop', 'remote_decide', 'flow_publish', 'runtime_discover', 'runtime_prepare', 'runtime_install', 'runtime_cleanup', 'runtime_scripts',
 ])
 // 管理目录必须与动作契约一一对应：既不能收录未注册动作，也不能漏掉可对 Agent
 // 开放的动作（deny 名单是有意保留给用户的运行控制/审批动作）。启动即校验。
@@ -1644,6 +2348,7 @@ function purgeConversations(selected, handling = 'promote', keepIds = null) {
   return { purged: targets.size, branches: branches.length, branchHandling: handling }
 }
 function purgeSessionData(s, keepIds = null) {
+  void mobileCompanion.revoke(s.id)
   const others = sessions.filter((x) => x.id !== s.id)
   if (s.worktree?.creatorSessionId === s.id) {
     const linked = others.filter((x) => x.worktree?.path === s.worktree.path)
@@ -1674,15 +2379,20 @@ function purgeSessionData(s, keepIds = null) {
   const index = sessions.indexOf(s)
   if (index >= 0) sessions.splice(index, 1)
 }
-function effectiveEffort(item) {
+// 思考力度：会话显式偏好优先；否则按项目策略 defaultThinking（.wyrm/settings.local.json → .wyrm/settings.json → 全局）
+// 适配当前模型支持的级别；会话显式值不被当前模型支持时清除，不再把默认值烘焙进会话偏好（撤销/改配置下一轮生效）。
+function effectiveEffort(item, policyDefault) {
   const levels = backend.models.find((m) => m.key === item.model)?.efforts || []
-  return [item.preferences?.thinkingLevel, state.settings.defaultThinking].find((level) => levels.includes(level))
+  let fallback = policyDefault
+  if (fallback === undefined) {
+    try { fallback = policyForSession(item).values.defaultThinking } catch { fallback = state.settings.defaultThinking }
+  }
+  return pickThinkingLevel({ explicit: item.preferences?.thinkingLevel, policyDefault: fallback, globalDefault: state.settings.defaultThinking, levels })
 }
 function normalizeEffort(item) {
   if (!backend.models.some((m) => m.key === item.model)) return
-  const level = effectiveEffort(item)
-  if (level) item.preferences.thinkingLevel = level
-  else delete item.preferences.thinkingLevel
+  const levels = backend.models.find((m) => m.key === item.model)?.efforts || []
+  if (item.preferences?.thinkingLevel != null && !levels.includes(item.preferences.thinkingLevel)) delete item.preferences.thinkingLevel
 }
 function normalizeModelDefaults(patch, current = {}) {
   check(patch && typeof patch === 'object' && !Array.isArray(patch), 'modelDefaults 必须是对象')
@@ -1949,6 +2659,39 @@ function registeredSkill(name) {
 function failPresetNotFound() {
   throw Object.assign(Error('Agent 预设不存在'), { code: 'PRESET_NOT_FOUND' })
 }
+// 按 UTF-16 长度上限截断，但只在完整码点边界切开（不切断 emoji/扩展汉字的代理对）。
+// normalizeAgentPreset 以 String.length（UTF-16 单元）校验 64 字符上限，因此按单元计数。
+function sliceCodePoints(text, maxUnits) {
+  let out = ''
+  for (const ch of String(text ?? '')) {
+    if (out.length + ch.length > maxUnits) break
+    out += ch
+  }
+  return out.trimEnd()
+}
+// 复制预设：ID 后缀与「 副本」后缀都在 64 字符上限内预留，ID 保证唯一（不覆盖已有预设）。
+function duplicatePresetId(list, baseId, seed) {
+  const taken = new Set(list.map((x) => x.id))
+  const stemOf = (len) => String(baseId || 'preset').replace(/[^a-z0-9-]/g, '').replace(/^-+/, '').slice(0, Math.max(1, len)).replace(/-+$/, '') || 'preset'
+  let suffix = '-copy-' + seed
+  let id = stemOf(64 - suffix.length) + suffix
+  for (let i = 2; taken.has(id); i++) {
+    suffix = '-copy-' + seed + '-' + i
+    id = stemOf(64 - suffix.length) + suffix
+  }
+  return id.slice(0, 64)
+}
+function duplicatePresetName(list, name) {
+  const taken = new Set(list.map((x) => x.name))
+  const suffix = ' 副本'
+  let tail = suffix
+  let next = (sliceCodePoints(name, 64 - tail.length) || '预设') + tail
+  for (let i = 2; taken.has(next); i++) {
+    tail = suffix + ' ' + i
+    next = (sliceCodePoints(name, 64 - tail.length) || '预设') + tail
+  }
+  return next
+}
 function branchTaskSession(p) {
   const target = sessions.find((item) => item.id === (p.sessionId || p.id) && !item.deletedAt)
   check(target?.parent, '只能管理分支会话的任务')
@@ -2096,36 +2839,49 @@ async function action(p) {
       if (p.draftId) {
         const existing = sessions.find((x) => x.draftId === p.draftId && !x.deletedAt)
         if (existing) return { id: existing.id, duplicated: true }
+        // 同一 draftId 的重复提交（双击/重试）加入进行中的创建，不另建会话。
+        const inflight = pendingDrafts.get(p.draftId)
+        if (inflight) return { ...(await inflight), duplicated: true }
       }
-      const envId = p.environmentId || LOCAL_ENV_ID
-      if (!getEnvironment(home, envId)) throw Error('运行环境不存在，请重新选择')
-      const provider = await environments.getProvider(envId)
-      if (p.cwd === scratchCwd && envId === LOCAL_ENV_ID) fs.mkdirSync(scratchCwd, { recursive: true })
-      const cwd = await realEnvPath(provider, p.cwd || projects.find((x) => envIdOf(x) === envId)?.cwd || provider.info.home)
-      check((await provider.fs.stat(cwd)).type === 'dir', '工作目录不存在')
-      const item = blank(cwd)
-      item.environmentId = envId
-      item.draftId = p.draftId || uid()
-      item.model = p.model || state.settings.modelDefaults?.chat || state.settings.defaultModel || ''
-      item.preferences = { ...(state.workspacePreferences[workspaceKey(envId, cwd)] || {}), ...structuredClone(p.preferences || {}) }
-      if (item.preferences.permissionMode != null) check(permissionModes.includes(item.preferences.permissionMode), '权限模式无效')
-      normalizeEffort(item)
-      if (p.independent) await setupWorktree(item, p.branch)
-      else if (p.branch) {
-        check(/^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,80}$/.test(p.branch), '分支名无效')
-        await assertGitIdle(provider, cwd, envId)
-        await gitOutput(provider, cwd, p.createBranch ? ['switch', '-c', p.branch] : ['switch', '--no-guess', p.branch])
+      const create = async () => {
+        const envId = p.environmentId || LOCAL_ENV_ID
+        if (!getEnvironment(home, envId)) throw Error('运行环境不存在，请重新选择')
+        const provider = await environments.getProvider(envId)
+        if (p.cwd === scratchCwd && envId === LOCAL_ENV_ID) fs.mkdirSync(scratchCwd, { recursive: true })
+        const cwd = await realEnvPath(provider, p.cwd || projects.find((x) => envIdOf(x) === envId)?.cwd || provider.info.home)
+        check((await provider.fs.stat(cwd)).type === 'dir', '工作目录不存在')
+        assertWorkspaceNotRestoring({ cwd, environmentId: envId })
+        const item = blank(cwd)
+        item.environmentId = envId
+        item.draftId = p.draftId || uid()
+        item.model = p.model || state.settings.modelDefaults?.chat || state.settings.defaultModel || ''
+        item.preferences = { ...(state.workspacePreferences[workspaceKey(envId, cwd)] || {}), ...structuredClone(p.preferences || {}) }
+        if (item.preferences.permissionMode != null) check(permissionModes.includes(item.preferences.permissionMode), '权限模式无效')
+        normalizeEffort(item)
+        if (p.independent) await setupWorktree(item, p.branch)
+        else if (p.branch) {
+          check(/^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,80}$/.test(p.branch), '分支名无效')
+          await assertGitIdle(provider, cwd, envId)
+          await gitOutput(provider, cwd, p.createBranch ? ['switch', '-c', p.branch] : ['switch', '--no-guess', p.branch])
+        }
+        if (!projects.some((x) => x.cwd === item.cwd && envIdOf(x) === envId)) projects.push({ name: item.cwd === scratchCwd ? '临时工作区' : provider.paths.basename(item.cwd), cwd: item.cwd, environmentId: envId, ...(item.worktree ? { parentRoot: item.worktree.root, worktree: true } : {}) })
+        ensureWorkspace(home, envId, item.cwd)
+        touchEnvironment(home, envId)
+        sessions.unshift(item)
+        changed('session_created', item.id)
+        if (workflow) {
+          item.title = store.get(p.workflow).name
+          void startRun(item, p).catch((error) => console.error('首次工作流执行失败:', error.message))
+        } else void run(item, p.text.trim(), false, {}, false, null, p.attachments || []).catch((e) => console.error('首次会话执行失败:', e.message))
+        return { id: item.id }
       }
-      if (!projects.some((x) => x.cwd === item.cwd && envIdOf(x) === envId)) projects.push({ name: item.cwd === scratchCwd ? '临时工作区' : provider.paths.basename(item.cwd), cwd: item.cwd, environmentId: envId, ...(item.worktree ? { parentRoot: item.worktree.root, worktree: true } : {}) })
-      ensureWorkspace(home, envId, item.cwd)
-      touchEnvironment(home, envId)
-      sessions.unshift(item)
-      changed('session_created', item.id)
-      if (workflow) {
-        item.title = store.get(p.workflow).name
-        void startRun(item, p).catch((error) => console.error('首次工作流执行失败:', error.message))
-      } else void run(item, p.text.trim(), false, {}, false, null, p.attachments || []).catch((e) => console.error('首次会话执行失败:', e.message))
-      return { id: item.id }
+      if (!p.draftId) return await create()
+      // 在第一次 await 之前同步登记占位（先登记再启动 create），保证并发请求只能命中同一创建。
+      let settle
+      const task = new Promise((resolve, reject) => { settle = { resolve, reject } })
+      pendingDrafts.set(p.draftId, task)
+      create().then(settle.resolve, settle.reject)
+      try { return await task } finally { pendingDrafts.delete(p.draftId) }
     }
     case 'new': {
       const envId = p.environmentId || envIdOf(real)
@@ -2162,9 +2918,12 @@ async function action(p) {
       check(target?.worktree, '该会话没有独立工作目录')
       const provider = await providerFor(target)
       const dest = sessions.find((x) => x.id === (p.targetSessionId || s.id))
+      check(dest, '目标会话不存在')
       check(envIdOf(target) === envIdOf(dest), '跨环境成果整合暂未支持：来源与目标须在同一运行环境（避免操作错误机器）。')
-      const callerId = p.id || s.id
-      check((!jobs.has(dest.id) && !runQueue.get(dest.id)?.length) || dest.id === callerId, '目标会话正在运行，不能整合成果')
+      // 目标工作区有会话运行/排队时一律拒绝（包括调用方就是目标会话的情况），
+      // 与 git_checkout/create_worktree 的 assertGitIdle 保持一致。
+      check(!jobs.has(dest.id) && !runQueue.get(dest.id)?.length, '目标会话正在运行或排队，不能整合成果')
+      await assertGitIdle(provider, dest.cwd, envIdOf(dest))
       return await applyOutcome(provider, target.worktree, dest.cwd, gitRaw, { overwrite: p.overwrite === true })
     }
     case 'create_worktree':
@@ -2358,12 +3117,20 @@ async function action(p) {
       changed('session_updated', s.id, { compactPercent: s.compactPercent })
       return { ok: true }
     }
-    case 'context_usage':
-      return backend.contextUsage(s, jobs.get(s.id)?.agent?.sessionManager)
+    case 'context_usage': {
+      const base = await backend.contextUsage(s, jobs.get(s.id)?.agent?.sessionManager)
+      return contextExplain(s, base)
+    }
     case 'terminal_open': {
       check(!p.expectedCwd || p.expectedCwd === s.cwd, '工作目录已变化，请重新确认')
       const provider = await providerFor(s)
-      const terminal = terminals.open(s.id, s.cwd, (terminalId, data, sequence) => emit('terminal_output', s.id, { terminalId, data, sequence }), provider)
+      // 第四参 end（R 的终端结束契约）原样透传：仅结束事件携带，普通输出事件保持旧载荷。
+      const terminal = terminals.open(
+        s.id,
+        s.cwd,
+        (terminalId, data, sequence, end) => emit('terminal_output', s.id, end === undefined ? { terminalId, data, sequence } : { terminalId, data, sequence, end }),
+        provider,
+      )
       emitTerminals(s.id)
       return terminal
     }
@@ -2381,7 +3148,9 @@ async function action(p) {
       emitTerminals(s.id)
       return { ok: true }
     case 'terminal_read':
-      return { output: terminals.read(p.terminalId, s.id, p.lines), currentCwd: await terminals.currentDirectory(p.terminalId, s.id), sequence: terminals.get(p.terminalId, s.id).sequence || 0 }
+      // R 的 terminals.snapshot 返回 { output, currentCwd, sequence, end }（async，含结束态）。
+      return await terminals.snapshot(p.terminalId, s.id, p.lines)
+    case 'session_image': return await readSessionImage(s, p)
     case 'terminal_list':
       return { items: [...terminals.terminals.values()].filter((t) => t.sessionId === s.id).map((t) => ({ terminalId: t.id, cwd: t.cwd })) }
     case 'list_files': {
@@ -2411,7 +3180,8 @@ async function action(p) {
     }
     case 'preview_file': {
       const provider = await providerFor(s)
-      const file = await safeWorkspacePath(s, p.relativePath)
+      // workspaceOnly: 自动加载路径——即使 full 模式也强制限定会话工作区内（相对路径、无 ..、realpath 在 cwd 内）。
+      const file = p.workspaceOnly === true ? (await controlledWorkspacePath(s, provider, p.relativePath)).target : await safeWorkspacePath(s, p.relativePath)
       const stat = await provider.fs.stat(file)
       check(stat.type === 'file', '目标不是普通文件')
       let mime = mimeFor(file, provider.paths)
@@ -2563,15 +3333,31 @@ async function action(p) {
       const list = state.settings.agentPresets ||= []
       const source = list.find((x) => x.id === p.id)
       if (!source) failPresetNotFound()
-      const preset = normalizeAgentPreset({ ...source, id: source.id + '-copy-' + Date.now().toString(36), name: source.name + ' 副本' }, null)
+      const preset = normalizeAgentPreset({
+        ...source,
+        id: duplicatePresetId(list, source.id, Date.now().toString(36)),
+        name: duplicatePresetName(list, source.name),
+      }, null)
       list.push(preset)
       changed('settings_updated')
       return publicAgentPreset(preset)
     }
     case 'agent_preset_restore_builtin': {
       const list = state.settings.agentPresets ||= []
-      for (const builtin of BUILTIN_AGENT_PRESETS) {
-        if (!list.some((x) => x.id === builtin.id)) list.push(structuredClone(builtin))
+      // 按指定内置 ID 恢复（可传 id 字符串、ids 数组或 id 数组）；缺省恢复全部内置。
+      // 已存在的内置原位替换为出厂默认，缺失的追加；其它条目不受影响。
+      const requested = p.id ?? p.ids
+      const ids = requested == null
+        ? BUILTIN_AGENT_PRESETS.map((x) => x.id)
+        : (Array.isArray(requested) ? requested : [requested]).map(String)
+      check(ids.length > 0, '请提供要恢复的内置预设 ID')
+      for (const id of ids) {
+        const builtin = BUILTIN_AGENT_PRESETS.find((x) => x.id === id)
+        check(builtin, '内置预设不存在：' + id)
+        const fresh = structuredClone(builtin)
+        const index = list.findIndex((x) => x.id === id)
+        if (index >= 0) list[index] = fresh
+        else list.push(fresh)
       }
       changed('settings_updated')
       return { items: list.map(publicAgentPreset) }
@@ -2589,7 +3375,7 @@ async function action(p) {
     case 'session_settings_get': {
       const t = sessions.find((x) => x.id === (p.sessionId || s.id))
       check(t, '会话不存在')
-      return { sessionId: t.id, preferences: t.preferences || {}, effective: resolveSessionOptions(t, config), model: t.model, environmentId: envIdOf(t) }
+      return { sessionId: t.id, preferences: t.preferences || {}, effective: resolveSessionOptions(t, config), effectiveThinking: effectiveEffort(t), model: t.model, environmentId: envIdOf(t) }
     }
     case 'list_branches': {
       const root = conversationRoot(real || s, sessions)
@@ -2689,9 +3475,44 @@ async function action(p) {
       return saved
     }
     case 'flow_validate': return { errors: flowService.validate(p.workflow) }
-    case 'flow_run': return executeFlowAction(real || s, p, 'run')
-    case 'flow_resume': return executeFlowAction(real || s, p, 'resume')
-    case 'flow_debug': return executeFlowAction(real || s, p, 'debug')
+    case 'flow_derive': {
+      // UI 专用派生：来源字段统一为 sourceWorkflowId，不复用通用 id（避免与会话 id 冲突）。
+      const sourceWorkflowId = typeof p.sourceWorkflowId === 'string' ? p.sourceWorkflowId.trim() : ''
+      check(sourceWorkflowId, '请提供来源工作流 ID（sourceWorkflowId）')
+      const name = typeof p.name === 'string' ? p.name.trim() : undefined
+      if (name != null && name.length > 100) throw Error('名称最多 100 个字符')
+      check(flowService.loadFlow(sourceWorkflowId), '来源工作流不存在：' + sourceWorkflowId)
+      check(typeof flowService.deriveFlow === 'function', '工作流派生尚未就绪：flow-service 未提供 deriveFlow')
+      const derived = await flowService.deriveFlow(sourceWorkflowId, name || undefined)
+      check(derived && derived.id && derived.id !== sourceWorkflowId, '派生失败：未返回独立的工作流 ID')
+      wfCache = null
+      changed('workflows_updated')
+      return derived
+    }
+    case 'flow_run': return await runFlowAction(real || s, p, 'run')
+    case 'flow_resume': return await runFlowAction(real || s, p, 'resume')
+    case 'flow_cancel': {
+      check(typeof p.runId === 'string' && p.runId.trim(), '缺少运行 ID')
+      const runId = p.runId.trim()
+      const run = flowService.getRun(runId)
+      const entry = activeFlowRuns.get(runId)
+      if (!run && !entry) throw Error('运行不存在')
+      // 归属校验：运行属于某会话时必须带同一会话（id 或 sessionId）；无会话运行（sessionId/owner 为空）凭 runId 精确停止。
+      const owner = run ? (run.sessionId ?? run.owner ?? null) : entry.sessionId ?? null
+      const callerSession = real?.id || (typeof p.sessionId === 'string' && p.sessionId ? p.sessionId : null) || (typeof p.id === 'string' && p.id ? p.id : null)
+      if (owner && callerSession !== owner) throw Error('该运行属于其他会话，不能在此停止')
+      if (p.environmentId && (run?.environmentId || entry?.environmentId) && p.environmentId !== (run?.environmentId || entry?.environmentId))
+        throw Error('运行环境不一致，不能停止')
+      if (entry) {
+        // 已接收取消请求（signal 已 abort）≠ 引擎已终止：返回 cancelling，真实终止以 flow_run_get 终态为准。
+        if (entry.controller.signal.aborted) return { cancelled: true, runId, accepted: true, already: true, status: 'cancelling' }
+        entry.controller.abort()
+        return { cancelled: true, runId, accepted: true, status: 'cancelling' }
+      }
+      // 过期/终态 runId：幂等返回当前状态，不触碰任何其它运行或会话任务。
+      return { cancelled: false, runId, status: run?.status || 'unknown' }
+    }
+    case 'flow_debug': return await runFlowAction(real || s, p, 'debug')
     case 'flow_human_resolve': return { resolved: flowService.resolveHuman(p.runId, p.nodeId, p.value ?? { approved: p.approved !== false }, p.nodePath) }
     case 'resource_list': return resources_list(p)
     case 'resource_read': return flowService.resources.readResource(home, p.id, { maxBytes: p.maxBytes })
@@ -2718,6 +3539,12 @@ async function action(p) {
     case 'preset_list': return flowService.presets.list()
     case 'preset_test': return flowService.media.testPreset(p, { owner: (real || s)?.id, environmentId: p.environmentId || envIdOf(real || s) })
     case 'preset_delete': return { deleted: flowService.presets.remove(p.id) }
+    case 'plugin_preview': {
+      // UI 专用只读预检：直接调用 B 的 preview(source)，不安装、不执行、不改状态。
+      check(typeof pluginsMgr.preview === 'function', '当前版本不支持插件预检')
+      check(typeof p.source === 'string' ? p.source.trim().length > 0 : (p.source && typeof p.source === 'object' && !Array.isArray(p.source)), '插件来源无效')
+      return pluginsMgr.preview(p.source)
+    }
     case 'plugin_list': return pluginsMgr.list()
     case 'plugin_inspect': return pluginsMgr.inspect(p.id)
     case 'plugin_install': return pluginsMgr.install(p.source, { approved: p.approved === true })
@@ -2910,7 +3737,22 @@ async function action(p) {
       return { rejected: true }
     }
     case 'session_settings': {
-      const patch = validateSessionPatch(p.patch)
+      check(p.patch && typeof p.patch === 'object' && !Array.isArray(p.patch), '会话设置无效')
+      // v1 白名单：会话可覆盖 context.maxInstructionChars（整数 1024..65536，null 清除）；其余键走原校验。
+      const rawPatch = { ...p.patch }
+      let contextPatch = null, hasContextPatch = false
+      if (Object.hasOwn(rawPatch, 'context')) {
+        hasContextPatch = true
+        contextPatch = rawPatch.context
+        delete rawPatch.context
+        if (contextPatch != null) {
+          check(typeof contextPatch === 'object' && !Array.isArray(contextPatch), '会话设置无效')
+          for (const key of Object.keys(contextPatch)) check(key === 'maxInstructionChars', '不支持的会话设置：context.' + key)
+          if (Object.hasOwn(contextPatch, 'maxInstructionChars') && contextPatch.maxInstructionChars != null)
+            check(validInstructionChars(contextPatch.maxInstructionChars), 'context.maxInstructionChars 需为 1024 至 65536 的整数')
+        }
+      }
+      const patch = validateSessionPatch(rawPatch)
       if (p.model != null) check(p.model === s.model, '当前模型已切换，请重新选择思考强度')
       if (patch.thinkingLevel != null)
         check(backend.models.find((m) => m.key === s.model)?.efforts?.includes(patch.thinkingLevel), '当前模型不支持该推理力度')
@@ -2920,6 +3762,18 @@ async function action(p) {
       for (const [key, value] of Object.entries(patch)) {
         if (value == null) delete s.preferences[key]
         else s.preferences[key] = value
+      }
+      if (hasContextPatch) {
+        if (contextPatch == null) delete s.preferences.context
+        else {
+          const next = { ...(s.preferences.context || {}) }
+          if (Object.hasOwn(contextPatch, 'maxInstructionChars')) {
+            if (contextPatch.maxInstructionChars == null) delete next.maxInstructionChars
+            else next.maxInstructionChars = contextPatch.maxInstructionChars
+          }
+          if (Object.keys(next).length) s.preferences.context = next
+          else delete s.preferences.context
+        }
       }
       changed('session_updated', s.id, { preferences: structuredClone(s.preferences) })
       return resolveSessionOptions(s, config)
@@ -2936,6 +3790,7 @@ async function action(p) {
         check(!runQueue.get(s.id)?.length, '请先取消或清空排队任务')
       }
       s.archivedAt = p.value === true ? Date.now() : null
+      if (p.value === true) void mobileCompanion.revoke(s.id)
       changed(p.value === true ? 'session_archived' : 'session_restored', s.id)
       return
     case 'trash_session':
@@ -2944,6 +3799,7 @@ async function action(p) {
       check(real && !real.deletedAt, '会话不存在')
       check(!jobs.has(real.id) && !runQueue.get(real.id)?.length, '请先停止运行并清空该会话的队列')
       releaseSessionResources(real)
+      void mobileCompanion.revoke(real.id)
       real.deletedAt = Date.now()
       changed('session_deleted', real.id)
       return { deleted: true, permanent: false }
@@ -3082,8 +3938,25 @@ async function action(p) {
     case 'settings_update': {
       if (p.mode != null) check(permissionModes.includes(p.mode), '权限模式无效')
       if (Object.hasOwn(p, 'defaultModel')) check(typeof p.defaultModel === 'string', 'defaultModel 必须是字符串')
-      const allowed = ['outputStyle', 'concurrency', 'maxDepth', 'autoTitle', 'notifications', 'retry', 'allow', 'deny', 'defaultWorktree', 'worktreeRoot', 'branchPrefix', 'protectedBranches', 'defaultModel', 'modelDefaults', 'defaultThinking']
-      for (const key of allowed) if (key !== 'modelDefaults' && Object.hasOwn(p, key)) state.settings[key] = p[key]
+      const allowed = ['outputStyle', 'concurrency', 'maxDepth', 'autoTitle', 'notifications', 'retry', 'allow', 'deny', 'defaultWorktree', 'worktreeRoot', 'branchPrefix', 'protectedBranches', 'defaultModel', 'modelDefaults', 'defaultThinking', 'context']
+      for (const key of allowed) if (key !== 'modelDefaults' && key !== 'context' && Object.hasOwn(p, key)) state.settings[key] = p[key]
+      if (Object.hasOwn(p, 'context')) {
+        // v1 白名单：仅规则预算 context.maxInstructionChars（整数 1024..65536）；其他键拒绝。
+        if (p.context == null) delete state.settings.context
+        else {
+          check(p.context && typeof p.context === 'object' && !Array.isArray(p.context), 'context 设置无效')
+          for (const key of Object.keys(p.context)) check(key === 'maxInstructionChars', '不支持的 context 设置：' + key)
+          const next = { ...(state.settings.context || {}) }
+          if (Object.hasOwn(p.context, 'maxInstructionChars')) {
+            if (p.context.maxInstructionChars == null) delete next.maxInstructionChars
+            else {
+              check(validInstructionChars(p.context.maxInstructionChars), 'context.maxInstructionChars 需为 1024 至 65536 的整数')
+              next.maxInstructionChars = p.context.maxInstructionChars
+            }
+          }
+          state.settings.context = next
+        }
+      }
       if (Object.hasOwn(p, 'defaultModel')) {
         state.settings.defaultModel = p.defaultModel.trim()
         state.settings.modelDefaults.chat = state.settings.defaultModel
@@ -3122,6 +3995,134 @@ async function action(p) {
       Object.assign(config, { mode: p.mode, write: !!p.write, shell: !!p.shell, web: !!p.web })
       break
     }
+    case 'project_policy_get': {
+      const target = policyTarget(p)
+      return publicPolicy(policyForTarget(target))
+    }
+    case 'project_policy_set': {
+      const target = policyTarget(p)
+      check(typeof p.enabled === 'boolean', 'enabled 必须为布尔值')
+      const rootInfo = computeProjectRoot({ cwd: target.cwd, environmentId: target.environmentId, home })
+      check(rootInfo.supported, rootInfo.reason || '项目规则暂不可用')
+      check(typeof p.root === 'string' && p.root, '缺少项目根')
+      let givenRoot = p.root
+      try { givenRoot = fs.realpathSync(p.root) } catch {}
+      check(givenRoot === rootInfo.root, '项目根与当前项目不一致，请刷新后重试')
+      if (p.enabled === true) check(policyResolverReady(), '项目规则解析器未就绪，暂不能启用项目规则')
+      setTrust(home, { environmentId: target.environmentId, root: rootInfo.root, enabled: p.enabled })
+      const policy = policyForTarget(target)
+      changed('project_policy_updated', target.session?.id, {
+        sessionId: target.session?.id || null, root: rootInfo.root, environmentId: target.environmentId, enabled: p.enabled,
+      })
+      return publicPolicy(policy)
+    }
+    case 'project_memory_list': {
+      const { target, root, environmentId } = memoryTarget(p)
+      const listed = listProjectMemories(home, { environmentId, root })
+      const policy = policyForTarget(target)
+      const rulesBudget = policy.budget || { used: 0, max: 0 }
+      const memBudget = policy.memory?.budget || { used: 0, max: Math.max(0, (rulesBudget.max || 0) - (rulesBudget.used || 0)) }
+      const memoryUsed = memBudget.used || 0
+      const used = (rulesBudget.used || 0) + memoryUsed
+      return {
+        root, environmentId, supported: true, enabled: policy.enabled === true, reason: policy.reason || '',
+        items: (listed.items || []).map(publicMemoryItem),
+        budget: { max: rulesBudget.max || 0, used, remaining: Math.max(0, (rulesBudget.max || 0) - used), memoryUsed },
+        diagnostics: listed.diagnostics || [],
+      }
+    }
+    case 'project_memory_save': {
+      const { target, root, environmentId } = memoryTarget(p)
+      let item, created = false
+      if (p.memoryId != null) {
+        check(typeof p.memoryId === 'string' && p.memoryId, '记忆 id 无效')
+        const patch = {}
+        if (p.title !== undefined) patch.title = p.title
+        if (p.content !== undefined) patch.content = p.content
+        if (p.enabled !== undefined) patch.enabled = p.enabled === true
+        item = updateProjectMemory(home, { environmentId, root, id: p.memoryId, ...patch })
+      } else {
+        check(typeof p.title === 'string' && typeof p.content === 'string', '请填写记忆标题和内容')
+        item = createProjectMemory(home, { environmentId, root, title: p.title, content: p.content, enabled: p.enabled === true })
+        created = true
+      }
+      emitMemoryUpdated(target, root, environmentId)
+      return { created, item: publicMemoryItem(item) }
+    }
+    case 'project_memory_set_enabled': {
+      const { target, root, environmentId } = memoryTarget(p)
+      check(typeof p.memoryId === 'string' && p.memoryId, '记忆 id 无效')
+      check(typeof p.enabled === 'boolean', 'enabled 必须为布尔值')
+      const item = setProjectMemoryEnabled(home, { environmentId, root, id: p.memoryId, enabled: p.enabled })
+      emitMemoryUpdated(target, root, environmentId)
+      return { item: publicMemoryItem(item) }
+    }
+    case 'project_memory_delete': {
+      const { target, root, environmentId } = memoryTarget(p)
+      check(typeof p.memoryId === 'string' && p.memoryId, '记忆 id 无效')
+      const result = deleteProjectMemory(home, { environmentId, root, id: p.memoryId })
+      emitMemoryUpdated(target, root, environmentId)
+      return result
+    }
+    case 'checkpoint_list': {
+      const target = checkpointTarget(p)
+      return checkpoints.list(home, target.id)
+    }
+    case 'checkpoint_create': {
+      const target = checkpointTarget(p)
+      return checkpoints.create(home, target, { messageId: p.messageId, name: p.name })
+    }
+    case 'checkpoint_rename': {
+      const target = checkpointTarget(p)
+      return checkpoints.rename(home, target.id, p.checkpointId, p.name)
+    }
+    case 'checkpoint_delete': {
+      const target = checkpointTarget(p)
+      return checkpoints.remove(home, target.id, p.checkpointId)
+    }
+    case 'checkpoint_preview': {
+      const target = checkpointTarget(p)
+      const busy = jobs.has(target.id) || runQueue.get(target.id)?.length ? target : workspaceBusyFor(target)
+      if (busy) {
+        let checkpoint = null
+        try { checkpoint = checkpoints.list(home, target.id).find((x) => x.id === p.checkpointId) || null } catch {}
+        return { ok: false, checkpoint, token: '', files: [], conflicts: [], canRestore: false, reason: '同一工作区还有任务在运行，暂时不能预览恢复。' }
+      }
+      return await checkpoints.preview(home, target, p.checkpointId, await historyProvider(target))
+    }
+    case 'checkpoint_restore': {
+      const target = checkpointTarget(p)
+      check(!jobs.has(target.id) && !runQueue.get(target.id)?.length, '运行中的会话不能恢复检查点，请先停止或等待本轮结束')
+      const busy = workspaceBusyFor(target)
+      check(!busy, '同一工作区还有任务在运行，请先停止后再恢复。')
+      check(!workspaceRestoringFor(target), '同一工作区正在恢复检查点，请稍后再试')
+      restoringWorkspaces.set(target.id, { id: target.id, cwd: target.cwd, environmentId: envIdOf(target) })
+      try {
+        const provider = await historyProvider(target)
+        // 仅传 {token}（无 overwrite）；模块内部重新预检，冲突一律拒绝并原样抛出错误；只恢复文件不改对话。
+        const result = await checkpoints.restore(home, target, p.checkpointId, { token: p.token }, provider, undefined)
+        changed('files_restored', target.id)
+        return result
+      } finally {
+        restoringWorkspaces.delete(target.id)
+      }
+    }
+    case 'remote_status': return mobileCompanion.status()
+    case 'remote_start': {
+      check(p.id != null && typeof p.id === 'string' && p.id, '请先选择要分享的会话')
+      const target = sessions.find((x) => x.id === p.id)
+      check(target, '会话不存在')
+      check(!target.deletedAt, '会话已移入回收站，不能开启远程分享')
+      check(!target.archivedAt, '已归档的会话不能开启远程分享')
+      return await mobileCompanion.start(target.id)
+    }
+    case 'remote_stop': return await mobileCompanion.stop()
+    case 'remote_decide': {
+      check(typeof p.id === 'string' && p.id, '请先选择会话')
+      check(typeof p.requestId === 'string' && p.requestId, '缺少请求 ID')
+      check(typeof p.accept === 'boolean', 'accept 必须为布尔值')
+      return await mobileCompanion.decide({ sessionId: p.id, requestId: p.requestId, accept: p.accept })
+    }
     case 'refresh':
       if (!p.section || p.section === 'mcp') plugins.discover()
       if (!p.section || p.section === 'flows') {
@@ -3135,6 +4136,8 @@ async function action(p) {
       return store.search(p.query)
     case 'history':
       check(s.runs.some((r) => (r.id ?? r) === p.run), '运行不存在')
+      // Flow 运行记录在 flow-runs（旧 store.history 只认 home/runs 的 uuid）；给出明确分流错误，旧 uuid 行为不变。
+      if (flowService.getRun(p.run)) throw Error('该运行由 Flow 画布运行，请在画布「运行恢复」中查看与恢复')
       return store.history(p.run)
     case 'workflow': {
       const effective = resolveSessionOptions(s, config)
@@ -3328,6 +4331,7 @@ async function action(p) {
         case 'prompt':
           check(!jobs.has(s.id), '请等待当前任务完成')
           check(p.text.trim())
+          assertWorkspaceNotRestoring(s)
           void run(s, p.text.trim(), false, {}, false, null, p.attachments || [])
           return
         case 'plan':
@@ -3392,7 +4396,8 @@ async function action(p) {
         }
         case 'resume': {
           check(!jobs.has(s.id), '请等待当前任务完成')
-          resumeDirectory(s, p.run)
+          // 异步校验必须等待：校验失败以业务错误返回，不能变成未处理拒绝终止后端。
+          await resumeDirectory(s, p.run)
           return await startRun(s, p)
         }
         default:

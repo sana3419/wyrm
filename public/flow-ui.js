@@ -9,6 +9,12 @@
 
   // —— 节点卡片尺寸（端口坐标依赖常量，CSS 同步固定） ——
   const NW = 240, NH = 132
+  // 视口策略：全图（fit）保证全部节点可见；编辑视图以可读缩放下限聚焦节点，其余靠平移/小地图/全图到达。
+  const READABLE_MIN_ZOOM = 0.8
+  const FIT_MIN_ZOOM = 0.25
+  const SEMANTIC_FAR = 0.65   // 低于此缩放隐藏次要操作
+  const SEMANTIC_TINY = 0.45  // 再低时简化摘要，保留类型/名称/状态
+  const MINI_W = 140, MINI_H = 90
   const GROUPS = ['逻辑', '模型', '工具', '代码', '插件']
 
   // 字段描述：text/area/num/sel/json/code；json 宽松解析（JSON 或 {{表达式}}）。
@@ -86,11 +92,80 @@
   const approvalQueue = new FlowApprovalQueue()
   let lastRunParams = '{}', debugTarget = null
   let edgeFrame = 0, toastTimer = 0
+  // 画布内图片预览（第二阶段 01）：复用 ImageViewer 的视图与操作，浮在画布顶层；不关闭画布、不新建弹窗。
+  let imgView = null, imgViewReturnFocus = null, imgViewReturnId = ''
+  // 运行停止（UI 专用 flow_cancel，按 runId 精确取消）与历史只读查看。
+  let activeRunId = '', stopState = '', stopPoll = 0   // stopState: '' | 'pending'（已请求停止，等待引擎/记录确认，不提前宣告已停止）
+  // 运行开始时固定的归属（owner 会话 / 环境）与请求序号：停止按固定 owner+runId 精确取消，过期请求不得回写其它运行。
+  let activeRunOwner = '', activeRunEnv = '', runSeq = 0
+  let histView = null, histReturnFocus = null
   const viewCache = new Map()   // wfId -> {view, sel}
   const resCache = new Map()    // resId -> {data, truncated, mime}
   let seq = 0
+  // 视口模式：'all' 全图（全部节点可见）/ 'edit' 可读编辑 / 'custom' 用户平移缩放；viewBeforeFit 用于「全图 ↔ 上次视口」切换。
+  let viewMode = 'edit', viewBeforeFit = null
+  // 运行终态：completed | failed | rejected | cancelled（拒绝/取消绝不显示为已完成）。
+  let runOutcome = '', runRejectedNode = ''
+  // 侧栏开关（节点库/属性面板可收起，属性面板选中节点后可加宽），跨开关保留在本地偏好。
+  let panels = loadPanels()
+  function loadPanels() {
+    let saved = {}
+    try { saved = JSON.parse(localStorage.wyrmFlowPanels || '{}') || {} } catch {}
+    return { lib: saved.lib !== false, props: saved.props !== false, wide: saved.wide === true }
+  }
+  function savePanels() { try { localStorage.wyrmFlowPanels = JSON.stringify(panels) } catch {} }
+  function applyPanels() {
+    const main = q('.fx-main')
+    if (!main) return
+    // 「选中后才给属性页更多宽度」：未选中节点时即使勾选加宽也保持常规宽度。
+    const wide = panels.wide && panels.props && !!sel
+    main.classList.toggle('fx-lib-collapsed', !panels.lib)
+    main.classList.toggle('fx-props-collapsed', !panels.props)
+    main.classList.toggle('fx-props-wide', wide)
+    const lt = q('.fx-lib-toggle'), pt = q('.fx-props-toggle'), wt = q('.fx-props-widebtn')
+    if (lt) {
+      lt.innerHTML = icon(panels.lib ? 'panel-left-close' : 'panel-left-open')
+      lt.title = panels.lib ? '收起节点库' : '展开节点库'
+      lt.setAttribute('aria-label', lt.title)
+      lt.setAttribute('aria-expanded', String(panels.lib))
+      icons(lt)
+    }
+    if (pt) {
+      pt.innerHTML = icon(panels.props ? 'panel-right-close' : 'panel-right-open')
+      pt.title = panels.props ? '收起属性面板' : '展开属性面板'
+      pt.setAttribute('aria-label', pt.title)
+      pt.setAttribute('aria-expanded', String(panels.props))
+      icons(pt)
+    }
+    if (wt) {
+      wt.disabled = !sel || !panels.props
+      wt.innerHTML = icon(wide ? 'minimize-2' : 'maximize-2')
+      wt.title = !sel ? '选中节点后可加宽属性面板' : wide ? '还原属性面板宽度' : '加宽属性面板'
+      wt.setAttribute('aria-label', wt.title)
+      wt.setAttribute('aria-pressed', String(wide))
+      icons(wt)
+    }
+    const rl = q('.fx-reopen-lib'), rp = q('.fx-reopen-props')
+    if (rl) { rl.hidden = panels.lib; rl.innerHTML = icon('panel-left-open') + '<span>节点库</span>'; icons(rl) }
+    if (rp) { rp.hidden = panels.props; rp.innerHTML = icon('panel-right-open') + '<span>属性</span>'; icons(rp) }
+    savePanels()
+    // 栏宽变化后画布尺寸随之变化，下一帧重算小地图视口，并保证选中节点仍可见（必要时最小平移）。
+    requestAnimationFrame(() => {
+      layoutStageChrome()
+      renderMinimap()
+      if (dlg?.open) ensureSelectedVisible()
+    })
+  }
 
   // —— 小工具 ——
+  // CSS 倍率（ui-scale）可能由公共样式施加在 body/顶层 dialog 上：不读变量、不重复乘倍率，
+  // 直接用「视觉宽度 / 布局宽度」实测倍率，把指针视口坐标换算为布局坐标。
+  const layoutZoom = (el) => {
+    if (!el || !el.clientWidth) return 1
+    const w = el.getBoundingClientRect().width
+    return w > 0 ? w / el.clientWidth : 1
+  }
+  const stageZoom = (stage = q('.fx-stage')) => layoutZoom(stage)
   const q = (s) => dlg.querySelector(s)
   const qa = (s) => [...dlg.querySelectorAll(s)]
   const icons = (box) => { if (typeof localIcons === 'function') localIcons(box || dlg) }
@@ -285,7 +360,8 @@
       list.forEach((n, i) => setPos(n.id, 60 + l * (NW + 140), 60 + i * (NH + 64)))
     }
     renderWorld()
-    fitView()
+    viewBeforeFit = null
+    fitAllView()
     markDirty()
     log('自动布局')
   }
@@ -327,38 +403,169 @@
     world.style.transform = `translate(${view.x}px, ${view.y}px) scale(${view.z})`
     stage.style.backgroundSize = `${24 * view.z}px ${24 * view.z}px`
     stage.style.backgroundPosition = `${view.x}px ${view.y}px`
+    // 语义缩放：先隐藏次要操作，再简化摘要；类型/名称/状态保留。
+    stage.classList.toggle('fx-zoom-far', view.z < SEMANTIC_FAR)
+    stage.classList.toggle('fx-zoom-tiny', view.z < SEMANTIC_TINY)
+    if (dlg) dlg.dataset.viewMode = viewMode
     const zl = q('.fx-zoomlabel')
     if (zl) zl.textContent = Math.round(view.z * 100) + '%'
+    renderViewTools()
+    layoutStageChrome()
     renderMinimap()
   }
-  function fitView() {
-    const stage = q('.fx-stage')
-    if (!stage || !wf.nodes.length) { view = { x: 60, y: 60, z: 1 }; applyView(); return }
+  function graphBounds() {
     let x1 = Infinity, y1 = Infinity, x2 = -Infinity, y2 = -Infinity
     for (const n of wf.nodes) {
       const p = posOf(n.id)
       x1 = Math.min(x1, p.x); y1 = Math.min(y1, p.y)
       x2 = Math.max(x2, p.x + NW); y2 = Math.max(y2, p.y + NH)
     }
+    return { x1, y1, x2, y2 }
+  }
+  function fitZoom() {
+    const stage = q('.fx-stage')
+    if (!stage || !wf.nodes.length) return 1
+    const { x1, y1, x2, y2 } = graphBounds()
+    return Math.max(FIT_MIN_ZOOM, Math.min((stage.clientWidth - 90) / Math.max(x2 - x1, 1), (stage.clientHeight - 90) / Math.max(y2 - y1, 1), 1.25))
+  }
+  // 全图：保证全部节点完整可见（不设可读下限）。
+  function fitAllView() {
+    const stage = q('.fx-stage')
+    if (!stage || !wf.nodes.length) { view = { x: 60, y: 60, z: 1 }; viewMode = 'edit'; applyView(); return }
+    const { x1, y1, x2, y2 } = graphBounds()
     const sw = stage.clientWidth, sh = stage.clientHeight
-    const z = Math.max(0.25, Math.min((sw - 90) / Math.max(x2 - x1, 1), (sh - 90) / Math.max(y2 - y1, 1), 1.25))
+    const z = fitZoom()
     view = { z, x: (sw - (x2 - x1) * z) / 2 - x1 * z, y: (sh - (y2 - y1) * z) / 2 - y1 * z }
+    viewMode = 'all'
     applyView()
   }
-  function centerOn(id) {
-    const stage = q('.fx-stage'), p = posOf(id)
+  // 编辑视图：不低于可读缩放，聚焦指定节点（默认选中/首个节点）；其余节点通过平移、小地图或「全图」到达。
+  function fitEditView(focusId) {
+    const stage = q('.fx-stage')
+    if (!stage || !wf.nodes.length) { view = { x: 60, y: 60, z: 1 }; viewMode = 'edit'; applyView(); return }
+    const fit = fitZoom()
+    if (fit >= READABLE_MIN_ZOOM) { fitAllView(); viewMode = 'edit'; applyView(); return }
+    const z = READABLE_MIN_ZOOM
+    const target = (focusId && nodeById(focusId)) ? focusId : (sel && nodeById(sel)) ? sel : (wf.nodes[0]?.id)
+    const p = posOf(target)
+    view = { z, x: stage.clientWidth / 2 - (p.x + NW / 2) * z, y: stage.clientHeight / 2 - (p.y + NH / 2) * z }
+    viewMode = 'edit'
+    applyView()
+  }
+  // 初始视图：全图能看清（fit ≥ 可读下限）时直接全图；否则用可读编辑视图，并在画布提示「未显示全部节点 · 查看全图」。
+  function initialView() {
+    if (fitZoom() >= READABLE_MIN_ZOOM) fitAllView()
+    else fitEditView(sel)
+  }
+  function centerOnNode(id, { readable = true } = {}) {
+    const stage = q('.fx-stage')
+    if (!stage || !nodeById(id)) return
+    if (readable) view.z = Math.max(view.z, READABLE_MIN_ZOOM)
+    const p = posOf(id)
     view.x = stage.clientWidth / 2 - (p.x + NW / 2) * view.z
     view.y = stage.clientHeight / 2 - (p.y + NH / 2) * view.z
+    viewMode = 'custom'
     applyView()
   }
+  function centerOn(id) { centerOnNode(id, { readable: true }) }
+  // 尺寸变化（折叠节点库/加宽属性/窗口缩放）后：仅当选中节点被视口边缘遮住时做最小平移，
+  // 不改缩放、不动用户已手动平移且仍可见的视图。
+  let lastStageSize = { w: 0, h: 0 }
+  function ensureSelectedVisible() {
+    const stage = q('.fx-stage')
+    if (!sel || !stage || !dlg?.open || !nodeById(sel)) return false
+    const sw = stage.clientWidth, sh = stage.clientHeight
+    if (!sw || !sh) return false
+    const el = q(`.fx-node[data-node="${CSS.escape(sel)}"]`)
+    if (!el) return false
+    const r = el.getBoundingClientRect(), sr = stage.getBoundingClientRect()
+    if (!r.width || !r.height) return false
+    const margin = 16
+    const left = r.left - sr.left, top = r.top - sr.top, right = sr.right - r.right, bottom = sr.bottom - r.bottom
+    let dx = 0, dy = 0
+    if (left < margin) dx = margin - left
+    else if (right < margin) dx = -(margin - right)
+    if (top < margin) dy = margin - top
+    else if (bottom < margin) dy = -(margin - bottom)
+    if (!dx && !dy) return false
+    // 节点与舞台矩形都在视觉 px；view 为布局 px，需除以倍率。
+    const Z = stageZoom(stage) || 1
+    view.x += dx / Z
+    view.y += dy / Z
+    if (viewMode === 'all') viewMode = 'custom'
+    applyView()
+    return true
+  }
+  // 当前视口是否完整包含全部节点（用于「查看全图」提示）。
+  function allNodesVisible() {
+    const stage = q('.fx-stage')
+    if (!stage || !wf.nodes.length) return true
+    const sw = stage.clientWidth, sh = stage.clientHeight
+    if (!sw || !sh) return true
+    for (const n of wf.nodes) {
+      const p = posOf(n.id)
+      const x = p.x * view.z + view.x, y = p.y * view.z + view.y
+      if (x < -1 || y < -1 || x + NW * view.z > sw + 1 || y + NH * view.z > sh + 1) return false
+    }
+    return true
+  }
+  // 舞台底部 chrome 避让：按实际舞台宽度（布局 px）判断工具条与小地图能否同排；
+  // 放不下时把小地图上移到工具条上方（--fx-tools-h 为实测工具条高度），避免遮挡缩放按钮。
+  function layoutStageChrome() {
+    const stage = q('.fx-stage'), tools = q('.fx-tools'), mini = q('.fx-minimap')
+    if (!stage || !tools || !mini) return
+    const sw = stage.clientWidth
+    if (!sw) return
+    const tw = tools.offsetWidth, mw = mini.offsetWidth || MINI_W
+    const gap = 10
+    const stacked = gap + tw + gap + mw + gap > sw
+    stage.style.setProperty('--fx-tools-h', tools.offsetHeight + 'px')
+    stage.classList.toggle('fx-chrome-stacked', stacked)
+  }
+  function renderViewTools() {
+    const fit = q('[data-a="fc-fit"]'), selBtn = q('[data-a="fc-sel"]'), runBtn = q('[data-a="fc-runlocate"]'), hint = q('.fx-viewhint')
+    if (fit) {
+      const toAll = !(viewMode === 'all' && viewBeforeFit)
+      fit.innerHTML = icon(toAll ? 'maximize' : 'history')
+      fit.title = toAll ? '全图：显示全部节点' : '上次视口'
+      fit.setAttribute('aria-label', fit.title)
+      fit.setAttribute('aria-pressed', String(viewMode === 'all'))
+      icons(fit)
+    }
+    if (selBtn) {
+      selBtn.disabled = !sel
+      selBtn.title = sel ? '回到选中节点' : '先选中一个节点'
+      selBtn.setAttribute('aria-label', selBtn.title)
+    }
+    const target = execTarget()
+    if (runBtn) {
+      runBtn.disabled = !target
+      runBtn.title = target ? '定位当前执行节点（' + target + '）' : '当前没有等待人工或失败的节点'
+      runBtn.setAttribute('aria-label', runBtn.title)
+    }
+    if (hint) {
+      const show = wf.nodes.length > 0 && !allNodesVisible()
+      hint.hidden = !show
+      if (show) hint.innerHTML = icon('scan-search') + '<span>未显示全部 ' + wf.nodes.length + ' 个节点</span><b>查看全图</b>'
+      if (show) icons(hint)
+    }
+  }
+  function execTarget() {
+    if (humanReq?.nodeId && nodeById(humanReq.nodeId)) return humanReq.nodeId
+    if (runOutcome === 'rejected' && runRejectedNode && nodeById(runRejectedNode)) return runRejectedNode
+    if (runErrNode && nodeById(runErrNode)) return runErrNode
+    return ''
+  }
   function zoomAt(factor, cx, cy) {
-    const stage = q('.fx-stage'), rect = stage.getBoundingClientRect()
-    const px = (cx ?? rect.left + rect.width / 2) - rect.left
-    const py = (cy ?? rect.top + rect.height / 2) - rect.top
-    const z2 = Math.max(0.25, Math.min(2.5, view.z * factor))
+    const stage = q('.fx-stage'), rect = stage.getBoundingClientRect(), Z = stageZoom(stage) || 1
+    // 指针坐标为视口视觉 px，先换算成舞台布局 px 再参与 view 计算。
+    const px = ((cx ?? rect.left + rect.width / 2) - rect.left) / Z
+    const py = ((cy ?? rect.top + rect.height / 2) - rect.top) / Z
+    const z2 = Math.max(FIT_MIN_ZOOM, Math.min(2.5, view.z * factor))
     view.x = px - ((px - view.x) / view.z) * z2
     view.y = py - ((py - view.y) / view.z) * z2
     view.z = z2
+    viewMode = 'custom'
     applyView()
   }
 
@@ -367,9 +574,10 @@
     renderTop()
     renderLibrary()
     renderWorld()
-    renderProps()
+    renderProps(true)
     renderBottom()
     renderUndoBtns()
+    applyPanels()
     applyView()
     icons()
   }
@@ -382,6 +590,17 @@
       run.disabled = running
       run.innerHTML = running ? icon('loader-circle') + '<span class="fx-btn-label">运行中</span>' : icon('play') + '<span class="fx-btn-label">运行</span>'
       icons(run)
+    }
+    const stop = q('.fx-top .fx-stopbtn')
+    if (stop) {
+      stop.hidden = !running
+      stop.disabled = !running || stopState === 'pending'
+      stop.innerHTML = stopState === 'pending'
+        ? icon('loader-circle') + '<span class="fx-btn-label">正在停止…</span>'
+        : icon('square') + '<span class="fx-btn-label">停止</span>'
+      stop.title = stopState === 'pending' ? '已请求停止，等待运行引擎结束确认（尚未停止）' : '停止本次运行（按 runId 精确取消）'
+      stop.setAttribute('aria-busy', stopState === 'pending' ? 'true' : 'false')
+      icons(stop)
     }
     const dbg = q('[data-a="fc-debug"]')
     if (dbg) dbg.disabled = running || !sel
@@ -448,6 +667,11 @@
   const errsOf = (id) => errs.filter((e) => e.node === id)
   function statusOf(id) {
     if (humanReq && humanReq.nodeId === id) return { cls: 'fx-st-wait', icon: 'shield-alert', text: '等待人工' }
+    if (runOutcome === 'rejected') {
+      if (runRejectedNode === id) return { cls: 'fx-st-rejected', icon: 'circle-x', text: '已拒绝' }
+      return runInfo ? null : { cls: 'fx-st-idle', icon: 'minus-circle', text: '未执行' }
+    }
+    if (runOutcome === 'cancelled' && !runInfo) return null
     if (runErrNode === id) return { cls: 'fx-st-bad', icon: 'circle-alert', text: '失败' }
     if (running) return { cls: 'fx-st-run', icon: 'loader-circle', text: '运行中' }
     if (runInfo) {
@@ -456,6 +680,18 @@
       if (!runInfo.debugId) return { cls: 'fx-st-idle', icon: 'minus-circle', text: '未执行' }
     }
     return null
+  }
+  // 错误分类：拒绝（EHUMANREJECTED）与取消（ECANCELLED）是独立终态，绝不按失败/已完成混淆。
+  function classifyRunError(e, humanNode) {
+    const code = e?.code
+    if (code === 'EHUMANREJECTED' || code === 'E_HUMAN_REJECTED' || code === 'HUMAN_REJECTED') {
+      runOutcome = 'rejected'
+      runRejectedNode = e.nodeId || humanNode || ''
+      return 'rejected'
+    }
+    if (code === 'ECANCELLED') { runOutcome = 'cancelled'; return 'cancelled' }
+    runOutcome = 'failed'
+    return 'failed'
   }
   function typeTagOf(n) {
     const p = n.params || {}
@@ -490,6 +726,9 @@
     if (pending && (pending.from === n.id || pending.to === n.id)) cls.push('fx-armed-node')
     const tip = ne.length ? ne.map((e) => e.message).join('\n') : m.label + ' · ' + n.id
     const modelTag = modelTagOf(n), metrics = metricsOf(n)
+    // 类型标签用中文类型名替代原始 kind（如 start→开始），有细分类型时显示细分（python/GET/flow）。
+    const typeTag = typeTagOf(n)
+    const typeLabel = typeTag === n.kind ? m.label : typeTag
     return `<div class="${cls.join(' ')}" data-node="${esc(n.id)}" style="left:${p.x}px;top:${p.y}px" title="${esc(tip)}">
       ${m.noIn ? '' : `<span class="fx-port fx-in ${pending?.to === n.id ? 'fx-armed' : ''}" data-port="in" data-node="${esc(n.id)}" title="输入端口：点击连线"></span>`}
       <div class="fx-card">
@@ -497,16 +736,16 @@
           <span class="fx-node-icon">${icon(m.icon)}</span>
           <b class="grow fx-ellipsis">${esc(n.title || m.label)}</b>
           ${st ? `<span class="fx-node-status ${st.cls}">${icon(st.icon)}<span>${esc(st.text)}</span></span>` : ''}
-          <button type="button" class="fx-ndel" data-a="fc-del" data-v="${esc(n.id)}" title="删除节点">${icon('x')}</button>
+          <button type="button" class="fx-ndel" data-a="fc-del" data-v="${esc(n.id)}" title="删除节点" aria-label="删除节点 ${esc(n.title || m.label)}">${icon('x')}</button>
         </div>
-        <div class="fx-tags"><span class="fx-tag">${esc(typeTagOf(n))}</span>${modelTag ? `<span class="fx-tag fx-tag-model">${esc(modelTag)}</span>` : ''}</div>
+        <div class="fx-tags"><span class="fx-tag">${esc(typeLabel)}</span>${modelTag ? `<span class="fx-tag fx-tag-model">${esc(modelTag)}</span>` : ''}</div>
         <div class="fx-nsum">${esc(summaryOf(n))}</div>
         <div class="fx-nfoot">
           <span class="fx-nstat">${ne.length ? `<span class="fx-st-bad">${icon('triangle-alert')}${ne.length} 个问题</span>` : metrics ? `<span class="fx-metrics">${esc(metrics)}</span>` : ''}</span>
           <div class="fx-actions">
-            <button type="button" class="fx-nodeact" data-a="fc-node-open" data-v="${esc(n.id)}" title="展开节点属性">${icon('maximize-2')}</button>
-            <button type="button" class="fx-nodeact" data-a="fc-node-run" data-v="${esc(n.id)}" title="单跑此节点">${icon('play')}单跑</button>
-            <button type="button" class="fx-nodeact" data-a="fc-node-resume" data-v="${esc(n.id)}" title="继续等待或中断的运行">${icon('rotate-cw')}续跑</button>
+            <button type="button" class="fx-nodeact" data-a="fc-node-open" data-v="${esc(n.id)}" title="展开节点属性" aria-label="展开节点属性">${icon('maximize-2')}</button>
+            <button type="button" class="fx-nodeact" data-a="fc-node-run" data-v="${esc(n.id)}" title="单跑此节点" aria-label="单跑此节点">${icon('play')}<span class="fx-act-label">单跑</span></button>
+            <button type="button" class="fx-nodeact" data-a="fc-node-resume" data-v="${esc(n.id)}" title="继续等待或中断的运行" aria-label="续跑">${icon('rotate-cw')}<span class="fx-act-label">续跑</span></button>
           </div>
         </div>
       </div>
@@ -574,23 +813,30 @@
   let minimapTransform = null
   function renderMinimap() {
     const box = q('.fx-minimap svg'), stage = q('.fx-stage')
-    if (!box || !stage) return
+    // ResizeObserver 可能在工作流赋值前触发：wf 为空时直接返回。
+    if (!box || !stage || !wf) return
     if (!wf.nodes.length) { box.innerHTML = ''; minimapTransform = null; return }
     const minX = Math.min(...wf.nodes.map((n) => posOf(n.id).x)) - 50
     const minY = Math.min(...wf.nodes.map((n) => posOf(n.id).y)) - 50
     const maxX = Math.max(...wf.nodes.map((n) => posOf(n.id).x + NW)) + 50
     const maxY = Math.max(...wf.nodes.map((n) => posOf(n.id).y + NH)) + 50
-    const scale = Math.min(140 / Math.max(maxX - minX, 1), 90 / Math.max(maxY - minY, 1))
-    const ox = (140 - (maxX - minX) * scale) / 2, oy = (90 - (maxY - minY) * scale) / 2
+    const scale = Math.min(MINI_W / Math.max(maxX - minX, 1), MINI_H / Math.max(maxY - minY, 1))
+    const ox = (MINI_W - (maxX - minX) * scale) / 2, oy = (MINI_H - (maxY - minY) * scale) / 2
     minimapTransform = { minX, minY, scale, ox, oy }
-    const vx = -view.x / view.z, vy = -view.y / view.z, vw = stage.clientWidth / view.z, vh = stage.clientHeight / view.z
-    const rx = Math.max(0, Math.min(140, ox + (vx - minX) * scale))
-    const ry = Math.max(0, Math.min(90, oy + (vy - minY) * scale))
-    const rw = Math.max(0, Math.min(140 - rx, vw * scale)), rh = Math.max(0, Math.min(90 - ry, vh * scale))
+    const sw = stage.clientWidth, sh = stage.clientHeight
+    let viewport = ''
+    // 对话框尚未显示时舞台尺寸为 0，此时不画视口框；showModal 后的 rAF/ResizeObserver 会补画。
+    if (sw > 0 && sh > 0) {
+      const vx = -view.x / view.z, vy = -view.y / view.z, vw = sw / view.z, vh = sh / view.z
+      const rx = Math.max(0, Math.min(MINI_W, ox + (vx - minX) * scale))
+      const ry = Math.max(0, Math.min(MINI_H, oy + (vy - minY) * scale))
+      const rw = Math.max(0, Math.min(MINI_W - rx, vw * scale)), rh = Math.max(0, Math.min(MINI_H - ry, vh * scale))
+      viewport = `<rect class="fx-mini-viewport" x="${rx}" y="${ry}" width="${rw}" height="${rh}" rx="2"/>`
+    }
     box.innerHTML = wf.nodes.map((n) => {
       const p = posOf(n.id), x = ox + (p.x - minX) * scale, y = oy + (p.y - minY) * scale
       return `<rect class="fx-mini-node ${sel === n.id ? 'fx-sel' : ''}" x="${x}" y="${y}" width="${Math.max(3, NW * scale)}" height="${Math.max(2, NH * scale)}" rx="1.5"/>`
-    }).join('') + `<rect class="fx-mini-viewport" x="${rx}" y="${ry}" width="${rw}" height="${rh}" rx="2"/>`
+    }).join('') + viewport
   }
   function scheduleEdges() {
     if (edgeFrame) return
@@ -683,17 +929,18 @@
       </details>`
   }
   function renderProps(keepScroll) {
-    const box = q('.fx-props')
+    const box = q('.fx-propsinner')
+    if (!box) return
     const scroll = keepScroll ? box.scrollTop : 0
     const n = sel ? nodeById(sel) : null
     if (!n) {
+      // 未选中节点时只保留简短帮助（选中后才展开属性编辑与加宽）。
       box.innerHTML = `<div class="fx-pad">
         <h3>${icon('workflow')}工作流</h3>
-        <p class="hint">点击画布中的节点编辑参数；点输出端口再点另一节点输入端口连线；点连线断开。</p>
-        <p class="hint">节点 ${wf.nodes.length} · 连线 ${wf.edges.length} · 版本 v${esc(wf.version || 1)}</p>
-        <p class="hint">表达式：<code>{{input.x}}</code>、<code>{{nodes.节点ID.outputs.y}}</code>、循环内 <code>{{loop.item}}</code>。</p>
+        <p class="hint">点选节点编辑参数；选中后可加宽本栏。节点 ${wf.nodes.length} · 连线 ${wf.edges.length} · v${esc(wf.version || 1)}</p>
       </div>`
       icons(box)
+      applyPanels()
       return
     }
     const m = metaOf(n.kind)
@@ -709,6 +956,7 @@
     </div>`
     icons(box)
     box.scrollTop = scroll
+    applyPanels()
   }
   // 字段写回：json 宽松解析；对象类字段拒绝非对象非表达式。
   const OBJ_KEYS = new Set(['inputs', 'headers', 'body', 'config', 'params'])
@@ -725,12 +973,12 @@
     let val
     if (fd?.type === 'num') {
       val = String(raw).trim() === '' ? undefined : Number(raw)
-      if (val !== undefined && !Number.isFinite(val)) { notify('请输入数字'); el.value = n.params?.[key] ?? ''; return }
+      if (val !== undefined && !Number.isFinite(val)) { notify('请输入数字（已保留输入，未写回）'); return }
     } else if (fd?.type === 'json' || OBJ_KEYS.has(key)) {
       val = parseLenient(raw)
       if (OBJ_KEYS.has(key) && val !== undefined && (typeof val !== 'object' || val === null) && !isExpr(val)) {
-        notify(key + ' 需要 JSON 对象或 {{表达式}}')
-        el.value = pretty(n.params?.[key]) || ''
+        // 保留用户输入，不静默还原；保存时会被拦截并提示，避免未提交 JSON 丢失。
+        notify(key + ' 需要 JSON 对象或 {{表达式}}（已保留输入，未写回）')
         return
       }
     } else val = String(raw)
@@ -755,27 +1003,55 @@
       if (!run) return
       const items = run.waitingAll?.length ? run.waitingAll : run.waiting ? [run.waiting] : []
       setApprovalItems(items, runId)
+      // 由其它入口（API/其它标签页）触发的终态也要如实展示：拒绝/取消/失败不显示为已完成。
+      if (run.status === 'rejected') { runOutcome = 'rejected'; runRejectedNode = run.rejectedNode?.nodeId || runRejectedNode; runError = run.error || runError }
+      else if (run.status === 'cancelled') { runOutcome = 'cancelled' }
+      else if (run.status === 'failed') { runOutcome = 'failed'; runError = run.error || runError || '运行失败' }
+      else if (run.status === 'completed' && !running && !runInfo) { runOutcome = 'completed' }
+    } catch {}
+  }
+  // 打开画布时同步该工作流当前等待人工的运行（重启/重开画布后仍可审批）。
+  async function syncWaitingForWorkflow() {
+    try {
+      const runs = (await api('flow_run_list')) || []
+      const owner = wf?.id
+      if (!dlg?.open || !wf || wf.id !== owner) return
+      const w = runs.find((r) => (r.workflowId || r.workflow?.id) === owner && r.status === 'waiting')
+      if (!w) return
+      const items = w.waitingAll?.length ? w.waitingAll : w.waiting ? [w.waiting] : []
+      if (!items.length) return
+      setApprovalItems(items, w.runId)
+      bottomOpen = true
+      renderBottom()
+      renderStatusBadges()
+      notify('有等待人工确认的运行')
     } catch {}
   }
 
   // —— 底部面板 ——
   const TABS = [['rec', '执行记录'], ['io', '输入输出'], ['log', '日志'], ['err', '错误'], ['art', '产物']]
   function runSummaryHtml() {
-    if (!running && !runInfo) return ''
+    if (!running && !runInfo && !runOutcome) return ''
     const r = runInfo || {}
-    const state = running ? 'run' : runError ? 'bad' : 'ok'
-    const label = running ? '运行中' : runError ? '运行失败' : '已完成'
+    const state = running ? 'run' : runOutcome === 'rejected' ? 'rejected' : runOutcome === 'cancelled' ? 'cancelled' : (runOutcome === 'failed' || runError) ? 'bad' : 'ok'
+    const label = { run: '运行中', rejected: '已拒绝', cancelled: '已取消', bad: '运行失败', ok: '已完成' }[state]
+    const stateIcon = { run: 'loader-circle', rejected: 'circle-x', cancelled: 'circle-slash', bad: 'circle-alert', ok: 'circle-check' }[state]
     const usage = r.usage || r.state?.usage || {}
     const tokens = usage.total_tokens ?? usage.totalTokens
     const cost = usage.cost
+    const outcomeNote = state === 'rejected'
+      ? '拒绝后已终止' + (runRejectedNode ? '（节点 ' + esc(runRejectedNode) + '）' : '') + '，不可恢复'
+      : state === 'cancelled' ? '运行已取消，不视为完成' : ''
     return `<div class="fx-runsummary">
-      <span class="fx-runstate fx-st-${state}">${icon(state === 'run' ? 'loader-circle' : state === 'bad' ? 'circle-alert' : 'circle-check')}${label}</span>
+      <span class="fx-runstate fx-st-${state}" data-run-outcome="${state}">${icon(stateIcon)}${label}</span>
+      ${outcomeNote ? `<span class="fx-outcome-note">${esc(outcomeNote)}</span>` : ''}
       ${r.ms != null ? `<span>耗时 ${r.ms} ms</span>` : ''}
       ${r.state?.executions != null ? `<span>执行 ${r.state.executions} 次</span>` : ''}
       ${r.env ? `<span>${esc(envLabel(r.env))}</span>` : ''}
       ${tokens != null ? `<span>${tokens} tok</span>` : ''}
       ${cost != null ? `<span>$${cost}</span>` : ''}
       <span class="grow"></span>
+      ${running ? `<button type="button" class="outline fx-stopbtn" data-a="fc-stop" title="${stopState === 'pending' ? '已请求停止，等待运行引擎结束确认（尚未停止）' : '停止本次运行（按 runId 精确取消）'}" ${stopState === 'pending' ? 'disabled aria-busy="true"' : ''}>${stopState === 'pending' ? icon('loader-circle') + '正在停止…' : icon('square') + '停止'}</button>` : ''}
       ${!running ? `<button type="button" class="outline" data-a="fc-run">${icon('rotate-cw')}重跑</button>` : ''}
       ${collectResources().length ? `<button type="button" class="outline" data-a="fc-tab" data-v="art">${icon('package')}查看产物</button>` : ''}
     </div>`
@@ -792,13 +1068,31 @@
     icons(box)
     if (bottomOpen && activeTab === 'log') { const l = q('.fx-loglist'); if (l) l.scrollTop = l.scrollHeight }
   }
+  // 拒绝后果只读取审批载荷携带的实际策略（E 后端计算）；缺失时保持中性文案，不自行推断。
+  function rejectPolicyOf(item) {
+    if (!item) return ''
+    if (item.rejectStops === true) return 'stop'
+    if (item.rejectStops === false) return 'continue'
+    const onReject = item.onReject || item.rejectPolicy || item.policy?.onReject
+    if (onReject === 'stop') return 'stop'
+    if (onReject === 'continue') return 'continue'
+    return ''
+  }
+  function rejectConsequenceText(item) {
+    const policy = rejectPolicyOf(item)
+    if (policy === 'stop') return '拒绝后：终止本次运行，后续节点不执行，该运行不可恢复。'
+    if (policy === 'continue') return '拒绝后：作为决策值继续执行后续节点（如 if 分支走 else）。'
+    return '拒绝后的影响由工作流定义决定。'
+  }
   function humanHtml() {
     const total = approvalQueue.length
     const rest = approvalQueue.items.slice(1)
     const restText = rest.length ? ` · 队列剩余 ${rest.length} 项：${rest.map((x) => (x.prompt ? x.prompt + '（' + x.nodeId + '）' : x.nodeId)).join('、')}` : ''
-    return `<div class="fx-human">${icon('shield-alert')}<div class="grow"><b>需要人工确认${total > 1 ? ` · 待审批 ${total} 项` : ''}</b><p title="${esc(restText)}">${esc(humanReq.prompt || '请确认是否继续')}（节点 ${esc(humanReq.nodeId)}）${esc(cut(restText, 160))}</p></div>
+    const consequence = rejectConsequenceText(humanReq)
+    const rejectTitle = consequence
+    return `<div class="fx-human">${icon('shield-alert')}<div class="grow"><b>需要人工确认${total > 1 ? ` · 待审批 ${total} 项` : ''}</b><p title="${esc(restText)}">${esc(humanReq.prompt || '请确认是否继续')}（节点 ${esc(humanReq.nodeId)}）${esc(cut(restText, 160))}</p><p class="fx-human-consequence">${esc(consequence)}</p></div>
       <button type="button" class="primary" data-a="fc-human-ok" ${humanBusy ? 'disabled' : ''}>${icon('check')}批准</button>
-      <button type="button" class="outline" data-a="fc-human-no" ${humanBusy ? 'disabled' : ''}>${icon('x')}拒绝</button></div>`
+      <button type="button" class="outline" data-a="fc-human-no" title="${esc(rejectTitle)}" ${humanBusy ? 'disabled' : ''}>${icon('x')}拒绝</button></div>`
   }
   function bottomContent() {
     if (activeTab === 'rec') return recordsHtml()
@@ -809,6 +1103,9 @@
   }
   function recordsHtml() {
     if (running && !runInfo) return `<div class="fx-pad fx-st-run">${icon('loader-circle')}正在运行…人工节点会在上方出现批准提示。</div>`
+    if (!runInfo && runOutcome === 'rejected') return `<div class="fx-pad fx-st-rejected">${icon('circle-x')}运行已被拒绝${runRejectedNode ? '（节点 ' + esc(runRejectedNode) + '）' : ''}：后续节点未执行，该运行不可恢复。</div>`
+    if (!runInfo && runOutcome === 'cancelled') return `<div class="fx-pad fx-st-cancel">${icon('circle-slash')}运行已取消：不视为完成；可重新运行或从恢复列表选择可恢复的运行。</div>`
+    if (!runInfo && runOutcome === 'failed') return `<div class="fx-pad fx-st-bad">${icon('circle-alert')}运行失败：${esc(runError || '未知错误')}</div>`
     if (!runInfo) return '<p class="hint fx-pad">尚未运行。点顶部「运行」执行整个工作流，或选中节点后「调试」单节点。</p>'
     const r = runInfo
     const scopeNodes = r.scope?.nodes || {}
@@ -863,16 +1160,224 @@
     for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
     return bytes
   }
+  // ── 画布内图片预览（仅图片资源；非图片资源保持既有行为）─────────────────────
+  const FLOW_BITMAP = /^image\/(png|jpeg|jpg|gif|webp|bmp)$/i
+  const flowBitmap = (mime) => FLOW_BITMAP.test(String(mime || ''))
+  const flowOwner = () => (typeof id !== 'undefined' ? id : '')
+  // 首次启动即取得真实 runId（随 flow_run/flow_debug 传入；后端按客户端 runId 建运行记录，停止时按它精确取消）。
+  const newRunId = () => 'fr-' + (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10))
+  function flowImgDescriptor(r) {
+    // 不绕过大小限制：仅复用未截断的缓存；否则交给 ImageViewer.resolve 走 resource_read(8MB)，截断即提示下载。
+    const cached = resCache.get(r.id)
+    const useCache = cached && !cached.truncated && cached.data
+    return {
+      source: 'resource', id: r.id, resource: r, name: r.name || r.id, mimeType: r.mimeType, size: r.size,
+      environmentId: r.environmentId || r.envId || null, alt: r.name || r.id,
+      ...(useCache ? { dataUri: 'data:' + r.mimeType + ';base64,' + cached.data } : {}),
+    }
+  }
+  function imageViewHtml(payload) {
+    const st = window.ImageViewer?.getState?.(payload)
+    const d = window.ImageViewer?.descriptorOf?.(payload) || st?.current || {}
+    const count = st?.images?.length || 1
+    const idx = (st?.index ?? 0) + 1
+    const name = d.name || '图片'
+    return `<header class="fx-imgview-bar">
+        <button type="button" class="btn outline fx-imgview-back" data-a="fc-imgview-close" title="返回画布（Esc）" aria-label="返回画布">${icon('arrow-left')}<span>返回画布</span></button>
+        <div class="fx-imgview-title"><b class="fx-ellipsis">${esc(name)}</b><small class="fx-ellipsis">${esc([d.mimeType, count > 1 ? '第 ' + idx + ' / ' + count + ' 张' : '', '运行资源'].filter(Boolean).join(' · '))}</small></div>
+        <div class="fx-imgview-actions">
+          <button type="button" class="icon" data-a="fc-imgview-copy" title="复制图片" aria-label="复制图片">${icon('image')}</button>
+          <button type="button" class="icon" data-a="fc-imgview-chat" title="添加到对话（作为图片附件）" aria-label="添加到对话（作为图片附件）">${icon('message-square-plus')}</button>
+          <button type="button" class="icon" data-a="fc-imgview-download" title="下载" aria-label="下载">${icon('download')}</button>
+          <button type="button" class="icon" data-a="fc-imgview-close" title="返回画布" aria-label="关闭图片预览">${icon('x')}</button>
+        </div>
+      </header>
+      <div class="fx-imgview-body">${typeof window.ImageViewer?.renderHtml === 'function' ? window.ImageViewer.renderHtml(payload) : '<p class="hint fx-pad">图片查看器未加载</p>'}</div>`
+  }
+  function renderImageView() {
+    const el = q('.fx-imgview')
+    if (!el || !imgView) return
+    el.innerHTML = imageViewHtml(imgView)
+    localIcons(el)
+    window.ImageViewer?.bind?.(el, imgView, { onRefresh: renderImageView })
+    // 已解析的资源回填 resCache：返回画布后产物列表可直接显示该图（与既有「查看后显示内联预览」一致）。
+    const d = window.ImageViewer?.descriptorOf?.(imgView)
+    if (d?.id && d.dataUri && d.dataUri.startsWith('data:') && !resCache.has(d.id)) {
+      const comma = d.dataUri.indexOf(',')
+      if (comma > 0) {
+        resCache.set(d.id, { data: d.dataUri.slice(comma + 1), truncated: false, mime: d.mimeType })
+        if (bottomOpen && activeTab === 'art') renderBottom()
+      }
+    }
+  }
+  function closeImageView({ restoreFocus = true } = {}) {
+    const payload = imgView
+    imgView = null
+    if (payload) { try { window.ImageViewer?.release?.(payload) } catch {} }
+    const el = q('.fx-imgview')
+    if (el) { el.hidden = true; el.innerHTML = '' }
+    let target = imgViewReturnFocus
+    imgViewReturnFocus = null
+    // 打开预览后产物列表可能重绘（缓存回填）：原触发按钮脱离文档时按资源 id 重新定位。
+    if ((!target || !target.isConnected) && imgViewReturnId) {
+      try { target = q('.fx-resrow [data-a="fc-res-view"][data-v="' + imgViewReturnId.replace(/"/g, '') + '"]') || q('.fx-tab[data-v="art"]') } catch {}
+    }
+    imgViewReturnId = ''
+    if (restoreFocus && target && target.isConnected && typeof target.focus === 'function') target.focus({ preventScroll: true })
+  }
+  function openImageView(resourceId, trigger) {
+    if (!runInfo) { notify('运行资源属于本次运行实例，请先运行工作流'); return }
+    const all = collectResources().filter((x) => flowBitmap(x.mimeType))
+    openImageViewList(all, all.findIndex((x) => x.id === resourceId), trigger)
+  }
+  // 通用图片预览入口：all 为资源 meta 列表（当前运行产物或历史运行产物），index 为选中项。
+  function openImageViewList(all, index, trigger) {
+    if (!Array.isArray(all) || index < 0 || !all[index]) { notify('资源已不在本次运行产物中'); return }
+    if (typeof window.ImageViewer?.renderHtml !== 'function' || typeof window.ImageViewer?.bind !== 'function') { notify('图片查看器未加载'); return }
+    // 只收起画布内浮层（菜单/提示）；不关闭对话框、不重绘画布，保留编辑与运行上下文。
+    q('.fx-menu').hidden = true
+    let el = q('.fx-imgview')
+    if (!el) {
+      el = document.createElement('div')
+      el.className = 'fx-imgview'
+      el.hidden = true
+      el.setAttribute('role', 'region')
+      el.setAttribute('aria-label', '运行图片预览')
+      dlg.appendChild(el)
+    }
+    imgViewReturnFocus = trigger || document.activeElement
+    imgViewReturnId = all[index].id
+    imgView = { images: all.map(flowImgDescriptor), index, ownerSessionId: flowOwner(), title: all[index].name || all[index].id }
+    el.hidden = false
+    renderImageView()
+    el.querySelector('[data-iv-viewport]')?.focus?.({ preventScroll: true })
+  }
+
+  // ── 历史运行只读查看（快照 + 产物）────────────────────────────────────────
+  // 只读取 flow_run_get 的冻结记录与资源；不把快照载入当前画布，不触碰 wf/sel/undo/savedJson，不覆盖未保存编辑。
+  function collectRunResources(run) {
+    const found = new Map(), seen = new Set()
+    const walk = (v, d) => {
+      if (!v || typeof v !== 'object' || d > 6 || seen.has(v)) return
+      seen.add(v)
+      if (typeof v.id === 'string' && v.id.startsWith('res-') && v.mimeType) { found.set(v.id, v); return }
+      for (const x of Array.isArray(v) ? v : Object.values(v)) walk(x, d + 1)
+    }
+    walk(run?.result, 0)
+    walk(run?.state, 0)
+    return [...found.values()]
+  }
+  const RUN_STATUS_LABELS = { waiting: '等待人工', ready: '待恢复', interrupted: '已中断', failed: '失败', rejected: '已拒绝', cancelled: '已取消', completed: '已完成', running: '运行中' }
+  function histViewHtml() {
+    if (!histView) return ''
+    const { prior, resources } = histView
+    const snap = prior.workflow || {}
+    const nodes = Array.isArray(snap.nodes) ? snap.nodes : []
+    const edges = Array.isArray(snap.edges) ? snap.edges : []
+    const status = prior.status || ''
+    const label = RUN_STATUS_LABELS[status] || status || '未知'
+    const mySession = (typeof window.wyrmFlowContext === 'function' ? window.wyrmFlowContext() : null)?.sessionId || null
+    const runSession = prior.sessionId ?? prior.owner ?? null
+    const ownerNote = runSession ? (runSession === mySession ? '本会话运行' : '无会话运行（画布草稿）') : '无会话运行（画布草稿）'
+    const time = (t) => (t ? new Date(t).toLocaleString() : '—')
+    const nodeRows = nodes.map((n) => `<div class="fx-histnode"><span class="fx-histkind">${esc(n.kind || '')}</span><b class="fx-ellipsis">${esc(n.title || KINDS[n.kind]?.label || n.id || '')}</b><small class="fx-ellipsis">${esc(n.id || '')}</small></div>`).join('')
+    const resRows = resources.map((r, i) => {
+      const img = flowBitmap(r.mimeType)
+      return `<div class="fx-histres"><div class="row">${icon(img ? 'image' : 'file')}<b class="grow fx-ellipsis">${esc(r.name || r.id)}</b><small>${esc(r.mimeType || '')}${r.size != null ? ' · ' + ((Number(r.size) || 0) / 1024).toFixed(1) + ' KB' : ''}</small></div><div class="row fx-histres-actions">${img ? `<button type="button" class="outline" data-a="fc-hist-res-view" data-v="${esc(r.id)}" title="只读查看该运行产物图片">${icon('eye')}查看</button>` : ''}<button type="button" class="outline" data-a="fc-hist-res-download" data-v="${esc(r.id)}" title="下载该运行产物">${icon('download')}下载</button></div></div>`
+    }).join('')
+    let outText = ''
+    try { outText = prior.result != null ? JSON.stringify(prior.result, null, 2) : '' } catch { outText = '' }
+    return `<header class="fx-histview-bar">
+        <button type="button" class="btn outline fx-histview-back" data-a="fc-histclose" title="返回画布（Esc）" aria-label="返回画布">${icon('arrow-left')}<span>返回画布</span></button>
+        <div class="fx-histview-title"><b class="fx-ellipsis">运行快照 · ${esc(prior.runId || histView.runId)}</b><small class="fx-ellipsis">${esc(label)} · ${esc(snap.name || prior.workflowId || '')}${snap.version ? ' · v' + esc(snap.version) : ''} · ${esc(ownerNote)}</small></div>
+        <button type="button" class="icon" data-a="fc-histclose" title="返回画布" aria-label="关闭历史查看">${icon('x')}</button>
+      </header>
+      <div class="fx-histview-body" tabindex="-1">
+        <p class="hint fx-histnote">${icon('info')}只读查看：展示该次运行的冻结快照与产物，不会把快照载入当前画布，也不会覆盖未保存的编辑。${status === 'cancelled' || status === 'rejected' || status === 'completed' ? '该运行已结束（' + esc(label) + '），仅可查看，不提供继续运行。' : '如需继续执行，请返回后在「恢复」中选择该运行。'}</p>
+        <section class="fx-histsection"><h4>运行信息</h4>
+          <dl class="fx-histmeta"><dt>运行 ID</dt><dd><code>${esc(prior.runId || histView.runId)}</code></dd><dt>状态</dt><dd>${esc(label)}</dd><dt>创建 / 更新</dt><dd>${esc(time(prior.createdAt))} / ${esc(time(prior.updatedAt))}</dd><dt>运行环境</dt><dd>${esc(envLabel(prior.environmentId || 'local'))}</dd><dt>归属</dt><dd>${esc(ownerNote)}</dd><dt>参数</dt><dd><code>${esc(cut(JSON.stringify(prior.params ?? {}), 400))}</code></dd></dl>
+        </section>
+        <section class="fx-histsection"><h4>工作流快照（${nodes.length} 个节点 · ${edges.length} 条连线）</h4>
+          <div class="fx-histnodes">${nodeRows || '<p class="hint">快照中没有节点。</p>'}</div>
+        </section>
+        <section class="fx-histsection"><h4>产物与资源（${resources.length}）</h4>
+          ${resRows ? `<div class="fx-histreslist">${resRows}</div>` : '<p class="hint">该次运行没有资源产物。</p>'}
+          ${outText ? `<details class="fx-histout"><summary>输出摘要（只读）</summary><pre class="fx-pre">${esc(cut(outText, 4000))}</pre></details>` : ''}
+        </section>
+      </div>`
+  }
+  function renderHistoryView() {
+    const el = q('.fx-histview')
+    if (!el || !histView) return
+    el.innerHTML = histViewHtml()
+    localIcons(el)
+  }
+  function closeHistoryView({ restoreFocus = true } = {}) {
+    const had = !!histView
+    histView = null
+    const el = q('.fx-histview')
+    if (el) { el.hidden = true; el.innerHTML = '' }
+    if (!had) return
+    const target = histReturnFocus
+    histReturnFocus = null
+    if (restoreFocus) {
+      // 触发按钮可能在已隐藏的恢复弹层里：只聚焦可见元素，否则回到顶栏「恢复」。
+      const visible = (el) => !!el && el.isConnected && el.getClientRects().length > 0 && typeof el.focus === 'function'
+      if (visible(target)) target.focus({ preventScroll: true })
+      else if (visible(q('.fx-top [data-a="fc-recover"]'))) q('.fx-top [data-a="fc-recover"]').focus({ preventScroll: true })
+    }
+  }
+  async function openHistoryView(runId, trigger) {
+    if (!runId) return
+    if (running) { notify('正在运行中，请先停止或等待完成再查看历史运行'); return }
+    let prior = null
+    try { prior = await api('flow_run_get', { runId }) } catch (e) { notify('读取运行记录失败：' + e.message); return }
+    if (!prior) { notify('运行记录不存在'); return }
+    // 归属校验：只查看本工作流的运行；跨会话仅在当前画布无会话（草稿）时按恢复列表同一规则只读查看。
+    if ((prior.workflowId || prior.workflow?.id) !== wf.id) { notify('该运行不属于当前工作流'); return }
+    const mySession = (typeof window.wyrmFlowContext === 'function' ? window.wyrmFlowContext() : null)?.sessionId || null
+    const runSession = prior.sessionId ?? prior.owner ?? null
+    if (mySession && runSession && runSession !== mySession) { notify('该运行属于其他会话，当前会话不能查看'); return }
+    if (!dlg.open) return
+    q('.fx-recoverpop').hidden = true
+    q('.fx-menu').hidden = true
+    closeImageView({ restoreFocus: false })
+    let el = q('.fx-histview')
+    if (!el) {
+      el = document.createElement('div')
+      el.className = 'fx-histview'
+      el.hidden = true
+      el.setAttribute('role', 'region')
+      el.setAttribute('aria-label', '历史运行只读查看')
+      dlg.appendChild(el)
+    }
+    histReturnFocus = trigger || null
+    histView = { runId, prior, resources: collectRunResources(prior) }
+    el.hidden = false
+    renderHistoryView()
+    el.querySelector('.fx-histview-body')?.focus?.({ preventScroll: true })
+  }
+
   function artifactsHtml() {
     const list = collectResources()
-    if (!list.length) return ''
+    if (!list.length) {
+      // 资源按运行实例（runId）归属；画布重开不恢复上一次运行的资源时明确说明限制。
+      return runInfo
+        ? '<p class="hint fx-pad fx-resnote">本次运行尚未产生资源（图片、文本等产物会在运行完成后出现在这里）。</p>'
+        : '<p class="hint fx-pad fx-resnote">运行资源按运行实例（runId）归属：重开画布不会自动恢复上一次运行的资源；请重新运行工作流，或在会话的产物页查看历史产物。</p>'
+    }
     return `<div class="fx-pad">${list.map((r) => {
       const mime = r.mimeType || ''
       const kindIcon = mime.startsWith('image/') ? 'image' : mime.startsWith('audio/') ? 'volume-2' : mime.startsWith('video/') ? 'video' : attIsText(r) ? 'file-text' : 'file'
       const cached = resCache.get(r.id)
       let preview = ''
       if (cached) {
-        if (mime.startsWith('image/')) preview = `<img class="fx-resimg" src="data:${esc(mime)};base64,${cached.data}" alt="${esc(r.name)}">`
+        if (mime.startsWith('image/')) {
+          const src = `data:${esc(mime)};base64,${cached.data}`
+          preview = flowBitmap(mime)
+            ? `<button type="button" class="fx-resimgbtn" data-a="fc-res-view" data-v="${esc(r.id)}" title="打开图片预览" aria-label="打开图片预览：${esc(r.name)}"><img class="fx-resimg" src="${src}" alt="${esc(r.name)}"><span class="fx-resimg-badge">${icon('maximize-2')}查看</span></button>`
+            : `<img class="fx-resimg" src="${src}" alt="${esc(r.name)}">`
+        }
         else if (mime.startsWith('audio/')) preview = `<audio controls src="data:${esc(mime)};base64,${cached.data}"></audio>`
         else if (mime.startsWith('video/')) preview = `<video controls class="fx-resvideo" src="data:${esc(mime)};base64,${cached.data}"></video>`
         else if (attIsText(r)) {
@@ -916,7 +1421,69 @@
       }
     } catch (e) { notify('验证失败：' + e.message) }
   }
+  // 未提交的「完整参数 JSON」：保存前尝试应用；无效则保留输入并阻止保存（不丢用户输入）。
+  function applyPendingFullJson() {
+    const ta = q('[data-fulljson]')
+    const n = sel && nodeById(sel)
+    if (!ta || !ta.isConnected || !n) return ''
+    const raw = String(ta.value || '').trim()
+    let val
+    try { val = raw ? JSON.parse(raw) : {} } catch { return '完整参数 JSON 无效，已保留输入，未保存' }
+    if (!val || typeof val !== 'object' || Array.isArray(val)) return '参数必须是 JSON 对象，已保留输入，未保存'
+    if (JSON.stringify(val) !== JSON.stringify(n.params || {})) {
+      pushUndo()
+      n.params = val
+      updateNode(n.id)
+      markDirty()
+    }
+    return ''
+  }
+  // 检查属性面板里遗留的无效 JSON 文本（子节点参数 / 对象类字段），保存前拦截，避免重绘时丢失输入。
+  function invalidJsonField() {
+    const box = q('.fx-propsinner')
+    if (!box || !sel) return ''
+    for (const el of box.querySelectorAll('[data-cf="params"]')) {
+      try {
+        const v = JSON.parse(el.value || '{}')
+        if (!v || typeof v !== 'object' || Array.isArray(v)) return '子节点参数必须是 JSON 对象，已保留输入，未保存'
+      } catch { return '子节点参数必须是有效 JSON，已保留输入，未保存' }
+    }
+    for (const el of box.querySelectorAll('[data-fkey]')) {
+      const key = el.dataset.fkey
+      if (!OBJ_KEYS.has(key)) continue
+      const raw = String(el.value || '').trim()
+      if (!raw) continue
+      const v = parseLenient(raw)
+      if (typeof v === 'string' && !isExpr(v)) return key + ' 需要 JSON 对象或 {{表达式}}，已保留输入，未保存'
+    }
+    return ''
+  }
+  // Ctrl+S 前先提交焦点字段：blur 同步触发 change，复用现有字段写回/校验路径。
+  function commitActiveEdit() {
+    const el = document.activeElement
+    if (!el || !dlg || !dlg.contains(el) || !isTyping(el)) return true
+    if (el.classList.contains('fx-libsearch') || el.hasAttribute('data-runparams') || el.hasAttribute('data-newcase')) return true
+    if (el.hasAttribute('data-fulljson')) {
+      const err = applyPendingFullJson()
+      if (err) { notify(err); return false }
+      el.blur()
+      return true
+    }
+    if (el.dataset.cf === 'params') {
+      const raw = String(el.value || '').trim()
+      try {
+        const v = raw ? JSON.parse(raw) : {}
+        if (!v || typeof v !== 'object' || Array.isArray(v)) { notify('子节点参数必须是 JSON 对象，已保留输入，未保存'); return false }
+      } catch { notify('子节点参数必须是有效 JSON，已保留输入，未保存'); return false }
+    }
+    el.blur()
+    return true
+  }
   async function save() {
+    const pendingErr = applyPendingFullJson()
+    if (pendingErr) { notify(pendingErr); return }
+    const badField = invalidJsonField()
+    if (badField) { notify(badField); return }
     try {
       const saved = await api('flow_save', { workflow: clone(wf) })
       wf = clone(saved)
@@ -961,8 +1528,14 @@
     q('.fx-runpop').hidden = true
     lastRunParams = raw || '{}'
     running = true
-    runError = ''; runErrNode = ''; clearApprovals()
+    runError = ''; runErrNode = ''; runOutcome = ''; runRejectedNode = ''; clearApprovals()
     const debugId = debugTarget
+    closeImageView({ restoreFocus: false })
+    closeHistoryView({ restoreFocus: false })
+    // 首次启动即生成并登记真实 runId：请求在途也可按它精确停止（flow_cancel {runId}）。
+    // 同时固定 owner 会话与环境：之后切会话/换环境不影响本次运行的停止归属。
+    activeRunId = newRunId(); stopState = ''; stopPoll++
+    const runToken = ++runSeq
     runInfo = null
     bottomOpen = true; activeTab = 'rec'
     renderTop(); renderBottom(); renderStatusBadges()
@@ -970,8 +1543,10 @@
     const t0 = performance.now()
     const { ui, ...runWf } = clone(wf)
     const context = typeof window.wyrmFlowContext === 'function' ? window.wyrmFlowContext() : null
+    activeRunOwner = context?.sessionId || ''; activeRunEnv = env
     try {
       const r = await api(debugId ? 'flow_debug' : 'flow_run', {
+        runId: activeRunId,
         workflow: runWf,
         params,
         environmentId: env,
@@ -979,26 +1554,130 @@
         ...(context?.cwd ? { cwd: context.cwd } : {}),
         ...(context?.model ? { model: context.model } : {}),
         ...(debugId ? { nodeId: debugId } : {}),
-      })
+      }, activeRunOwner || undefined)
+      // 过期请求（已被新运行取代）不得回写当前运行状态。
+      if (runToken !== runSeq) return
       runInfo = { ...r, ms: Math.round(performance.now() - t0), params, debugId, env, at: Date.now() }
+      runOutcome = 'completed'
       const count = Object.keys(r.scope?.nodes || {}).length
-      log('运行完成 · ' + count + ' 个节点 · ' + runInfo.ms + ' ms')
-      if (dlg.open) { notify(debugId ? '调试完成' : '运行完成'); activeTab = 'rec' }
-      else if (typeof toast === 'function') toast('工作流运行完成：' + (wf.name || wf.id))
+      if (stopState === 'pending') {
+        // 停止请求与完成竞态：以真实结果为准，不宣告已停止。
+        log('运行在停止生效前已完成，未能停止')
+        if (dlg.open) { notify('运行已完成，未能停止'); activeTab = 'rec' }
+        else if (typeof toast === 'function') toast('工作流运行已完成，未能停止')
+      } else {
+        log('运行完成 · ' + count + ' 个节点 · ' + runInfo.ms + ' ms')
+        if (dlg.open) { notify(debugId ? '调试完成' : '运行完成'); activeTab = 'rec' }
+        else if (typeof toast === 'function') toast('工作流运行完成：' + (wf.name || wf.id))
+      }
     } catch (e) {
+      if (runToken !== runSeq) return
+      const outcome = classifyRunError(e, humanReq?.nodeId || '')
       if (e.code === 'MEDIA_NOT_CONFIGURED') e.message += '。请打开设置 → 媒体预设，配置 baseUrl、model 与凭据引用；正式模式不会自动模拟。'
       runError = e.message
-      runErrNode = allIds().find((nid) => e.message.includes(nid)) || ''
-      log('运行失败：' + e.message, 'err')
-      if (dlg.open) { activeTab = 'err'; notify('运行失败：' + cut(e.message, 80)) }
-      else if (typeof toast === 'function') toast('工作流运行失败：' + cut(e.message, 80), 12000)
+      runErrNode = outcome === 'failed' ? (allIds().find((nid) => e.message.includes(nid)) || '') : ''
+      if (outcome === 'rejected') {
+        log('运行已拒绝：' + e.message + (runRejectedNode ? '（节点 ' + runRejectedNode + '）' : ''), 'err')
+        if (dlg.open) { activeTab = 'rec'; notify('运行已拒绝：后续节点未执行', 5000); if (runRejectedNode) centerOnNode(runRejectedNode) }
+        else if (typeof toast === 'function') toast('工作流运行已被拒绝', 10000)
+      } else if (outcome === 'cancelled') {
+        log(stopState === 'pending' ? '运行已取消（停止已确认）' : '运行已取消', 'err')
+        if (dlg.open) { activeTab = 'rec'; notify('运行已取消') }
+        else if (typeof toast === 'function') toast('工作流运行已取消')
+      } else {
+        log('运行失败：' + e.message, 'err')
+        if (dlg.open) { activeTab = 'err'; notify('运行失败：' + cut(e.message, 80)); if (runErrNode) centerOnNode(runErrNode) }
+        else if (typeof toast === 'function') toast('工作流运行失败：' + cut(e.message, 80), 12000)
+      }
     } finally {
+      if (runToken !== runSeq) return
       running = false
+      stopState = ''; activeRunId = ''; activeRunOwner = ''; activeRunEnv = ''; stopPoll++
       clearApprovals()
       if (!dlg.open && es) { es.close(); es = null }
       if (dlg.open) { renderTop(); renderBottom(); renderStatusBadges() }
     }
   }
+  async function syncResumedApprovals(runId) {
+    for (let i = 0; i < 10; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 250))
+      if (!running || activeRunId !== runId) return
+      const run = await api('flow_run_get', { runId }).catch(() => null)
+      if (!run) continue
+      const items = run.waitingAll?.length ? run.waitingAll : run.waiting ? [run.waiting] : []
+      if (items.length) {
+        setApprovalItems(items, runId)
+        if (dlg.open) { bottomOpen = true; renderBottom(); renderStatusBadges() }
+        return
+      }
+      if (run.status !== 'waiting' && run.status !== 'ready') return
+    }
+  }
+  // 停止运行：UI 专用 flow_cancel { runId }（按运行 ID 精确取消，不触碰其它运行或会话任务）。
+  // 受理后不立即宣告已停止：保持「正在停止…」，直到原 flow_run/flow_resume 请求以 ECANCELLED 收尾或按真实记录对账。
+  async function stopRun() {
+    if (!running || stopState === 'pending') return
+    const runId = activeRunId, owner = activeRunOwner, env = activeRunEnv
+    if (!runId) { notify('未取得本次运行的 runId，无法精确停止'); return }
+    // 过期/其它运行的响应不得回写当前运行：每次 await 后核对 activeRunId。
+    const stale = () => !running || activeRunId !== runId
+    const cancelParams = { runId, ...(owner ? { id: owner } : {}), ...(env ? { environmentId: env } : {}) }
+    stopState = 'pending'
+    log('请求停止运行 ' + runId + '（等待运行引擎确认）')
+    if (dlg.open) { renderTop(); renderBottom() }
+    try {
+      // 极早期停止（flow_run 请求尚在途中、服务端还未登记 runId）短暂重试，仍按真实结果反馈。
+      let r = null
+      for (let attempt = 0; attempt < 4; attempt++) {
+        try { r = await api('flow_cancel', cancelParams, owner || undefined); break } catch (e) {
+          if (stale()) return
+          if (attempt < 3 && /运行不存在/.test(String(e?.message || ''))) {
+            await new Promise((resolve) => setTimeout(resolve, 350))
+            if (stale()) return
+            continue
+          }
+          throw e
+        }
+      }
+      if (stale()) return
+      if (r && r.cancelled === true) {
+        log('停止请求已受理，等待运行引擎结束确认')
+        void reconcileStop(runId)
+        return
+      }
+      // 未命中活跃运行：按真实记录对账，不谎报已停止。
+      const rec = r?.status ? null : await api('flow_run_get', { runId }, owner || undefined).catch(() => null)
+      if (stale()) return
+      const status = String(r?.status || rec?.status || '')
+      if (status === 'cancelled') { log('运行记录已为已取消，等待请求收尾'); void reconcileStop(runId); return }
+      if (status === 'completed') { notify('运行已完成，未能停止'); return }
+      if (status === 'rejected') { notify('运行已被拒绝结束，未能停止'); return }
+      if (status === 'failed') { notify('运行已失败结束，未能停止'); return }
+      notify('停止未生效：' + (r?.error || r?.message || '未找到该活跃运行'))
+      stopState = ''
+      if (dlg.open) { renderTop(); renderBottom() }
+    } catch (e) {
+      if (stale()) return
+      notify('停止失败：' + (e?.message || '未知错误'))
+      stopState = ''
+      if (dlg.open) { renderTop(); renderBottom() }
+    }
+  }
+  // 等待对账：只记录真实状态，不改变「正在停止…」为已停止；由原请求收尾决定最终显示。
+  async function reconcileStop(runId) {
+    const token = ++stopPoll
+    for (let i = 0; i < 20; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 1200))
+      if (token !== stopPoll || !running || activeRunId !== runId) return
+      const rec = await api('flow_run_get', { runId }, activeRunOwner || undefined).catch(() => null)
+      if (!rec) continue
+      if (rec.status === 'cancelled') { if (i === 0) log('运行记录已确认取消，等待请求收尾'); continue }
+      if (rec.status === 'completed' || rec.status === 'rejected' || rec.status === 'failed') { log('运行已结束（' + rec.status + '），停止未生效'); return }
+      if (i === 4) notify('停止请求已发出，运行引擎尚未结束，正在等待确认…')
+    }
+    if (token === stopPoll && running && activeRunId === runId && stopState === 'pending') notify('仍在等待运行引擎结束确认（尚未宣告已停止）')
+  }
+
   async function resolveHuman(approved) {
     if (!humanReq || humanBusy) return
     const request = humanReq
@@ -1010,7 +1689,7 @@
       if (r.resolved) {
         approvalQueue.remove(request)
         humanReq = approvalQueue.current
-        log('人工' + (approved ? '批准' : '拒绝') + ' · ' + (request.prompt || nodeId))
+        log('人工' + (approved ? '批准' : '拒绝') + ' · ' + (request.prompt || nodeId) + ' · ' + rejectConsequenceText(request))
       } else notify('该等待已失效（可能已处理或服务重启）')
     } catch (e) { notify('提交失败：' + e.message) }
     finally {
@@ -1097,41 +1776,131 @@
     icons(pop)
     let runs = []
     try { runs = (await api('flow_run_list')) || [] } catch (e) { notify('读取运行记录失败：' + e.message) }
-    const labels = { waiting: '等待人工', ready: '待恢复', interrupted: '已中断', failed: '失败' }
-    const items = runs.filter((r) => r.workflow?.id === wf.id && labels[r.status])
+    const context = typeof window.wyrmFlowContext === 'function' ? window.wyrmFlowContext() : null
+    const mySession = context?.sessionId || null
+    const labels = { waiting: '等待人工', ready: '待恢复', interrupted: '已中断', failed: '失败', rejected: '已拒绝', cancelled: '已取消', completed: '已完成', running: '运行中' }
+    const resumable = new Set(['waiting', 'ready', 'interrupted', 'failed'])
+    // 字段独立：workflowId（旧记录回落 workflow.id）、sessionId（旧记录回落 owner）、runId。
+    const items = runs.filter((r) => (r.workflowId || r.workflow?.id) === wf.id && labels[r.status])
     listBox.innerHTML =
-      `<p class="hint">运行恢复：继续等待人工或已中断的工作流运行，不改变工作流版本；版本回滚请用「版本历史」。</p>` +
+      `<p class="hint">运行恢复按该次运行的快照继续（不使用当前未保存修改）；已拒绝的运行不可恢复，已取消的运行不视为完成。版本回滚请用「版本历史」。</p>` +
       (items.length
-        ? items.map((r) => `<div class="fx-verrow"><span class="grow">${hhmm(r.updatedAt || r.createdAt)} · ${esc(labels[r.status])} · ${esc(r.waiting?.nodeId || r.runId)}</span><button type="button" class="outline" data-a="fc-recover-run" data-v="${esc(r.runId)}" title="运行恢复：继续该运行">${icon('play')}继续运行</button></div>`).join('')
+        ? items.map((r) => {
+          const runSession = r.sessionId ?? r.owner ?? null
+          const sameSession = !mySession || !runSession || runSession === mySession
+          const canResume = resumable.has(r.status) && sameSession
+          const nodeLabel = r.waiting?.nodeId || r.rejectedNode?.nodeId || r.runId
+          const note = !sameSession && resumable.has(r.status) ? '属于其他会话' : r.status === 'rejected' ? '已拒绝，不可恢复' : ''
+          return `<div class="fx-verrow" data-run-id="${esc(r.runId)}" data-run-status="${esc(r.status)}"><span class="grow">${hhmm(r.updatedAt || r.createdAt)} · ${esc(labels[r.status])} · ${esc(nodeLabel)}${note ? ' · ' + esc(note) : ''}</span><button type="button" class="outline" data-a="fc-run-view" data-v="${esc(r.runId)}" title="只读查看该次运行的快照与产物（不修改当前画布）">${icon('eye')}查看</button>${canResume ? `<button type="button" class="outline" data-a="fc-recover-run" data-v="${esc(r.runId)}" title="运行恢复：按该次运行快照继续">${icon('play')}继续运行</button>` : ''}</div>`
+        }).join('')
         : '<p class="hint">当前工作流没有可恢复的运行。</p>')
     icons(pop)
   }
+  const runRecordToInfo = (rec, runId, prior) => ({
+    ...rec, runId,
+    outputs: rec.result ?? rec.outputs ?? {},
+    scope: { nodes: rec.state && typeof rec.state === 'object' ? rec.state : {} },
+    ms: 0, params: prior?.params || rec.params || {}, env: rec.environmentId || prior?.environmentId || 'local', at: Date.now(), resumed: true,
+  })
   async function resumeRun(runId) {
     if (running) return notify('正在运行中，请等待完成')
+    let prior = null
+    let owner = ''
+    let runToken = 0
     try {
-      const prior = await api('flow_run_get', { runId })
+      prior = await api('flow_run_get', { runId })
       if (!prior) throw Error('运行记录不存在')
+      if (prior.status === 'rejected') { notify('该运行已被拒绝，不能恢复'); return }
+      if (prior.status === 'cancelled') { notify('该运行已取消，请重新运行'); return }
+      if (prior.status === 'completed') {
+        // 恢复前已结束（如等待期间已被批准）：按真实记录展示已完成，不重复提交、不重放。
+        runInfo = runRecordToInfo(prior, runId, prior)
+        runOutcome = 'completed'
+        runError = ''
+        log('运行已完成（恢复前已结束），无需恢复')
+        notify('运行已完成，无需恢复')
+        if (dlg.open) { renderTop(); renderBottom(); renderStatusBadges() }
+        return
+      }
+      const context = typeof window.wyrmFlowContext === 'function' ? window.wyrmFlowContext() : null
+      // 恢复开始时固定归属：优先运行记录自身归属（旧记录回落 owner），无归属运行才用当前上下文。
+      owner = prior.sessionId ?? prior.owner ?? context?.sessionId ?? ''
       q('.fx-recoverpop').hidden = true
       running = true
-      runError = ''; runErrNode = ''; clearApprovals(); runInfo = null; debugTarget = null
+      closeImageView({ restoreFocus: false })
+      closeHistoryView({ restoreFocus: false })
+      activeRunId = runId; activeRunOwner = owner; activeRunEnv = prior.environmentId || 'local'; stopState = ''; stopPoll++
+      runToken = ++runSeq
+      runError = ''; runErrNode = ''; runOutcome = ''; runRejectedNode = ''; clearApprovals(); runInfo = null; debugTarget = null
+      // 活动等待被 flow_resume 并入时不会重发 flow_human_waiting：立即从权威 waiting/waitingAll 回填审批项，不依赖新事件。
+      const priorItems = prior.waitingAll?.length ? prior.waitingAll : prior.waiting ? [prior.waiting] : []
+      if (priorItems.length) setApprovalItems(priorItems, runId)
       lastRunParams = JSON.stringify(prior.params || {})
       bottomOpen = true; activeTab = 'rec'
       renderTop(); renderBottom(); renderStatusBadges()
-      log('运行恢复 ' + runId + ' · ' + envLabel(prior.environmentId || 'local'))
+      log('运行恢复 ' + runId + ' · 快照工作流 ' + (prior.workflowId || prior.workflow?.id || '') + ' · ' + envLabel(prior.environmentId || 'local'))
+      // 等待中的运行（含外部已决议但未收尾）继续以权威记录对账，审批项/终态以服务端为准。
+      void syncResumedApprovals(runId)
       const t0 = performance.now()
-      const context = typeof window.wyrmFlowContext === 'function' ? window.wyrmFlowContext() : null
-      const r = await api('flow_resume', { id: wf.id, runId, params: prior.params || {}, environmentId: prior.environmentId, cwd: prior.cwd, ...(context?.sessionId ? { id: context.sessionId } : {}) })
+      // 恢复字段独立：runId 决定运行记录与冻结快照；sessionId/workflowId 仅用于归属校验；不发送当前画布的 workflow。
+      const workflowId = prior.workflowId ?? prior.workflow?.id ?? wf.id
+      const r = await api('flow_resume', {
+        ...(owner ? { id: owner } : {}),
+        runId,
+        params: prior.params || {},
+        environmentId: prior.environmentId || 'local',
+        cwd: prior.cwd,
+        ...(owner ? { sessionId: owner } : {}),
+        ...(workflowId ? { workflowId } : {}),
+      }, owner || undefined)
+      if (runToken !== runSeq) return
       runInfo = { ...r, runId, ms: Math.round(performance.now() - t0), params: prior.params || {}, env: prior.environmentId || 'local', at: Date.now(), resumed: true }
-      log('运行恢复完成 · ' + runInfo.ms + ' ms')
-      notify('运行恢复完成')
+      runOutcome = 'completed'
+      if (stopState === 'pending') { log('运行恢复在停止生效前已完成，未能停止'); notify('运行恢复已完成，未能停止') }
+      else { log('运行恢复完成 · ' + runInfo.ms + ' ms（按运行快照）'); notify('运行恢复完成（按运行快照）') }
     } catch (e) {
+      if (runToken && runToken !== runSeq) return
+      // 抢先完成（等待期间已被批准/已取消/已拒绝）：flow_resume 返回不可恢复类错误时按 runId 重读真实终态，
+      // 不误报运行失败、不重复提交、不重放已完成节点。
+      const notResumable = e?.code === 'ENOTRESUMABLE' || /无需恢复|无需续跑|已取消|不可恢复|无法恢复|正在执行或状态未知|已被拒绝/.test(String(e?.message || ''))
+      if (notResumable) {
+        const rec = await api('flow_run_get', { runId }, owner || undefined).catch(() => null)
+        if (rec?.status === 'completed') {
+          runInfo = runRecordToInfo(rec, runId, prior)
+          runOutcome = 'completed'; runError = ''; runRejectedNode = ''
+          log('运行已完成（恢复前已结束），无需恢复')
+          notify('运行已完成，无需恢复')
+          return
+        }
+        if (rec?.status === 'rejected') {
+          runOutcome = 'rejected'; runRejectedNode = rec.rejectedNode?.nodeId || ''; runError = rec.error || '该运行已被拒绝，不能恢复'
+          log('运行恢复被拒绝：' + runError, 'err'); notify('该运行已被拒绝，不能恢复')
+          return
+        }
+        if (rec?.status === 'cancelled') {
+          runOutcome = 'cancelled'; runError = '该运行已取消'
+          log('运行已取消（恢复前已取消）', 'err'); notify('该运行已取消，请重新运行')
+          return
+        }
+        if (rec?.status === 'failed') {
+          runOutcome = 'failed'; runError = rec.error || e.message
+          log('运行恢复失败：' + runError, 'err'); notify('运行恢复失败：' + runError)
+          return
+        }
+      }
+      const outcome = classifyRunError(e, humanReq?.nodeId || '')
       if (e.code === 'MEDIA_NOT_CONFIGURED') e.message += '。请打开设置 → 媒体预设完成配置；正式模式不会自动模拟。'
       runError = e.message
-      log('运行恢复失败：' + e.message, 'err')
-      notify('运行恢复失败：' + e.message)
+      if (outcome === 'rejected') { log('运行恢复被拒绝：' + e.message, 'err'); notify('该运行已被拒绝，不能恢复') }
+      else if (outcome === 'cancelled') { log(stopState === 'pending' ? '运行恢复已取消（停止已确认）' : '运行恢复已取消', 'err'); notify('运行已取消') }
+      else { log('运行恢复失败：' + e.message, 'err'); notify('运行恢复失败：' + e.message) }
     } finally {
-      running = false
-      clearApprovals()
+      if (runToken && runToken !== runSeq) return
+      if (runToken) {
+        running = false
+        stopState = ''; activeRunId = ''; activeRunOwner = ''; activeRunEnv = ''; stopPoll++
+        clearApprovals()
+      }
       if (dlg.open) { renderTop(); renderBottom(); renderStatusBadges() }
     }
   }
@@ -1172,8 +1941,8 @@
   }
   function updatePreview(clientX, clientY) {
     if (!pending) return
-    const stage = q('.fx-stage'), rect = stage.getBoundingClientRect()
-    const wx = (clientX - rect.left - view.x) / view.z, wy = (clientY - rect.top - view.y) / view.z
+    const stage = q('.fx-stage'), rect = stage.getBoundingClientRect(), Z = stageZoom(stage) || 1
+    const wx = ((clientX - rect.left) / Z - view.x) / view.z, wy = ((clientY - rect.top) / Z - view.y) / view.z
     const a = pending.from ? portPos(pending.from, 'out') : { x: wx, y: wy }
     const b = pending.from ? { x: wx, y: wy } : portPos(pending.to, 'in')
     q('.fx-preview').setAttribute('d', `M ${a.x} ${a.y} C ${a.x + 50} ${a.y}, ${b.x - 50} ${b.y}, ${b.x} ${b.y}`)
@@ -1194,9 +1963,10 @@
     const open = force !== undefined ? force : menu.hidden
     if (!open) return closeMenu()
     // 菜单跟随「更多」按钮定位，窄窗口不超出视口。
-    const dr = dlg.getBoundingClientRect(), br = btnEl.getBoundingClientRect()
-    menu.style.top = Math.round(br.bottom - dr.top + 6) + 'px'
-    menu.style.right = Math.max(8, Math.round(dr.right - br.right)) + 'px'
+    const dr = dlg.getBoundingClientRect(), br = btnEl.getBoundingClientRect(), Z = layoutZoom(dlg) || 1
+    // 菜单在 dialog 内按布局 px 定位：视觉差值除以倍率。
+    menu.style.top = Math.round((br.bottom - dr.top) / Z + 6) + 'px'
+    menu.style.right = Math.max(8, Math.round((dr.right - br.right) / Z)) + 'px'
     menu.hidden = false
     btnEl.setAttribute('aria-expanded', 'true')
     icons(menu)
@@ -1222,7 +1992,9 @@
               ${btn('fc-validate', icon('shield-check') + '<span class="fx-btn-label">验证</span>', 'outline', '', '验证连线与结构')}
               ${btn('fc-debug', icon('bug') + '<span class="fx-btn-label">调试</span>', 'outline', '', '选中节点后单节点试运行')}
               ${btn('fc-run', icon('play') + '<span class="fx-btn-label">运行</span>', 'primary', '', '运行整个工作流')}
+              <button type="button" class="btn outline fx-stopbtn" data-a="fc-stop" title="停止本次运行（按 runId 精确取消）" aria-label="停止运行" hidden></button>
               ${btn('fc-save', icon('save') + '<span class="fx-btn-label">保存</span>', 'outline', '', '保存工作流 (Ctrl+S)')}
+              ${btn('fc-recover', icon('rotate-ccw') + '<span class="fx-btn-label">恢复</span>', 'outline', '', '运行恢复：继续等待人工或已中断的运行')}
             </div>
             <div class="fx-tgroup" role="group" aria-label="更多操作">
               <button type="button" class="btn outline fx-morebtn" data-a="fc-more" title="更多操作：导入、导出、版本历史、运行恢复" aria-label="更多操作" aria-haspopup="menu" aria-expanded="false">${icon('ellipsis')}<span class="fx-btn-label">更多</span></button>
@@ -1232,36 +2004,50 @@
         <input type="file" accept="application/json,.json" data-flowfile hidden>
         <div class="fx-main">
           <aside class="fx-lib">
-            <div class="fx-libhead"><input type="search" class="fx-libsearch" placeholder="搜索节点…" aria-label="搜索节点"></div>
+            <div class="fx-libhead"><div class="row"><input type="search" class="fx-libsearch grow" placeholder="搜索节点…" aria-label="搜索节点"><button type="button" class="icon fx-lib-toggle" data-a="fc-lib-toggle" title="收起节点库" aria-label="收起节点库" aria-expanded="true"></button></div></div>
             <div class="fx-liblist"></div>
           </aside>
           <div class="fx-stage">
             <div class="fx-world">
               <svg class="fx-svg" width="1" height="1" aria-hidden="true">
                 <defs>
-                  <marker id="fx-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#7f8899"/></marker>
-                  <marker id="fx-arrow-ok" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#5bd6a0"/></marker>
-                  <marker id="fx-arrow-run" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#8b7cf6"/></marker>
-                  <marker id="fx-arrow-bad" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7b8a"/></marker>
+                  <marker id="fx-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="fx-marker" d="M0 0L10 5L0 10z"/></marker>
+                  <marker id="fx-arrow-ok" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="fx-marker-ok" d="M0 0L10 5L0 10z"/></marker>
+                  <marker id="fx-arrow-run" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="fx-marker-run" d="M0 0L10 5L0 10z"/></marker>
+                  <marker id="fx-arrow-bad" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="fx-marker-bad" d="M0 0L10 5L0 10z"/></marker>
                 </defs>
                 <g class="fx-eg"></g>
                 <path class="fx-preview" d=""/>
               </svg>
             </div>
             <div class="fx-empty" hidden><p>${icon('mouse-pointer-2')}</p><p>从左侧节点库点击或拖入节点开始编排</p></div>
+            <button type="button" class="fx-reopen fx-reopen-lib" data-a="fc-lib-toggle" title="展开节点库" hidden></button>
+            <button type="button" class="fx-reopen fx-reopen-props" data-a="fc-props-toggle" title="展开属性面板" hidden></button>
+            <button type="button" class="fx-viewhint" data-a="fc-fit" title="显示全部节点" hidden></button>
             <div class="fx-connecthint" hidden></div>
             <div class="fx-tools">
               ${ib('fc-undo', 'undo-2', '撤销 (Ctrl+Z)')}
               ${ib('fc-redo', 'redo-2', '重做 (Ctrl+Shift+Z)')}
               ${ib('fc-layout', 'network', '自动布局')}
-              ${ib('fc-fit', 'maximize', '适配画布')}
+              ${ib('fc-fit', 'maximize', '全图：显示全部节点')}
+              ${ib('fc-sel', 'locate-fixed', '回到选中节点')}
+              ${ib('fc-runlocate', 'crosshair', '定位当前执行节点')}
               ${ib('fc-zoomout', 'zoom-out', '缩小')}
               <span class="fx-zoomlabel">100%</span>
               ${ib('fc-zoomin', 'zoom-in', '放大')}
             </div>
             <div class="fx-minimap" role="img" aria-label="画布小地图"><svg viewBox="0 0 140 90"></svg></div>
+            <div class="fx-toast" role="status"></div>
           </div>
-          <aside class="fx-props"></aside>
+          <aside class="fx-props">
+            <div class="fx-propsbar">
+              <span class="fx-propsbar-title">${icon('sliders-horizontal')}属性</span>
+              <span class="grow"></span>
+              <button type="button" class="icon fx-props-widebtn" data-a="fc-props-wide" title="选中节点后可加宽属性面板" aria-label="加宽属性面板" aria-pressed="false"></button>
+              <button type="button" class="icon fx-props-toggle" data-a="fc-props-toggle" title="收起属性面板" aria-label="收起属性面板" aria-expanded="true"></button>
+            </div>
+            <div class="fx-propsinner"></div>
+          </aside>
         </div>
         <div class="fx-bottom fx-closed"></div>
       </div>
@@ -1270,7 +2056,6 @@
         <button type="button" role="menuitem" data-a="fc-export"><span>${icon('download')}<b>导出工作流 JSON</b></span><small>下载当前画布内容</small></button>
         <div class="fx-menu-sep" role="separator"></div>
         <button type="button" role="menuitem" data-a="fc-versions"><span>${icon('history')}<b>版本历史</b></span><small>版本恢复：回滚到历史版本（生成新版本）</small></button>
-        <button type="button" role="menuitem" data-a="fc-recover"><span>${icon('rotate-ccw')}<b>运行恢复</b></span><small>继续等待人工或已中断的运行</small></button>
       </div>
       <div class="fx-pop fx-runpop" hidden>
         <h4 class="fx-runtitle"></h4>
@@ -1296,26 +2081,54 @@
         <p class="hint">关闭前是否保存当前工作流？</p>
         <div class="row fx-popbtns">${btn('fc-close-cancel', '取消', 'outline')}${btn('fc-close-discard', '放弃更改', 'outline')}${btn('fc-close-save', icon('save') + '保存并关闭', 'primary')}</div>
       </div>
-      <div class="fx-toast" role="status"></div>`
+      `
     document.body.appendChild(dlg)
     wireEvents()
+    applyPanels()
     icons()
   }
 
   // —— 事件接线 ——
   function wireEvents() {
     const minimap = q('.fx-minimap'), miniStage = q('.fx-stage')
-    minimap?.addEventListener('pointerdown', (e) => {
-      if (!minimapTransform) return
-      const rect = minimap.getBoundingClientRect()
-      const mx = (e.clientX - rect.left) / rect.width * 140, my = (e.clientY - rect.top) / rect.height * 90
+    let miniDrag = null
+    const minimapNavigate = (clientX, clientY) => {
+      const svg = q('.fx-minimap svg')
+      if (!minimapTransform || !svg || !miniStage || !miniStage.clientWidth || !miniStage.clientHeight) return
+      const rect = svg.getBoundingClientRect()
+      if (!rect.width || !rect.height) return
+      const mx = (clientX - rect.left) / rect.width * MINI_W, my = (clientY - rect.top) / rect.height * MINI_H
       const t = minimapTransform
       const wx = (mx - t.ox) / t.scale + t.minX, wy = (my - t.oy) / t.scale + t.minY
       view.x = miniStage.clientWidth / 2 - wx * view.z
       view.y = miniStage.clientHeight / 2 - wy * view.z
+      viewMode = 'custom'
       applyView()
+    }
+    minimap?.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 || !minimapTransform) return
+      e.preventDefault()
+      e.stopPropagation()
+      miniDrag = e.pointerId
+      try { minimap.setPointerCapture(e.pointerId) } catch {}
+      minimapNavigate(e.clientX, e.clientY)
     })
-    new ResizeObserver(() => renderMinimap()).observe(miniStage)
+    minimap?.addEventListener('pointermove', (e) => { if (miniDrag === e.pointerId) minimapNavigate(e.clientX, e.clientY) })
+    const endMiniDrag = (e) => {
+      if (miniDrag !== e.pointerId) return
+      miniDrag = null
+      try { minimap.releasePointerCapture(e.pointerId) } catch {}
+    }
+    minimap?.addEventListener('pointerup', endMiniDrag)
+    minimap?.addEventListener('pointercancel', endMiniDrag)
+    new ResizeObserver(() => {
+      const w = miniStage.clientWidth, h = miniStage.clientHeight
+      const changed = lastStageSize.w > 0 && lastStageSize.h > 0 && (w !== lastStageSize.w || h !== lastStageSize.h)
+      lastStageSize = { w, h }
+      layoutStageChrome()
+      renderMinimap()
+      if (changed) ensureSelectedVisible()
+    }).observe(miniStage)
     // 点击代理：fc-* 动作全部拦截，避免 app.js 的 document.onclick 误处理。
     dlg.addEventListener('click', (e) => {
       const b = e.target.closest('[data-a]')
@@ -1379,8 +2192,8 @@
           markDirty()
         } else {
           let val
-          try { val = JSON.parse(t.value || '{}') } catch { notify('子节点参数必须是有效 JSON'); t.value = pretty(child.params || {}); return }
-          if (!val || typeof val !== 'object' || Array.isArray(val)) { notify('子节点参数必须是 JSON 对象'); t.value = pretty(child.params || {}); return }
+          try { val = JSON.parse(t.value || '{}') } catch { notify('子节点参数必须是有效 JSON（已保留输入，未写回）'); return }
+          if (!val || typeof val !== 'object' || Array.isArray(val)) { notify('子节点参数必须是 JSON 对象（已保留输入，未写回）'); return }
           pushUndo()
           child.params = val
           updateNode(n.id)
@@ -1390,15 +2203,44 @@
     })
     // 单行输入回车即提交（触发 change）
     dlg.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' && e.target.tagName === 'INPUT' && !e.target.classList.contains('fx-name')) { e.target.blur(); return }
       const mod = e.ctrlKey || e.metaKey
-      if (mod && e.key.toLowerCase() === 's') { e.preventDefault(); e.stopPropagation(); save(); return }
-      if (mod && e.key.toLowerCase() === 'z') { e.preventDefault(); e.stopPropagation(); e.shiftKey ? doRedo() : doUndo(); return }
-      if (mod && e.key.toLowerCase() === 'y') { e.preventDefault(); e.stopPropagation(); doRedo(); return }
+      // 画布内图片预览 / 历史只读查看打开时：只保留 Ctrl+S 保存；其余画布快捷键（Delete/Ctrl+Z 等）不作用于画布。
+      if (imgView || histView) {
+        if (mod && e.key.toLowerCase() === 's') { e.preventDefault(); e.stopPropagation(); if (commitActiveEdit()) save() }
+        return
+      }
+      if (e.key === 'Enter' && e.target.tagName === 'INPUT' && !e.target.classList.contains('fx-name')) { e.target.blur(); return }
+      if (mod && e.key.toLowerCase() === 's') { e.preventDefault(); e.stopPropagation(); if (commitActiveEdit()) save(); return }
+      // 输入框内保留原生文本撤销/重做，不劫持画布历史。
+      if (mod && e.key.toLowerCase() === 'z') {
+        if (isTyping(e.target)) return
+        e.preventDefault(); e.stopPropagation(); e.shiftKey ? doRedo() : doUndo(); return
+      }
+      if (mod && e.key.toLowerCase() === 'y') {
+        if (isTyping(e.target)) return
+        e.preventDefault(); e.stopPropagation(); doRedo(); return
+      }
       if ((e.key === 'Delete' || e.key === 'Backspace') && sel && !isTyping(e.target)) { e.preventDefault(); removeNode(sel) }
     })
+    // Esc 优先在 keydown 捕获阶段处理：逐层关闭画布内浮层（图片预览 → 历史查看 → 连线/弹层），
+    // 不依赖 dialog 的 cancel 事件（连续 Esc 时第二次 cancel 可能不可取消，会直接关闭整个画布）。
+    dlg.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape' || e.isComposing) return
+      const stop = () => { e.preventDefault(); e.stopPropagation() }
+      if (imgView) { stop(); closeImageView(); return }
+      if (histView) { stop(); closeHistoryView(); return }
+      if (pending) { stop(); clearPending(); return }
+      if (!q('.fx-menu').hidden) { stop(); closeMenu(); return }
+      if (!q('.fx-runpop').hidden) { stop(); q('.fx-runpop').hidden = true; return }
+      if (!q('.fx-verpop').hidden) { stop(); q('.fx-verpop').hidden = true; return }
+      if (!q('.fx-recoverpop').hidden) { stop(); q('.fx-recoverpop').hidden = true; return }
+      if (!q('.fx-closepop').hidden) { stop(); q('.fx-closepop').hidden = true; return }
+      // 其余情况交给 dialog 原生 cancel → closeCanvas（未保存时弹确认）。
+    }, true)
     dlg.addEventListener('cancel', (e) => {
       e.preventDefault()
+      if (imgView) return closeImageView()
+      if (histView) return closeHistoryView()
       if (pending) return clearPending()
       if (!q('.fx-menu').hidden) { closeMenu(); return }
       if (!q('.fx-runpop').hidden) { q('.fx-runpop').hidden = true; return }
@@ -1411,7 +2253,7 @@
     const stage = q('.fx-stage')
     stage.addEventListener('pointerdown', (e) => {
       if (e.button !== 0) return
-      if (e.target.closest('.fx-port') || e.target.closest('.fx-tools') || e.target.closest('button')) return
+      if (e.target.closest('.fx-port') || e.target.closest('.fx-tools') || e.target.closest('.fx-minimap') || e.target.closest('button')) return
       const card = e.target.closest('.fx-node')
       if (card) {
         const id = card.dataset.node, p = posOf(id)
@@ -1429,15 +2271,17 @@
       const dx = e.clientX - drag.sx, dy = e.clientY - drag.sy
       if (Math.abs(dx) + Math.abs(dy) > 3) drag.moved = true
       if (!drag.moved) return
+      const Z = stageZoom(stage) || 1
       if (drag.type === 'node') {
-        setPos(drag.id, drag.ox + dx / view.z, drag.oy + dy / view.z)
+        // 视觉位移 → 布局位移（/Z）→ 世界位移（/view.z）
+        setPos(drag.id, drag.ox + dx / Z / view.z, drag.oy + dy / Z / view.z)
         const el = q(`.fx-node[data-node="${CSS.escape(drag.id)}"]`)
         const p = posOf(drag.id)
         if (el) { el.style.left = p.x + 'px'; el.style.top = p.y + 'px' }
         scheduleEdges()
       } else {
-        view.x = drag.ox + dx
-        view.y = drag.oy + dy
+        view.x = drag.ox + dx / Z
+        view.y = drag.oy + dy / Z
         applyView()
       }
     })
@@ -1473,18 +2317,19 @@
       const kind = e.dataTransfer.getData('text/x-fx-kind')
       if (!kind) return
       e.preventDefault()
-      const rect = stage.getBoundingClientRect()
-      addNode(kind, (e.clientX - rect.left - view.x) / view.z - NW / 2, (e.clientY - rect.top - view.y) / view.z - NH / 2)
+      const rect = stage.getBoundingClientRect(), Z = stageZoom(stage) || 1
+      addNode(kind, ((e.clientX - rect.left) / Z - view.x) / view.z - NW / 2, ((e.clientY - rect.top) / Z - view.y) / view.z - NH / 2)
     })
   }
   function selectNode(id) {
-    if (sel === id) { renderProps(); return }
+    if (sel === id) { renderProps(true); return }
     const prev = sel
     sel = id
     if (prev) updateNode(prev)
     updateNode(id)
-    renderProps()
+    renderProps(true)
     renderTop()
+    applyPanels()
     if (bottomOpen && activeTab === 'io') renderBottom()
   }
 
@@ -1496,9 +2341,12 @@
       case 'fc-save': save(); break
       case 'fc-run': openRunPanel(null); break
       case 'fc-debug': openRunPanel(sel); break
-      case 'fc-node-open': sel = v; renderProps(true); renderWorld(); break
-      case 'fc-node-run': sel = v; openRunPanel(v); break
+      case 'fc-node-open': sel = v; renderProps(true); renderWorld(); renderTop(); applyPanels(); break
+      case 'fc-node-run': sel = v; openRunPanel(v); renderWorld(); renderTop(); applyPanels(); break
       case 'fc-node-resume': openRecovery(); break
+      case 'fc-lib-toggle': panels.lib = !panels.lib; applyPanels(); break
+      case 'fc-props-toggle': panels.props = !panels.props; applyPanels(); break
+      case 'fc-props-wide': panels.wide = !panels.wide; applyPanels(); break
       case 'fc-more': toggleMenu(); break
       case 'fc-versions': openVersions(); break
       case 'fc-lib-mode': {
@@ -1518,7 +2366,18 @@
       case 'fc-undo': doUndo(); break
       case 'fc-redo': doRedo(); break
       case 'fc-layout': autoLayout(); break
-      case 'fc-fit': fitView(); break
+      case 'fc-fit':
+        if (viewMode === 'all' && viewBeforeFit) { view = { ...viewBeforeFit }; viewBeforeFit = null; viewMode = 'custom'; applyView() }
+        else { if (viewMode !== 'all') viewBeforeFit = { ...view }; fitAllView() }
+        break
+      case 'fc-sel': if (sel && nodeById(sel)) centerOnNode(sel); else notify('请先选中一个节点'); break
+      case 'fc-runlocate': {
+        const target = execTarget()
+        if (!target) { notify('当前没有等待人工或失败的节点'); break }
+        if (!isTyping(document.activeElement)) selectNode(target)
+        centerOnNode(target)
+        break
+      }
       case 'fc-zoomin': zoomAt(1.2); break
       case 'fc-zoomout': zoomAt(1 / 1.2); break
       case 'fc-tab': activeTab = v; bottomOpen = true; renderBottom(); break
@@ -1616,6 +2475,8 @@
         break
       }
       case 'fc-res-view': {
+        const imgRes = collectResources().find((x) => x.id === v)
+        if (imgRes && flowBitmap(imgRes.mimeType)) { openImageView(v, b); break }
         api('resource_read', { id: v, maxBytes: 8 * 1024 * 1024 })
           .then((r) => {
             resCache.set(v, { data: r.data, truncated: r.truncated })
@@ -1669,6 +2530,48 @@
           .catch((e) => notify('添加到对话失败：' + e.message))
         break
       }
+      case 'fc-stop': stopRun(); break
+      case 'fc-histclose': closeHistoryView(); break
+      case 'fc-run-view': openHistoryView(v, b); break
+      case 'fc-hist-res-view': {
+        const list = (histView?.resources || []).filter((x) => flowBitmap(x.mimeType))
+        openImageViewList(list, list.findIndex((x) => x.id === v), b)
+        break
+      }
+      case 'fc-hist-res-download': {
+        const r = (histView?.resources || []).find((x) => x.id === v)
+        if (r) window.ImageViewer?.download?.({ source: 'resource', id: r.id, resource: r, name: r.name || r.id, mimeType: r.mimeType, size: r.size }, { ownerSessionId: flowOwner() })
+        else notify('资源不存在')
+        break
+      }
+      case 'fc-imgview-close': closeImageView(); break
+      case 'fc-imgview-copy': {
+        // 唯一契约：window.ImageActions.copyImage(d, { owner })；画布在顶层，静默调用后由画布内 toast 反馈。
+        const d = window.ImageViewer?.descriptorOf?.(imgView)
+        const owner = imgView?.ownerSessionId || flowOwner()
+        if (!d || typeof window.ImageActions?.copyImage !== 'function') { notify('复制图片失败：图片操作组件未加载'); break }
+        Promise.resolve(window.ImageActions.copyImage(d, { owner, silent: true }))
+          .then((r) => notify(r?.message || (r?.ok ? '已复制图片' : '复制图片失败')))
+          .catch((err) => notify('复制图片失败：' + (err?.message || '未知错误')))
+        break
+      }
+      case 'fc-imgview-chat': {
+        const d = window.ImageViewer?.descriptorOf?.(imgView)
+        const owner = imgView?.ownerSessionId || flowOwner()
+        if (!d || typeof window.ImageActions?.addToInput !== 'function') { notify('添加图片失败：图片操作组件未加载'); break }
+        Promise.resolve(window.ImageActions.addToInput(d, { owner, silent: true }))
+          .then((r) => {
+            notify(r?.message || (r?.ok ? '已添加到对话' : '添加图片失败'))
+            if (r?.ok && typeof input !== 'undefined' && input?.focus) input.focus({ preventScroll: true })
+          })
+          .catch((err) => notify('添加图片失败：' + (err?.message || '未知错误')))
+        break
+      }
+      case 'fc-imgview-download': {
+        const d = window.ImageViewer?.descriptorOf?.(imgView)
+        if (d) window.ImageViewer.download(d, { ownerSessionId: imgView?.ownerSessionId || flowOwner() })
+        break
+      }
       case 'fc-close-cancel': q('.fx-closepop').hidden = true; break
       case 'fc-close-discard': q('.fx-closepop').hidden = true; doClose(); break
       case 'fc-close-save':
@@ -1684,7 +2587,9 @@
     doClose()
   }
   function doClose() {
-    if (wf) viewCache.set(wf.id, { view: { ...view }, sel })
+    closeImageView({ restoreFocus: false })
+    closeHistoryView({ restoreFocus: false })
+    if (wf) viewCache.set(wf.id, { view: { ...view }, sel, viewMode })
     // 运行仍在进行时保留事件订阅，人工等待/完成经全局 toast 提醒，可重开画布处理。
     if (es && !running) { es.close(); es = null }
     dlg.close()
@@ -1699,8 +2604,18 @@
       const payload = msg.payload || {}
       approvalQueue.add(payload)
       humanReq = approvalQueue.current
-      log('等待人工确认 · ' + (humanReq?.prompt || humanReq?.nodeId || ''))
-      if (dlg.open) { bottomOpen = true; renderBottom(); renderStatusBadges(); notify('需要人工确认') }
+      log('等待人工确认 · ' + (humanReq?.prompt || humanReq?.nodeId || '') + ' · ' + rejectConsequenceText(humanReq))
+      if (dlg.open) {
+        bottomOpen = true
+        renderBottom()
+        renderStatusBadges()
+        // 直接定位到等待人工的节点；用户正在输入时不抢焦点/不改选中。
+        if (humanReq?.nodeId && nodeById(humanReq.nodeId)) {
+          if (!isTyping(document.activeElement)) selectNode(humanReq.nodeId)
+          centerOnNode(humanReq.nodeId)
+        }
+        notify('需要人工确认')
+      }
       else if (typeof toast === 'function') toast('工作流等待人工确认，请重新打开画布处理', 15000)
     }
   }
@@ -1721,6 +2636,8 @@
     buildDialog()
     if (dlg.open && wf && (!workflowId || workflowId === wf.id)) {
       if (opts.run) openRunPanel()
+      else if (opts.runId) void openHistoryView(opts.runId)
+      else if (opts.recovery) void openRecovery()
       else q('.fx-name').focus()
       return
     }
@@ -1743,10 +2660,14 @@
     savedAt = found ? Date.now() : 0
     undoStack = []; redoStack = []
     errs = []; runError = ''; runErrNode = ''
-    if (!running) { runInfo = null; clearApprovals(); logs = [] }
+    closeImageView({ restoreFocus: false })
+    closeHistoryView({ restoreFocus: false })
+    if (!running) { runInfo = null; runOutcome = ''; runRejectedNode = ''; clearApprovals(); logs = [] }
     const cached = viewCache.get(wf.id)
     sel = cached?.sel && nodeById(cached.sel) ? cached.sel : null
     view = cached?.view ? { ...cached.view } : { x: 60, y: 60, z: 1 }
+    viewMode = cached ? (cached.viewMode || 'custom') : 'edit'
+    viewBeforeFit = null
     pending = null
     bottomOpen = running
     activeTab = 'rec'
@@ -1757,11 +2678,22 @@
     q('.fx-closepop').hidden = true
     renderAll()
     if (!dlg.open) dlg.showModal()
+    applyPanels()
+    const propsInner = q('.fx-propsinner')
+    if (propsInner) propsInner.scrollTop = 0
     openEvents()
-    if (!cached) requestAnimationFrame(fitView)
+    // 对话框显示后舞台才有真实尺寸：无缓存视口时用初始视图（可读编辑或全图），有缓存时重画小地图视口。
+    requestAnimationFrame(() => {
+      if (!cached) initialView()
+      else { applyView(); renderMinimap() }
+    })
+    void syncWaitingForWorkflow()
     log(found ? '打开工作流 ' + wf.id : '新建工作流 ' + wf.id)
     // 目录「运行」路由到画布时直接打开运行面板（含环境选择与参数输入）。
     if (opts.run) openRunPanel()
+    // 会话/目录「运行历史」路由到画布：{ recovery:true, runId? } 打开运行恢复列表或直接只读查看该运行。
+    else if (opts.runId) void openHistoryView(opts.runId)
+    else if (opts.recovery) void openRecovery()
   }
 
   window.openFlowCanvas = openFlowCanvas

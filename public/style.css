@@ -1,17 +1,21 @@
 :root {
-  --ink: #20212a;
-  --muted: #747986;
-  --sub: #9095a1;
-  --rule: #e6e7ec;
-  --bg: #f8f9fb;
-  --accent: #6951df;
+  --ink: #202126;
+  --muted: #62646e;
+  --sub: #8a8d98;
+  --rule: #e7e8ec;
+  --bg: #f2f3f5;
+  --accent: #6046c9;
   --violet: var(--accent);
-  --surface: #fff;
+  --surface: #fafafb;
   --surface-2: #fff;
-  --border-strong: #dfe1e8;
+  --border-strong: #d9dbe2;
   --ui-scale: 1;
-  --content-width: 860px;
-  --code-size: 12px;
+  /* 统一视觉缩放（A 公共方案）：缩放层内的“可视宽/高”本地单位（= 视口 / --ui-scale）。
+     顶层浮层（#modal、Flow 画布、菜单等）与 #layout 共用同一 --ui-scale，不叠加 zoom。 */
+  --ui-vw: calc(100vw / var(--ui-scale));
+  --ui-vh: calc(100dvh / var(--ui-scale));
+  --content-width: 800px;
+  --code-size: 13px;
   /* Design-system primitives. Visual size and hit area are intentionally separate. */
   --space-1: 4px;
   --space-2: 6px;
@@ -43,6 +47,15 @@
   --inline-code-bg: #f1f2f6;
   --code-link: #5540b8;
   --soft: color-mix(in srgb, var(--accent) 10%, var(--surface));
+  /* Shared list and selection surfaces. Keep --soft for unrelated components. */
+  --ui-selected-bg: color-mix(in srgb, var(--accent) 8%, var(--surface));
+  --ui-selected-fg: var(--ink);
+  --ui-hover-bg: var(--bg);
+  --ui-selected-border: color-mix(in srgb, var(--accent) 45%, var(--rule));
+  --ui-hover-border: color-mix(in srgb, var(--accent) 28%, var(--rule));
+  --ui-tag-bg: var(--soft);
+  --ui-tag-fg: var(--accent);
+  --ui-mark: var(--accent);
   --ok: #16966b;
   /* Unified motion tokens: short for micro, medium for surfaces, slow for panels. */
   --dur-1: 120ms;
@@ -51,9 +64,9 @@
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
   --ease-in: cubic-bezier(0.4, 0, 1, 1);
   --ease-spring: cubic-bezier(0.34, 1.4, 0.64, 1);
-  --pad: clamp(22px, 3.15vw, 56px);
-  --nav-width: clamp(226px, 18.3vw, 268px);
-  --inspect-width: clamp(284px, 21.8vw, 336px);
+  --pad: clamp(22px, calc(var(--ui-vw) * 0.0315), 56px);
+  --nav-width: clamp(240px, calc(var(--ui-vw) * 0.167), 320px);
+  --inspect-width: clamp(360px, calc(var(--ui-vw) * 0.264), 460px);
   font:
     14px/1.55 Inter,
     -apple-system,
@@ -210,7 +223,7 @@ svg.tiny {
   height: 14px;
 }
 #layout {
-  height: 100dvh;
+  height: var(--ui-vh);
   display: grid;
   grid-template-columns: var(--nav-width) minmax(0, 1fr) var(--inspect-width);
   overflow: hidden;
@@ -287,21 +300,34 @@ svg.brand-wyrm { overflow: visible; transform-origin: 50% 60%; }
 .brand .icon {
   margin-left: auto;
 }
+/* 左侧新建：轻量行，不抢主工作面的强调色（主紫只留给焦点、选中与当前主动作）。 */
 .new {
-  height: 40px;
-  padding: 0 12px;
-  margin: 5px 1px 9px;
-  font-weight: 550;
-  font-size: 14px;
+  height: 36px;
+  padding: 0 10px;
+  margin: 4px 1px 8px;
+  font-weight: 500;
+  font-size: 13px;
   justify-content: flex-start;
-  border-radius: 10px;
-  box-shadow: 0 2px 4px #5231a514;
+  border-radius: var(--radius-md);
+  color: var(--ink);
+  background: transparent;
+  box-shadow: none;
+}
+.new:hover {
+  background: color-mix(in srgb, var(--ink) 6%, transparent);
+}
+.new svg {
+  width: 16px;
+  height: 16px;
+  color: var(--muted);
 }
 .key {
   margin-left: auto;
-  font-size: 12px;
-  opacity: 0.82;
-  letter-spacing: 1px;
+  font-size: 11px;
+  color: var(--sub);
+  opacity: 0.9;
+  letter-spacing: 0.4px;
+  font-weight: 400;
 }
 .nav {
   width: 100%;
@@ -321,7 +347,7 @@ svg.brand-wyrm { overflow: visible; transform-origin: 50% 60%; }
 .nav.active,
 .selected {
   color: var(--violet) !important;
-  background: var(--soft) !important;
+  background: var(--ui-selected-bg) !important;
   font-weight: 550;
 }
 .nav.active svg,
@@ -492,14 +518,14 @@ svg.brand-wyrm { overflow: visible; transform-origin: 50% 60%; }
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   font-size: 14px;
-  line-height: 1.75;
+  line-height: 1.65;
 }
 .who {
   margin: 26px 0 8px;
 }
 .md {
   font-size: 15px;
-  line-height: 1.74;
+  line-height: 1.6;
   overflow-wrap: anywhere;
 }
 .md p + p {
@@ -649,6 +675,84 @@ details[open] > summary > .arrow {
 }
 .tool-error { color: #bc3746; font-size: 12px; margin: 6px 0 0; }
 .tool.errored > summary { color: #bc3746; }
+/* 只作用于会话过程；保留右栏、轮末汇总与弹窗自己的差异布局。 */
+#feed .turn-process { margin: 8px 0 12px; color: var(--muted); font-size: 13px; }
+#feed .turn-process > summary,
+#feed .diff-fold > summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  list-style: none;
+  cursor: pointer;
+  border-radius: 6px;
+}
+#feed .turn-process > summary { width: fit-content; max-width: 100%; padding-block: 5px; gap: 4px; }
+#feed .turn-process > summary .tools-head { min-width: 0; font-weight: 400; }
+#feed .turn-process > summary .arrow { height: 14px; }
+#feed :is(.turn-process, .diff-fold) > summary::-webkit-details-marker { display: none; }
+#feed :is(.turn-process, .diff-fold) > summary > svg { flex: none; }
+#feed :is(.turn-process, .tools) > summary:hover { color: var(--ui-mark); }
+#feed .turn-process.active > summary { color: var(--ink); }
+/* [data-message] normally uses display:contents. Details needs its own box. */
+#feed .turn-process :is(.tool, .turn-prose), #feed .diff-fold { display: block; min-width: 0; }
+#feed .turn-process :is(.turn-prose, .diff-fold):not(:first-child) { border-top: 1px solid var(--rule); }
+#feed .turn-prose { color: var(--ink); padding: 8px 10px; }
+#feed :is(.tool, .diff-fold) > summary { min-height: 34px; padding: 6px 10px; gap: 6px; }
+#feed :is(.tool, .diff-fold) > summary:hover { color: var(--ink); background: var(--ui-hover-bg); }
+#feed :is(.tool, .diff-fold)[open]:not(.errored) > summary { color: var(--ink); }
+#feed .tool-stat { display: inline-flex; flex: none; gap: 8px; }
+#feed :is(.tool-stat, .diff-fold, .tool-diff) .ok.change { color: #08734f; }
+#feed :is(.tool-stat, .diff-fold, .tool-diff) .error.change { color: #b12e40; }
+:root[data-theme="dark"] #feed :is(.tool-stat, .diff-fold, .tool-diff) .ok.change { color: #78e2ac; }
+:root[data-theme="dark"] #feed :is(.tool-stat, .diff-fold, .tool-diff) .error.change,
+:root[data-theme="dark"] #feed .tool :is(.tool-err, .tool-error),
+:root[data-theme="dark"] #feed .tool.errored > summary { color: #ff9da8; }
+#feed :is(.tool, .diff-fold) > summary:focus-visible,
+#feed :is(.tool-body, .diff-fold-body) :is(button, .code, pre):focus-visible {
+  outline: 2px solid var(--ui-mark);
+  outline-offset: -2px;
+  box-shadow: none;
+}
+#feed :is(.tool-body, .diff-fold-body) { min-width: 0; padding: 0 10px 10px; }
+#feed .tool-body :is(.cmd, .output) {
+  max-height: min(280px, calc(var(--ui-vh) * 0.4));
+  overflow: auto;
+  padding: 8px 10px;
+  color: var(--ink);
+}
+#feed :is(.tool-body, .diff-fold-body) .diff { margin: 2px 0 0; border-radius: 7px; }
+#feed :is(.tool-body, .diff-fold-body) .diffhead {
+  min-height: 34px;
+  height: auto;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 4px 8px;
+  color: var(--ink);
+}
+#feed :is(.tool-body, .diff-fold-body) .diffhead .fileName {
+  min-width: 0;
+  flex: 1 1 10em;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+#feed :is(.tool-body, .diff-fold-body) .code {
+  max-height: min(360px, calc(var(--ui-vh) * 0.45));
+  color: var(--ink);
+  tab-size: 4;
+}
+#feed :is(.tool-body, .diff-fold-body) .code b { flex: none; width: auto; min-width: 4ch; padding-inline: 6px; color: var(--muted); }
+#feed :is(.tool-body, .diff-fold-body) .code em { flex: none; width: 2ch; }
+#feed :is(.turn-process, .diff-fold) .filetype:not([data-ext='js']) { background: var(--ui-tag-bg); color: var(--ui-tag-fg); }
+@container maincol (max-width: 460px) {
+  #feed :is(.tool, .diff-fold) > summary { padding-inline: 8px; gap: 4px; }
+  #feed :is(.tool-body, .diff-fold-body) { padding-inline: 6px; }
+  #feed :is(.tool-body, .diff-fold-body) .diffhead {
+    display: grid;
+    grid-template-columns: max-content minmax(0, 1fr) repeat(4, max-content);
+    padding-inline: 6px;
+  }
+  #feed :is(.tool-body, .diff-fold-body) .diffhead .fileName { grid-column: 2 / -1; }
+}
 .ok {
   color: var(--ok);
 }
@@ -685,7 +789,7 @@ details[open] > summary > .arrow {
   padding: 8px 0;
   overflow: auto;
   font:
-    13px/24px 'SFMono-Regular',
+    13px/21px 'SFMono-Regular',
     Consolas,
     'Liberation Mono',
     monospace;
@@ -765,17 +869,17 @@ details[open] > summary > .arrow {
 }
 #box {
   position: relative;
-  background: var(--surface);
-  border: 1px solid #d7d8e1;
-  border-radius: 17px;
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+  border-radius: 16px;
   box-shadow:
-    0 3px 12px #25224408,
-    0 1px 3px #25224406;
-  padding: 13px 13px 10px;
+    0 2px 10px #25224406,
+    0 1px 2px #25224405;
+  padding: 12px 12px 9px;
 }
 #box:focus-within {
-  border-color: #a494f0;
-  box-shadow: 0 0 0 3px #6950d90c;
+  border-color: color-mix(in srgb, var(--accent) 50%, var(--border-strong));
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 10%, transparent);
 }
 #input {
   width: 100%;
@@ -992,16 +1096,29 @@ details[open] > summary > .arrow {
 }
 .art summary {
   gap: 7px;
-  overflow-wrap: anywhere;
+  overflow-wrap: normal;
+  flex-wrap: wrap;
+  row-gap: 2px;
+}
+/* 产物标题始终横读：空间不足时省略号截断，绝不逐字竖排（视觉复核第 1 项）。 */
+.art summary > .grow {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .art small {
   font: 11px monospace;
-  word-break: break-all;
+  word-break: normal;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .dag-scroll {
   max-width: 100%;
   overflow: auto;
-  max-height: 48vh;
+  max-height: calc(var(--ui-vh) * 0.48);
   border: 1px solid var(--rule);
   border-radius: 12px;
   background: radial-gradient(color-mix(in srgb, var(--ink) 13%, transparent) 0.8px, transparent 0.9px) 0 0 / 14px 14px var(--bg);
@@ -1100,8 +1217,8 @@ details[open] > summary > .arrow {
   border: 1px solid var(--rule);
   border-radius: 17px;
   box-shadow: 0 20px 90px #18102b35;
-  width: min(392px, 94vw);
-  max-height: calc(100dvh - 36px);
+  width: min(392px, calc(var(--ui-vw) * 0.94));
+  max-height: calc(var(--ui-vh) - 36px);
   padding: 0;
   color: var(--ink);
 }
@@ -1198,7 +1315,7 @@ select {
 .agent-preset-row .hint { margin: 2px 0 5px; }
 .agent-preset-tags { display: flex; flex-wrap: wrap; gap: 5px; }
 .agent-preset-ops { display: flex; align-items: center; gap: 4px; flex: none; }
-.agent-preset-dialog { width: min(940px, 95vw); height: min(760px, 92vh); max-width: 95vw; max-height: 92vh; padding: 0; border: 1px solid var(--rule); border-radius: 14px; background: var(--bg); color: var(--ink); overflow: hidden; }
+.agent-preset-dialog { width: min(940px, calc(var(--ui-vw) * 0.95)); height: min(760px, calc(var(--ui-vh) * 0.92)); max-width: calc(var(--ui-vw) * 0.95); max-height: calc(var(--ui-vh) * 0.92); padding: 0; border: 1px solid var(--rule); border-radius: 14px; background: var(--bg); color: var(--ink); overflow: hidden; }
 .agent-preset-dialog::backdrop { background: #05070b88; }
 .agent-preset-editor { display: flex; flex-direction: column; height: 100%; }
 .agent-preset-editor header, .agent-preset-editor footer { display: flex; align-items: center; gap: 8px; padding: 14px 18px; border-bottom: 1px solid var(--rule); }
@@ -1212,9 +1329,10 @@ select {
 .agent-preset-preview { border: 1px solid var(--rule); border-radius: 10px; background: var(--inline-code-bg); padding: 14px; overflow: auto; }
 .agent-preset-preview h3 { margin: 0 0 10px; font-size: 12px; color: var(--muted); }
 .agent-preset-preview pre { white-space: pre-wrap; font: 12px/1.6 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; margin: 0; }
-@media (max-width: 760px) { .agent-preset-editor-body { grid-template-columns: 1fr; } .agent-preset-ops { margin-left: auto; flex-wrap: wrap; } }
+:root[data-ui-le760] .agent-preset-editor-body { grid-template-columns: 1fr; }
+:root[data-ui-le760] .agent-preset-ops { margin-left: auto; flex-wrap: wrap; }
 .approval-float { position: fixed; z-index: 1200; top: 18px; left: 50%; transform: translateX(-50%);
-  width: min(560px, calc(100vw - 32px)); display: flex; align-items: center; gap: 10px;
+  width: min(560px, calc(var(--ui-vw) - 32px)); display: flex; align-items: center; gap: 10px;
   padding: 12px 14px; border: 1px solid var(--accent); border-radius: 12px;
   background: var(--surface); color: var(--ink); box-shadow: 0 12px 40px #18102b35; }
 .approval-float[hidden] { display: none; }
@@ -1245,7 +1363,7 @@ select {
   border: 1px solid var(--rule);
   box-shadow: 0 4px 20px #28214412;
   padding: 6px;
-  max-height: 37vh;
+  max-height: calc(var(--ui-vh) * 0.37);
   overflow: auto;
 }
 #suggest .nav {
@@ -1254,7 +1372,7 @@ select {
 }
 .welcome {
   text-align: center;
-  margin: 15vh auto 0;
+  margin: calc(var(--ui-vh) * 0.15) auto 0;
 }
 .welcome .logo {
   width: 50px;
@@ -1323,8 +1441,8 @@ select {
     font-size: 15px;
   }
   .code {
-    font-size: 14px;
-    line-height: 26px;
+    font-size: 13px;
+    line-height: 22px;
   }
   .section {
     padding: 26px;
@@ -1370,8 +1488,8 @@ select {
 @media (max-width: 1100px) {
   :root {
     --pad: 21px;
-    --nav-width: 210px;
-    --inspect-width: 257px;
+    --nav-width: 196px;
+    --inspect-width: 320px;
   }
   .crumb {
     display: none;
@@ -1411,7 +1529,7 @@ select {
     position: fixed;
     top: 0;
     bottom: 0;
-    width: min(310px, 86vw);
+    width: min(310px, calc(var(--ui-vw) * 0.86));
     z-index: 6;
     visibility: visible !important;
   }
@@ -1479,7 +1597,7 @@ select {
     font-size: 14px;
   }
   .welcome {
-    margin-top: 10vh;
+    margin-top: calc(var(--ui-vh) * 0.10);
   }
   #actions {
     gap: 1px;
@@ -1897,6 +2015,12 @@ select {
 .catalog-tools {
   margin-bottom: 22px;
 }
+/* The center column can be narrow even on a wide screen with both panes open. */
+.catalog-tools:has(.catalog-archived) {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+.catalog-tools:has(.catalog-archived) .catalog-search { flex-basis: 244px; }
 .catalog-search {
   flex: 1;
   min-width: 0;
@@ -1911,7 +2035,7 @@ select {
   border-color: #a594f9;
   box-shadow: 0 0 0 3px var(--soft);
 }
-.catalog-search input {
+#directory .catalog-search input {
   background: transparent;
   min-width: 0;
   flex: 1;
@@ -1922,7 +2046,7 @@ select {
   color: var(--ink);
 }
 .catalog-search input::placeholder {
-  color: var(--sub);
+  color: var(--muted);
 }
 .catalog-add {
   padding: 7px 13px;
@@ -1943,13 +2067,14 @@ select {
   text-align: left;
 }
 .catalog-item:hover {
-  background: var(--bg);
-  border-color: color-mix(in srgb, var(--accent) 28%, var(--rule));
+  background: var(--ui-hover-bg);
+  border-color: var(--ui-hover-border);
 }
 .catalog-item[aria-pressed='true'] {
-  background: var(--soft);
-  border-color: color-mix(in srgb, var(--accent) 45%, var(--rule));
+  background: var(--ui-selected-bg);
+  border-color: var(--ui-selected-border);
 }
+.catalog-item[aria-pressed='true'] .catalog-text strong { font-weight: 700; }
 .catalog-item > svg {
   color: var(--sub);
 }
@@ -2004,13 +2129,19 @@ select {
   background: var(--inline-code-bg);
   border-radius: 5px;
 }
-.catalog-item[aria-pressed='true'] .catalog-tags span {
-  color: var(--accent);
-  background: var(--soft);
+.catalog-item[aria-pressed='true'] .catalog-tags span,
+:root[data-theme="dark"] .catalog-item :is(.catalog-symbol, .catalog-tags span) {
+  background: var(--ui-tag-bg);
+  color: var(--ui-tag-fg);
+}
+:root[data-theme="dark"] .catalog-item > svg { color: var(--ui-mark); }
+:root[data-theme="dark"] .catalog-empty .catalog-symbol {
+  color: var(--ui-mark);
+  background: var(--ui-tag-bg);
 }
 .catalog-empty {
   text-align: center;
-  padding: clamp(30px, 13vh, 155px) 10px 32px;
+  padding: clamp(30px, calc(var(--ui-vh) * 0.13), 155px) 10px 32px;
 }
 .catalog-empty .catalog-symbol {
   margin: 0 auto 20px;
@@ -2040,8 +2171,7 @@ select {
 .resource-panel {
   overflow-wrap: anywhere;
 }
-.resource-panel button,
-.flow-open {
+.resource-panel button {
   margin-top: 12px;
 }
 @media (min-width: 921px) {
@@ -2081,14 +2211,41 @@ select {
   }
 }
 .flow-buttons {
-  margin-top: 16px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 14px;
 }
+.flow-buttons > button {
+  flex: 1 1 116px;
+  min-width: 0;
+  gap: 6px;
+  padding-inline: 8px;
+  white-space: normal;
+  line-height: 1.4;
+}
+.flow-buttons > [data-a="resume"] { flex-basis: 100%; }
+.flow-buttons > button svg { flex: none; width: 15px; height: 15px; }
+.catalog-tools > .catalog-archived {
+  flex: none;
+  gap: 5px;
+  padding-inline: 9px;
+  color: var(--muted);
+}
+.catalog-tools > .catalog-archived:hover { color: var(--ink); background: var(--ui-hover-bg); }
 .flow-detail h3 {
+  gap: 6px;
   overflow-wrap: anywhere;
 }
 .flow-detail h3 button {
   flex: none;
+  color: var(--muted);
 }
+.flow-detail h3 button:is(:hover, [aria-expanded=true]) {
+  background: var(--ui-selected-bg);
+  color: var(--ui-mark);
+}
+.flow-buttons > .outline:hover { border-color: var(--ui-hover-border); }
 
 /* ── T03 会话分区 ────────────────────────────────────────── */
 .sessionGroup {
@@ -2117,11 +2274,17 @@ select {
 .dot.unread {
   background: var(--violet) !important;
 }
+.search-results {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
 .search-results .catalog-item {
   align-items: flex-start;
+  min-width: 0;
 }
 .search-results .catalog-text small {
-  color: var(--sub);
+  color: var(--muted);
   font-size: 11px;
 }
 .plan-card ol {
@@ -2173,9 +2336,16 @@ select {
   border-bottom: 1px solid var(--rule);
   margin-bottom: 12px;
 }
+/* Chapters scroll to the user wrapper; display:contents has no scroll target. */
+#feed .turn-user { display: block; }
 .chapter-bar .chapter {
+  display: block;
   flex: none;
-  max-width: 180px;
+  max-width: min(180px, 75%);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
   font-size: 11px;
   padding: 3px 7px;
   border-radius: 6px;
@@ -2199,11 +2369,9 @@ select {
   color: var(--sub);
   font-size: 11px;
 }
-#feed[data-detail='compact'] .tool pre,
 #feed[data-detail='compact'] .art pre {
   display: none;
 }
-#feed[data-detail='full'] .tool,
 #feed[data-detail='full'] .art {
   border-color: #c9bef5;
 }
@@ -2218,7 +2386,7 @@ select {
   color: var(--violet);
 }
 .terminal-output {
-  height: 42vh;
+  height: calc(var(--ui-vh) * 0.42);
   min-height: 180px;
   overflow: hidden;
   background: #181a22;
@@ -2256,8 +2424,8 @@ select {
   position: fixed;
   z-index: var(--z-dropdown);
   width: max-content;
-  min-width: min(148px, calc(100vw - 16px));
-  max-width: min(280px, calc(100vw - 16px));
+  min-width: min(148px, calc(var(--ui-vw) - 16px));
+  max-width: min(280px, calc(var(--ui-vw) - 16px));
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-width: thin;
@@ -2348,8 +2516,8 @@ select {
   max-width: 190px;
 }
 #modal.settings-modal {
-  width: min(796px, 94vw);
-  height: min(512px, 89dvh);
+  width: min(796px, calc(var(--ui-vw) * 0.94));
+  height: min(512px, calc(var(--ui-vh) * 0.89));
   max-width: none;
   max-height: none;
   padding: 0;
@@ -2561,17 +2729,24 @@ select {
 /* Shared surfaces and application preferences */
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --ink: #eeedf4;
-  --inline-code-bg: #33343e;
+  --ink: #e8e9ed;
+  --inline-code-bg: #2a2c33;
   --code-link: #c3baff;
-  --muted: #b3b3c0;
-  --sub: #a1a2b2;
-  --rule: #363640;
-  --bg: #18181d;
-  --surface: #202026;
-  --surface-2: #2b2b33;
-  --border-strong: #484853;
-  --soft: color-mix(in srgb, var(--accent) 24%, var(--surface));
+  --muted: #acafba;
+  --sub: #8f93a1;
+  --rule: #2e3037;
+  --bg: #141518;
+  --surface: #1c1d21;
+  --surface-2: #24262c;
+  --border-strong: #454852;
+  --soft: color-mix(in srgb, var(--accent) 22%, var(--surface));
+  --ui-selected-bg: rgb(148 118 255 / 12%);
+  --ui-hover-bg: rgb(255 255 255 / 3%);
+  --ui-selected-border: rgb(188 174 244 / 48%);
+  --ui-hover-border: rgb(193 185 226 / 24%);
+  --ui-tag-bg: rgb(193 185 226 / 8%);
+  --ui-tag-fg: #c9c1f3;
+  --ui-mark: var(--ui-tag-fg);
 }
 body, #modal { background: var(--surface); color: var(--ink) }
 #layout { zoom: var(--ui-scale); height: calc(100dvh / var(--ui-scale)) }
@@ -2632,11 +2807,23 @@ details.tool[open] .tool-body, details.tools[open] > .tool-list, details.art[ope
 #sidebar .bottom { flex: none; padding-top: 8px; border-top: 1px solid var(--rule) }
 #sidebar .offline { color: #bd5a46; margin: 3px 11px }
 #sidebar .session-row {
-  cursor: pointer; min-height: 29px; margin: 1px 0 1px 30px; border-radius: 6px;
+  cursor: pointer; min-height: 29px; margin: 1px 0 1px 6px; border-radius: 6px;
+  padding-right: 28px; /* 给行尾菜单留固定空间，避免盖住标题和状态点。 */
   color: color-mix(in srgb, var(--ink) 84%, var(--muted));
+  grid-template-columns: minmax(0, 1fr);
 }
 #sidebar .session-row:hover { background: color-mix(in srgb, var(--ink) 5%, transparent) }
-#sidebar .session-row:has(.selected) { background: color-mix(in srgb, var(--accent) 12%, var(--bg)) }
+#sidebar .session-row:has(.selected) { background: var(--ui-selected-bg); }
+#sidebar .nav.active, #sidebar .session-row:has(.selected) { position: relative; }
+#sidebar .nav.active::after, #sidebar .session-row:has(.selected):not(.branch-list *)::after {
+  content: '';
+  position: absolute;
+  inset: 7px auto 7px 0;
+  width: 2px;
+  border-radius: 2px;
+  background: var(--ui-mark);
+  pointer-events: none;
+}
 #sidebar .session-row .session {
   grid-row: 1; grid-column: 1; min-width: 0; width: 100%; min-height: 29px;
   margin: 0; padding: 4px 6px 4px 20px; background: transparent !important;
@@ -2644,10 +2831,18 @@ details.tool[open] .tool-body, details.tools[open] > .tool-list, details.art[ope
 }
 #sidebar .session-row .session.selected { color: var(--ink) !important; font-weight: 500 }
 #sidebar .session-row .session-menu-btn {
-  grid-row: 1; grid-column: 2;
-  width: var(--control-sm); min-width: var(--control-sm);
-  height: var(--control-sm); min-height: var(--control-sm);
-  padding: 3px; border-radius: 5px; justify-self: center;
+  position: absolute; right: 2px; top: 50%; transform: translateY(-50%);
+  z-index: 1; grid-row: auto; grid-column: auto;
+  width: 24px; min-width: 24px; height: 26px; min-height: 26px;
+  padding: 2px; border-radius: 5px;
+  background: transparent; opacity: 0; pointer-events: none;
+}
+#sidebar .session-row:hover .session-menu-btn,
+#sidebar .session-row:focus-within .session-menu-btn,
+#sidebar .session-menu-btn[aria-expanded="true"] { opacity: 1; pointer-events: auto; }
+/* 无悬停能力时菜单常显。 */
+@media (hover:none) {
+  #sidebar .session-row .session-menu-btn { opacity: 1; pointer-events: auto; }
 }
 #sidebar .session-row .session-meta { padding: 0 4px 4px 20px; line-height: 15px }
 #sidebar .session-row:has(.session-meta) .session { min-height: 24px; padding-bottom: 0 }
@@ -2655,14 +2850,14 @@ details.tool[open] .tool-body, details.tools[open] > .tool-list, details.art[ope
 #sidebar .session-menu-btn svg { width: 15px }
 #sidebar .sectionLabel > .icon { color: var(--muted); opacity: 0 }
 #sidebar .sectionLabel:hover > .icon, #sidebar .sectionLabel:focus-within > .icon,
-#sidebar .sectionLabel > .icon[aria-expanded=true], #sidebar .session-menu-btn[aria-expanded=true] { opacity: 1; background: var(--soft) }
+#sidebar .sectionLabel > .icon[aria-expanded=true], #sidebar .session-menu-btn[aria-expanded=true] { opacity: 1; background: var(--ui-selected-bg) }
 @media (hover:none) {
   #sidebar .sectionLabel > .icon, #sidebar .session-menu-btn { opacity: 1 }
 }
 
 /* One opaque, anchored surface for all menus. */
 .ctx-menu.sub-menu { z-index: calc(var(--z-dropdown) + 1) }
-.ctx-menu.permission-menu { width: min(264px, calc(100vw - 16px)) }
+.ctx-menu.permission-menu { width: min(264px, calc(var(--ui-vw) - 16px)) }
 .menu-copy { display: grid; flex: 1 1 auto; min-width: 0; gap: 2px; overflow-wrap: anywhere; line-height: 1.45 }
 .menu-copy small, .menu-hint { color: var(--muted); font-size: 12px; line-height: 1.45 }
 .menu-item { justify-content: flex-start; color: var(--ink); background: transparent }
@@ -2681,9 +2876,9 @@ button.danger:hover { background: #da383814 }
 #layout.draft-view main { position: relative; justify-content: center; overflow-y: auto; padding: 60px 0 }
 .draft-view #top { position: absolute; inset: 0 0 auto; border: 0; background: transparent }
 .draft-view #feed, .draft-view #send-hint { display: none }
-.draft-view #compose { margin: auto; max-width: calc(680px + 2 * var(--pad)); padding-bottom: 7vh }
+.draft-view #compose { margin: auto; max-width: calc(680px + 2 * var(--pad)); padding-bottom: calc(var(--ui-vh) * 0.07) }
 .draft-view #draft-welcome { display: flex; flex-direction: column; align-items: center; gap: 14px; margin: 0 0 28px }
-#draft-welcome h2 { margin: 0; font-size: clamp(22px, 2.1vw, 31px); font-weight: 550; letter-spacing: -.025em }
+#draft-welcome h2 { margin: 0; font-size: clamp(22px, calc(var(--ui-vw) * 0.021), 31px); font-weight: 550; letter-spacing: -.025em }
 .draft-right { color: var(--muted); font-size: 13px }
 #context { min-width: 0; gap: 3px; align-items: center; flex: 1; flex-wrap: wrap }
 #context .toolbar-btn { min-width: 0; max-width: min(32%, 220px); padding: 5px 7px; gap: 5px; flex: 0 1 auto }
@@ -2694,7 +2889,7 @@ button.danger:hover { background: #da383814 }
 #actions .send { margin-left: 4px; border-radius: 50% }
 #box { border-color: var(--border-strong); border-radius: 19px }
 #box:focus-within { border-color: color-mix(in srgb, var(--accent) 50%, var(--border-strong)); box-shadow: 0 2px 14px #201a460d }
-#input { font-size: 15px; min-height: 40px; max-height: min(195px, 30dvh) }
+#input { font-size: 15px; min-height: 40px; max-height: min(195px, calc(var(--ui-vh) * 0.3)) }
 #send-hint { white-space: nowrap }
 @media (min-width:921px) {
   #layout.draft-view:not(.draftInspector) { grid-template-columns: var(--nav-width) minmax(0,1fr) 0 }
@@ -2720,11 +2915,9 @@ button.danger:hover { background: #da383814 }
 .terminal-bar button { flex: none }
 
 /* The settings dialog has its own grid and scroll area, independent of forms. */
-#modal.settings-modal { max-height: calc(100dvh - 28px) }
-#modal.settings-modal:has(.provider-actions) { height: min(630px, 89dvh) }
-@media (min-width: 761px) {
-  #modal.settings-modal .setting-row { grid-template-columns: minmax(0,1fr) min(49%,260px) }
-}
+#modal.settings-modal { max-height: calc(var(--ui-vh) - 28px) }
+#modal.settings-modal:has(.provider-actions) { height: min(630px, calc(var(--ui-vh) * 0.89)) }
+:root:not([data-ui-le760]) #modal.settings-modal .setting-row { grid-template-columns: minmax(0,1fr) min(49%,260px) }
 #modal.settings-modal .settings-shell { width: 100%; min-width: 0; min-height: 0 }
 #modal.settings-modal :is(.settings-content,.settings-body,.setting-row,.setting-control,.setting-label,.settings-nav) { min-width: 0; min-height: 0 }
 #modal.settings-modal .settings-body { overflow: auto; overflow-wrap: anywhere; scrollbar-gutter: stable; padding: 16px 26px 28px }
@@ -2742,22 +2935,30 @@ button.danger:hover { background: #da383814 }
 .settings-body .provider-row .grow { min-width: min(100%,120px) }
 .settings-body .row { flex-wrap: wrap }
 .settings-feedback { display: none; padding: 8px 26px; font-size: 13px; color: var(--ink); overflow-wrap: anywhere }
-@media (max-width: 760px) {
-  #modal.settings-modal .settings-shell { grid-template-columns: 158px minmax(0,1fr) }
-  .settings-nav { padding-inline: 5px }
-  .settings-nav > button { font-size: 12px; gap: 5px }
-  .setting-row { grid-template-columns: minmax(0, 1fr); gap: 6px }
-  #modal.settings-modal .settings-body, .settings-content > header, .settings-footer { padding: 14px }
-}
-@media (max-width: 540px) {
-  #modal.settings-modal .settings-shell { grid-template-columns: minmax(0,1fr); grid-template-rows: auto minmax(0,1fr) }
-  .settings-nav { display: flex; overflow-x: auto; border: 0; border-bottom: 1px solid var(--rule); padding: 7px }
-  .settings-nav > button { width: auto; flex-shrink: 0; white-space: nowrap }
-  .settings-nav .brand { display: none }
-  #actions .model-btn { max-width: 43% }
-}
+:root[data-ui-le760] #modal.settings-modal .settings-shell { grid-template-columns: 158px minmax(0,1fr) }
+:root[data-ui-le760] .settings-nav { padding-inline: 5px }
+:root[data-ui-le760] .settings-nav > button { font-size: 12px; gap: 5px }
+:root[data-ui-le760] .setting-row { grid-template-columns: minmax(0, 1fr); gap: 6px }
+:root[data-ui-le760] #modal.settings-modal .settings-body,
+:root[data-ui-le760] .settings-content > header,
+:root[data-ui-le760] .settings-footer { padding: 14px }
+:root[data-ui-le540] #modal.settings-modal .settings-shell { grid-template-columns: minmax(0,1fr); grid-template-rows: auto minmax(0,1fr) }
+:root[data-ui-le540] .settings-nav { display: flex; overflow-x: auto; border: 0; border-bottom: 1px solid var(--rule); padding: 7px }
+:root[data-ui-le540] .settings-nav > button { width: auto; flex-shrink: 0; white-space: nowrap }
+:root[data-ui-le540] .settings-nav .brand { display: none }
+@media (max-width: 540px) { #actions .model-btn { max-width: 43% } }
 :root[data-theme="dark"] :is(.nav,.workspace-label,.nav svg,.toolbar-btn,.menu-item[aria-checked=true] .menu-copy > span,.settings-nav > button.active) { color: var(--ink) }
-:root[data-theme="dark"] :is(.selected,.menu-check) { color: #c3baff !important }
+:root[data-theme="dark"] :is(.selected,.menu-check) { color: var(--ui-mark) !important }
+:root[data-theme="dark"] .nav.active { color: var(--ui-selected-fg) !important; }
+:root[data-theme="dark"] :is(.nav.active, .session.selected) svg { color: var(--ui-mark); }
+:root[data-theme="dark"] :is(#sidebar, #suggest, .flow-detail + .section) .nav:not(.active):hover,
+:root[data-theme="dark"] #sidebar :is(.workspace-label, .family-toggle):hover,
+:root[data-theme="dark"] #sidebar .session-row:hover { background: var(--ui-hover-bg); }
+:root[data-theme="dark"] #sidebar .session-row:has(.selected) { background: var(--ui-selected-bg); }
+:root[data-theme="dark"] #sidebar .branch-list .session-row:has(.selected)::before { background: var(--ui-mark); }
+#sidebar :is(.session-meta, .key, .sectionLabel, .sectionLabel small) { color: var(--muted); opacity: 1; }
+:root[data-theme="dark"] #sidebar .sectionLabel > .icon:is(:hover,:focus-visible,[aria-expanded=true]),
+:root[data-theme="dark"] #sidebar .session-menu-btn[aria-expanded=true] { background: var(--ui-selected-bg); color: var(--ui-mark); }
 :root[data-theme="dark"] :is(.art,.tag,.output,.approval,.diffhead,.code,.card,.directory-card,.status,.chip,.toolbar-btn:hover) { background: var(--bg); color: var(--ink); border-color: var(--rule) }
 :root[data-theme="dark"] .tool-body .cmd { background: var(--inline-code-bg); }
 :root[data-theme="dark"] :is(input,select,textarea,.outline,.bottom,.directory-head) { border-color: var(--rule); color: var(--ink); background-color: var(--surface) }
@@ -2955,7 +3156,7 @@ button.danger:hover { background: #da383814 }
 .patch-lines {
   margin: 5px 0;
   overflow: auto;
-  max-height: 48vh;
+  max-height: calc(var(--ui-vh) * 0.48);
   border-radius: 7px;
   background: var(--bg);
   color: var(--ink);
@@ -2973,10 +3174,10 @@ button.danger:hover { background: #da383814 }
 :root[data-theme="dark"] :is(.patch-lines .minus,.change-status[data-kind="D"],.change-status[data-kind="U"]) { color: #ffa2aa }
 
 /* Rewind uses the same native dialog and theme as the rest of the workbench. */
-#modal:has(#restore-mode) { width: min(488px, 94vw); overflow-wrap: anywhere }
+#modal:has(#restore-mode) { width: min(488px, calc(var(--ui-vw) * 0.94)); overflow-wrap: anywhere }
 #modal:has(#restore-mode) h2 { font-size: 18px }
 .rewind-text {
-  max-height: 12vh;
+  max-height: calc(var(--ui-vh) * 0.12);
   overflow: auto;
   padding: 11px 14px;
   background: var(--bg);
@@ -2987,7 +3188,7 @@ button.danger:hover { background: #da383814 }
 #modal #restore-mode { padding: 8px 10px; color: var(--ink); background: var(--surface-2); border-color: var(--border-strong); cursor: pointer }
 .rewind-count { font-size: 13px; margin-top: 16px }
 .rewind-files ul {
-  max-height: min(27vh, 228px);
+  max-height: min(calc(var(--ui-vh) * 0.27), 228px);
   overflow-y: auto;
   padding: 4px 12px;
   margin: 7px 0 12px;
@@ -3014,9 +3215,8 @@ button.danger:hover { background: #da383814 }
 
 /* Conversation families and local messages */
 /* Keep only the two icon cells fixed. All space between them switches sessions. */
-#sidebar .family-head { grid-template-columns: var(--control-sm) minmax(0, 1fr) var(--control-sm) }
+#sidebar .family-head { grid-template-columns: var(--control-sm) minmax(0, 1fr) }
 #sidebar .family-head .session { grid-column: 2; padding-left: 0 }
-#sidebar .family-head .session-menu-btn { grid-column: 3 }
 #sidebar .family-head .family-toggle {
   grid-column: 1; grid-row: 1; width: var(--control-sm); height: var(--control-sm); padding: 3px;
   border-radius: var(--radius-sm); color: var(--muted); background: transparent;
@@ -3026,10 +3226,10 @@ button.danger:hover { background: #da383814 }
 #sidebar .family-head .session-meta { grid-column: 1 / 3 }
 #sidebar .branch-list {
   border-left: 1px solid color-mix(in srgb, var(--muted) 26%, transparent);
-  margin: 0 0 4px 40px; padding-left: 7px;
+  margin: 0 0 4px 18px; padding-left: 6px;
 }
 #sidebar .branch-list .session-row { min-height: 27px; margin: 1px 0; color: color-mix(in srgb, var(--muted) 74%, var(--ink)) }
-#sidebar .branch-list .session-row .session { min-height: 27px; padding: 3px 3px 3px 16px; font-size: 12.5px }
+#sidebar .branch-list .session-row .session { min-height: 27px; padding: 3px 4px 3px 10px; font-size: 12.5px }
 #sidebar .branch-list .session-row .session-meta { padding-left: 16px }
 #sidebar .branch-list .session-row:has(.selected)::before {
   content: ''; position: absolute; inset: 7px auto 7px -8px; width: 2px;
@@ -3053,8 +3253,8 @@ button.danger:hover { background: #da383814 }
 }
 .mail-badge:not(:empty) { position: absolute; top: -2px; right: -3px }
 .mail-badge:empty { display: none }
-#modal:has(.mail-layout) { width: min(684px, 94vw) }
-.mail-layout { display: grid; grid-template-columns: minmax(140px, 30%) minmax(0, 1fr); gap: 14px; height: min(438px, 61dvh) }
+#modal:has(.mail-layout) { width: min(684px, calc(var(--ui-vw) * 0.94)) }
+.mail-layout { display: grid; grid-template-columns: minmax(140px, 30%) minmax(0, 1fr); gap: 14px; height: min(438px, calc(var(--ui-vh) * 0.61)) }
 .mail-contacts, .mail-thread { overflow: auto; min-height: 0; scrollbar-width: thin }
 .mail-contacts { border-right: 1px solid var(--rule); padding-right: 9px }
 .mail-contacts button { display: grid; width: 100%; grid-template-columns: minmax(0, 1fr) auto; gap: 2px; text-align: left; padding: 9px 10px; font-size: 13px }
@@ -3074,10 +3274,10 @@ button.danger:hover { background: #da383814 }
 .mail-line.mine small { text-align: right }
 .mail-line.mine > div { margin-left: auto; background: var(--soft) }
 .mail-empty { text-align: center; padding: 8% 6%; overflow-wrap: anywhere }
-#modal .mail-body textarea { min-height: 58px; max-height: 26vh; resize: none }
+#modal .mail-body textarea { min-height: 58px; max-height: calc(var(--ui-vh) * 0.26); resize: none }
 .mail-body .primary { padding: 7px 15px }
 @media (max-width: 580px) {
-  .mail-layout { grid-template-columns: 1fr; grid-template-rows: auto 1fr; gap: 8px; height: 65dvh }
+  .mail-layout { grid-template-columns: 1fr; grid-template-rows: auto 1fr; gap: 8px; height: calc(var(--ui-vh) * 0.65) }
   .mail-contacts { display: flex; padding: 0 0 6px; border: 0; border-bottom: 1px solid var(--rule); max-height: 80px }
   .mail-contacts button { width: 134px; flex: none }
 }
@@ -3098,8 +3298,8 @@ button.danger:hover { background: #da383814 }
 .ctx-bar { height: 5px; display: flex; background: var(--rule); border-radius: 5px; overflow: hidden; }
 .ctx-bar i { min-width: 0; height: 100%; }
 .ctx-popover {
-  position: fixed; z-index: var(--z-popover); width: min(326px, calc(100vw - 16px));
-  max-height: calc(100dvh - 16px); overflow-y: auto; overscroll-behavior: contain;
+  position: fixed; z-index: var(--z-popover); width: min(326px, calc(var(--ui-vw) - 16px));
+  max-height: calc(var(--ui-vh) - 16px); overflow-y: auto; overscroll-behavior: contain;
   display: flex; flex-direction: column; gap: 8px; font-variant-numeric: tabular-nums;
   padding: 13px 15px; border: 1px solid var(--border-strong); border-radius: 13px;
   background: var(--surface-2); color: var(--ink);
@@ -3130,7 +3330,7 @@ button.danger:hover { background: #da383814 }
 
 
 /* Chat folder picker and the shared local directory chooser. */
-.ctx-menu.folder-menu { width: min(238px, calc(100vw - 16px)); padding: 5px }
+.ctx-menu.folder-menu { width: min(238px, calc(var(--ui-vw) - 16px)); padding: 5px }
 .ctx-menu .menu-item[hidden] { display: none }
 .folder-menu .menu-copy > span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
 .folder-menu input[type=search] {
@@ -3140,7 +3340,7 @@ button.danger:hover { background: #da383814 }
 .folder-menu input[type=search]:focus { box-shadow: none; border-color: var(--border-strong) }
 .folder-heading { padding: 10px 10px 4px; font-size: 12px; color: var(--muted); font-weight: 600 }
 .folder-dialog {
-  position: fixed; margin: auto; padding: 18px; width: min(510px, 94vw); max-height: 92dvh;
+  position: fixed; margin: auto; padding: 18px; width: min(510px, calc(var(--ui-vw) * 0.94)); max-height: calc(var(--ui-vh) * 0.92);
   color: var(--ink); background: var(--surface-2); border: 1px solid var(--rule); border-radius: 18px;
   box-shadow: 0 14px 75px #0003; font-size: 14px; overflow: auto;
 }
@@ -3149,7 +3349,7 @@ button.danger:hover { background: #da383814 }
 .folder-dialog input:not([type=checkbox]) { min-width: 0; width: 100%; color: var(--ink); background: var(--surface); font-size: 13px; padding: 9px 11px }
 .folder-nav { display: flex; align-items: center; gap: 5px; margin-bottom: 9px }
 .folder-nav input { flex: 1 }
-.folder-browser { max-height: min(39dvh, 328px); min-height: 42px; overflow-y: auto; overscroll-behavior: contain; margin: 12px 0; padding: 4px 0; scrollbar-gutter: stable }
+.folder-browser { max-height: min(calc(var(--ui-vh) * 0.39), 328px); min-height: 42px; overflow-y: auto; overscroll-behavior: contain; margin: 12px 0; padding: 4px 0; scrollbar-gutter: stable }
 .folder-browser .menu-item { min-height: 33px; overflow-wrap: anywhere }
 .folder-browser .menu-item svg { flex-shrink: 0; color: var(--muted) }
 .folder-browser .menu-item:hover { background: var(--soft) }
@@ -3159,9 +3359,9 @@ button.danger:hover { background: #da383814 }
 .folder-dialog button:disabled { opacity: .5; cursor: default }
 
 /* Dialog actions stay in reach as the body scrolls. */
-#modal:not(.settings-modal) { overflow: hidden; max-width: calc(100vw - 24px) }
+#modal:not(.settings-modal) { overflow: hidden; max-width: calc(var(--ui-vw) - 24px) }
 #modal:not(.settings-modal) > form {
-  display: flex; flex-direction: column; max-height: calc(100dvh - 40px); min-width: 0;
+  display: flex; flex-direction: column; max-height: calc(var(--ui-vh) - 40px); min-width: 0;
 }
 #modal:not(.settings-modal) h2 { margin: 0; padding: 18px 20px 12px 22px; flex: none; overflow-wrap: anywhere }
 .dialog-body { overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; min-height: 0; padding: 3px 22px 18px }
@@ -3171,24 +3371,32 @@ button.danger:hover { background: #da383814 }
 #modal .dialog-body :is(select,input:not([type=checkbox]),textarea), #modal .settings-body :is(input:not([type=checkbox],[type=color],[type=range]),select) {
   padding: 7px 10px; font-size: 13px; border-radius: 8px; min-width: 0; min-height: 36px; border-color: var(--border-strong);
 }
-#modal .dialog-body textarea { min-height: 86px; max-height: 42dvh; resize: vertical }
+#modal .dialog-body textarea { min-height: 86px; max-height: calc(var(--ui-vh) * 0.42); resize: vertical }
 #modal .dialog-body .mail-body textarea { min-height: 66px; resize: none }
-#modal .dialog-body textarea[name=body] { min-height: min(270px, 39dvh) }
-#modal:has(textarea[name=body]) { width: min(660px,94vw) }
-#modal:has(select[name=transport]) { width: min(458px,94vw) }
-#modal:has(.ctx-panel) { width: min(338px,94vw) }
+#modal .dialog-body textarea[name=body] { min-height: min(270px, calc(var(--ui-vh) * 0.39)) }
+#modal:has(textarea[name=body]) { width: min(660px, calc(var(--ui-vw) * 0.94)) }
+#modal:has(select[name=transport]) { width: min(458px, calc(var(--ui-vw) * 0.94)) }
+#modal:has(.ctx-panel) { width: min(338px, calc(var(--ui-vw) * 0.94)) }
 #modal .ctx-panel p { margin-block: 2px }
 #modal .ctx-panel .row { margin-top: 6px }
 #modal:has(.dialog-body > p:only-child), #modal:has(.dialog-body > input:only-of-type:not([type=checkbox])):not(:has(.dialog-body :is(select,textarea,.row))) {
-  width: min(354px,94vw)
+  width: min(354px, calc(var(--ui-vw) * 0.94))
 }
-#modal:has(.dialog-body .art), #modal:has(.dialog-body .diff) { width: min(820px,94vw) }
+#modal:has(.dialog-body .art), #modal:has(.dialog-body .diff) { width: min(820px, calc(var(--ui-vw) * 0.94)) }
 #modal .submit, #modal .settings-footer {
   flex: none; padding: 11px 20px; border-top: 1px solid var(--rule); margin: 0;
   justify-content: flex-end; background: var(--surface); gap: 8px;
 }
 #modal :is(.submit,.settings-footer) button, .folder-dialog footer button { padding: 7px 15px; min-height: 35px; font-size: 13px }
-#modal:not(.settings-modal) #problem { margin: 0 22px 12px; max-height: 12vh; overflow: auto; color: #c33948 }
+#modal:not(.settings-modal) #problem {
+  flex: none;
+  margin: 0 22px 12px;
+  max-height: calc(var(--ui-vh) * 0.12);
+  overflow: auto;
+  overflow-wrap: anywhere;
+  color: #c33948;
+}
+:root[data-theme="dark"] #modal:not(.settings-modal) #problem { color: #ffa2aa; }
 #modal:not(.settings-modal) #problem:empty { display: none }
 #modal .settings-body { scrollbar-width: thin }
 #modal .settings-body > h3:first-child, #modal .settings-body > .row:first-child h3 { margin-top: 6px }
@@ -3213,20 +3421,17 @@ button.danger:hover { background: #da383814 }
 #modal .settings-body .effort-row input:not([type=checkbox]) { min-height: 30px; padding: 4px 8px }
 #modal .settings-body input[type=checkbox] { accent-color: var(--accent) }
 #modal .settings-body [hidden] { display: none }
-@media (max-width:760px) {
-  #modal .settings-body .setting-row { gap: 5px }
-  #modal .settings-body .setting-control { justify-content: flex-start }
-  #modal .settings-body .setting-row:has(input[type=checkbox]) { grid-template-columns: 1fr auto }
-  #modal .grid2 { grid-template-columns: minmax(0,1fr) }
-}
-@media (max-height:720px) {
-  #modal .settings-nav { padding-block: 8px }
-  #modal .settings-nav > button { padding-block: 6px }
-  #modal .settings-nav .brand { margin-bottom: 5px }
-  #modal .settings-body .setting-row { padding: 8px 0 }
-  #modal .submit, #modal .settings-footer { padding-block: 10px }
-  #modal:not(.settings-modal) h2 { padding-block: 12px 8px }
-}
+:root[data-ui-le760] #modal .settings-body .setting-row { gap: 5px }
+:root[data-ui-le760] #modal .settings-body .setting-control { justify-content: flex-start }
+:root[data-ui-le760] #modal .settings-body .setting-row:has(input[type=checkbox]) { grid-template-columns: 1fr auto }
+:root[data-ui-le760] #modal .grid2 { grid-template-columns: minmax(0,1fr) }
+:root[data-ui-leh720] #modal .settings-nav { padding-block: 8px }
+:root[data-ui-leh720] #modal .settings-nav > button { padding-block: 6px }
+:root[data-ui-leh720] #modal .settings-nav .brand { margin-bottom: 5px }
+:root[data-ui-leh720] #modal .settings-body .setting-row { padding: 8px 0 }
+:root[data-ui-leh720] #modal .submit,
+:root[data-ui-leh720] #modal .settings-footer { padding-block: 10px }
+:root[data-ui-leh720] #modal:not(.settings-modal) h2 { padding-block: 12px 8px }
 
 /* Consistent rhythm for the three workbench columns. */
 #sidebar .brand { height: 59px }
@@ -3266,9 +3471,9 @@ button.danger:hover { background: #da383814 }
 #inspector .change-row[open] > summary .arrow { transform: rotate(90deg) }
 .ctx-menu .menu-item:has(small) { padding-block: 7px }
 .ctx-menu .menu-copy small { line-height: 1.5 }
-.ctx-menu.branch-picker { width: min(208px, calc(100vw - 16px)) }
-.ctx-menu.model-menu { min-width: min(156px, calc(100vw - 16px)); scroll-padding-bottom: 42px }
-.ctx-menu.effort-menu { min-width: min(100px, calc(100vw - 16px)) }
+.ctx-menu.branch-picker { width: min(208px, calc(var(--ui-vw) - 16px)) }
+.ctx-menu.model-menu { min-width: min(156px, calc(var(--ui-vw) - 16px)); scroll-padding-bottom: 42px }
+.ctx-menu.effort-menu { min-width: min(100px, calc(var(--ui-vw) - 16px)) }
 .ctx-menu:is(.model-menu,.effort-menu) .menu-item { gap: 7px }
 .ctx-menu:is(.model-menu,.effort-menu) .menu-check { width: 14px; margin-left: 5px }
 .ctx-menu.model-menu .menu-copy > span { overflow-wrap: anywhere; line-height: 1.4 }
@@ -3305,10 +3510,10 @@ button.danger:hover { background: #da383814 }
   #actions .effort-value { display: none }
   #actions .model-btn { flex-shrink: 1 }
   #layout #top { height: 52px; padding-inline: 9px; gap: 3px }
-  #modal:not(.settings-modal) h2 { padding-inline: 15px }
-  .dialog-body { padding-inline: 15px }
-  #modal .submit { padding-inline: 15px }
 }
+:root[data-ui-le560] #modal:not(.settings-modal) h2 { padding-inline: 15px }
+:root[data-ui-le560] .dialog-body { padding-inline: 15px }
+:root[data-ui-le560] #modal .submit { padding-inline: 15px }
 #modal .settings-body .grid2 label > :is(input,select) { margin-top: 6px }
 #modal .settings-footer.provider-actions { flex-wrap: wrap }
 #modal .provider-actions .primary { margin-left: auto }
@@ -3324,18 +3529,42 @@ button.danger:hover { background: #da383814 }
 #modal .settings-body textarea[name=providerHeaders] { min-height: 65px }
 :root[data-theme="dark"] .step { color: var(--ink) }
 :root[data-theme="dark"] .test { color: #6fd5a7 }
-:root[data-theme="dark"] .bubble { background: color-mix(in srgb,var(--accent) 18%,var(--surface-2)); color: var(--ink) }
-:root[data-theme="dark"] .menu-item:hover { background: #ffffff0e }
-:root[data-theme="dark"] .menu-item[aria-checked=true] { background: var(--soft) }
-:root[data-theme="dark"] .folder-dialog button:hover { background: var(--soft) }
-:root[data-theme="dark"] .folder-dialog .primary:hover { background: var(--accent) }
-@media (max-width: 650px) {
-  #modal .settings-footer.provider-actions { padding: 10px; gap: 5px }
-  #modal .settings-footer.provider-actions button { padding-inline: 8px; font-size: 12px }
+:root[data-theme="dark"] .bubble,
+:root[data-theme="dark"] .mail-line.mine > div,
+:root[data-theme="dark"] .mail-contacts button[aria-pressed=true] {
+  background: var(--ui-selected-bg);
+  color: var(--ui-selected-fg);
 }
+:root[data-theme="dark"] .menu-item:not(.danger,:disabled):is(:hover,:focus-visible,[aria-expanded=true]),
+:root[data-theme="dark"] .folder-dialog button:not(.primary,.danger):hover,
+:root[data-theme="dark"] .chapter-bar .chapter:hover,
+:root[data-theme="dark"] .mail-contacts button:not([aria-pressed=true]):hover,
+:root[data-theme="dark"] :is(.user-actions .icon, .permission-picker, .toolbar-btn):hover {
+  background: var(--ui-hover-bg);
+  color: var(--ink);
+}
+:root[data-theme="dark"] .ctx-menu .menu-item[aria-checked=true]:not(.danger) {
+  background: var(--ui-selected-bg);
+  color: var(--ui-selected-fg);
+}
+:root[data-theme="dark"] .ctx-menu .menu-item.danger,
+:root[data-theme="dark"] .ctx-menu .menu-item.danger > svg { color: #ffabb0; }
+:root[data-theme="dark"] .ctx-menu .menu-item:focus-visible { outline-color: var(--ui-mark); }
+:root[data-theme="dark"] .ctx-menu.model-menu > [aria-haspopup]:is(:hover,:focus-visible,[aria-expanded=true]) {
+  background: color-mix(in srgb, white 3%, var(--surface-2));
+}
+:root[data-theme="dark"] :is(#top .tag, .env-badge, .badge, .src-num) {
+  background: var(--ui-tag-bg);
+  color: var(--ui-tag-fg);
+}
+:root[data-theme="dark"] .tl-dotbtn { color: var(--ink); }
+:root[data-theme="dark"] .tl-dotbtn:hover { background: var(--ui-hover-bg); }
+:root[data-theme="dark"] .folder-dialog .primary:hover { background: var(--accent) }
+:root[data-ui-le650] #modal .settings-footer.provider-actions { padding: 10px; gap: 5px }
+:root[data-ui-le650] #modal .settings-footer.provider-actions button { padding-inline: 8px; font-size: 12px }
 
 #plan-inline-editor { margin-top: 8px; padding: 8px; border: 1px solid var(--rule); border-radius: 10px; background: color-mix(in srgb, var(--soft) 42%, var(--surface)); }
-.plan-edit-rows { display: grid; gap: 6px; max-height: 38vh; overflow-y: auto; padding: 1px; scrollbar-width: thin; }
+.plan-edit-rows { display: grid; gap: 6px; max-height: calc(var(--ui-vh) * 0.38); overflow-y: auto; padding: 1px; scrollbar-width: thin; }
 .plan-edit-row { display: flex; align-items: center; gap: 6px; padding: 5px 6px; border: 1px solid var(--rule); border-radius: 8px; background: var(--surface); transition: border-color .15s, box-shadow .15s; }
 .plan-edit-row:focus-within { border-color: color-mix(in srgb, var(--accent) 45%, var(--rule)); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 10%, transparent); }
 .plan-step-index { width: 20px; height: 20px; border-radius: 6px; display: grid; place-items: center; flex: none; background: var(--soft); color: var(--accent); font-size: 10.5px; font-weight: 650; }
@@ -3378,7 +3607,7 @@ button.danger:hover { background: #da383814 }
 #sidebar .session-row .session .env-badge { margin-left: 4px }
 #sidebar .workspace-label .env-badge { margin-left: 2px }
 #top .crumb .env-badge { margin-left: 5px }
-.ctx-menu.environment-menu { width: min(300px, calc(100vw - 16px)) }
+.ctx-menu.environment-menu { width: min(300px, calc(var(--ui-vw) - 16px)) }
 .environment-menu .menu-item:disabled { color: var(--muted); font-size: 11px; font-weight: 600; min-height: 24px; padding-block: 2px }
 .environment-menu .menu-copy small { overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical }
 /* 离线横幅：历史可看，可重连 / 切换环境 */
@@ -3413,7 +3642,7 @@ button.danger:hover { background: #da383814 }
 
 /* 远端图片直接预览 */
 .file-image-wrap { display:flex; justify-content:center; padding:8px; background:var(--surface-2); border:1px solid var(--rule); border-radius:8px; margin:8px 0; }
-.file-image { max-width:100%; max-height:60vh; object-fit:contain; border-radius:4px; }
+.file-image { max-width:100%; max-height:calc(var(--ui-vh) * 0.60); object-fit:contain; border-radius:4px; }
 
 /* ── 聊天附件 UI ──────────────────────────────────────────────────────── */
 /* 输入框上方附件条：轻量芯片，自动换行，不侵占输入区。 */
@@ -3515,15 +3744,18 @@ button.att-body:hover, .msg-att:hover { background: var(--soft) }
   border: 1px solid var(--rule);
   border-radius: 8px;
 }
-.att-preview-image img { max-width: 100%; max-height: 62vh; object-fit: contain; border-radius: 4px }
-.att-preview-text { max-height: 56vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere }
+.att-preview-image img { max-width: 100%; max-height: calc(var(--ui-vh) * 0.62); object-fit: contain; border-radius: 4px }
+.att-preview-text { max-height: calc(var(--ui-vh) * 0.56); overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere }
 .att-preview-actions { margin-top: 10px }
 :root[data-theme="dark"] .att-chip { background: var(--bg); border-color: var(--rule) }
+:root[data-theme="dark"] :is(button.att-body, .msg-att, .att-x):hover { background: var(--ui-hover-bg); }
+:root[data-theme="dark"] .att-chip:not(.failed):is(:hover,:focus-within) { border-color: var(--ui-hover-border); }
+:root[data-theme="dark"] .att-chip.busy .att-glyph { color: var(--ui-mark); }
 :root[data-theme="dark"] .att-chip.failed small { color: #ff9da8 }
 :root[data-theme="dark"] .att-note svg { color: #e2b364 }
 @media (max-width: 540px) {
   .att-chip { max-width: 100% }
-  .att-chip .att-name, .att-chip small { max-width: 46vw }
+  .att-chip .att-name, .att-chip small { max-width: calc(var(--ui-vw) * 0.46) }
   .att-chip .att-x { width: 26px; height: 26px }
   .msg-attachments { max-width: 100% }
 }
@@ -3681,20 +3913,20 @@ button.att-body:hover, .msg-att:hover { background: var(--soft) }
 /* 最大化：检查器扩为宽栏（保留会话可见），再次点击还原 */
 #layout.terminal-max { grid-template-columns: var(--nav-width) minmax(0, 1fr) min(62vw, 860px) }
 #layout.terminal-max.leftOff { grid-template-columns: 0 minmax(0, 1fr) min(62vw, 860px) }
-#layout.terminal-max .terminal-output { min-height: 50vh }
+#layout.terminal-max .terminal-output { min-height: calc(var(--ui-vh) * 0.5) }
 @media (max-width: 920px) {
   #layout.terminal-max, #layout.terminal-max.leftOff { grid-template-columns: minmax(0, 1fr) }
-  #layout.terminal-max #inspector { width: 100vw }
+  #layout.terminal-max #inspector { width: var(--ui-vw) }
   .inspector-tab { font-size: 12px; padding-inline: 2px }
 }
 
 /* 高级分支创建对话框：分组区块，细线分隔，无嵌套卡片 */
-#modal:has(.branch-advanced) { width: min(520px, 94vw) }
+#modal:has(.branch-advanced) { width: min(520px, calc(var(--ui-vw) * 0.94)) }
 .branch-advanced > label:first-child { margin-top: 0 }
 .branch-block { padding: 12px 0 4px; border-top: 1px solid var(--rule); margin-top: 12px }
 .branch-block h4 { display: flex; align-items: center; gap: 7px; font-size: 12px; font-weight: 600; color: var(--muted); margin: 0 0 4px }
 .branch-block h4 svg { width: 14px; height: 14px }
-.branch-block h4 small { font-weight: 400; color: var(--sub) }
+.branch-block h4 small { font-weight: 400; color: var(--muted) }
 .branch-block label { margin: 9px 0 4px; font-size: 12.5px }
 .branch-block .hint { font-size: 11.5px; margin: 5px 0 6px }
 .branch-check { display: flex !important; align-items: center; gap: 8px; font-size: 12.5px; cursor: pointer }
@@ -3739,7 +3971,7 @@ button.att-body:hover, .msg-att:hover { background: var(--soft) }
 .ins-artifact.flash { border-radius: 8px }
 
 /* Flow 宽画布 */
-#flowCanvas { width: 96vw; height: 92vh; max-width: none; border: 1px solid var(--rule); border-radius: 10px; padding: 0; background: var(--surface); }
+#flowCanvas { width: calc(var(--ui-vw) * 0.96); height: calc(var(--ui-vh) * 0.92); max-width: none; border: 1px solid var(--rule); border-radius: 10px; padding: 0; background: var(--surface); }
 #flowCanvas::backdrop { background: rgba(0,0,0,.4); }
 .fc-wrap { display: flex; flex-direction: column; height: 100%; }
 .fc-head { display: flex; align-items: center; gap: 6px; padding: 8px 10px; border-bottom: 1px solid var(--rule); }
@@ -3776,7 +4008,7 @@ button.att-body:hover, .msg-att:hover { background: var(--soft) }
   --bg: #111318; --surface: #1b1e26; --surface-2: #232732; --soft: #262a35;
   --rule: #303544; --ink: #e6e8ef; --muted: #9aa3b2; --sub: #6f7887;
   --accent: #8b7cf6; --ok: #5bd6a0; --inline-code-bg: #2a2e3a;
-  position: fixed; inset: 0; width: 100%; height: 100dvh; max-width: 100%; max-height: 100%;
+  position: fixed; inset: 0; width: 100%; height: 100%; max-width: 100%; max-height: 100%;
   margin: 0; padding: 0; border: 0; border-radius: 0; overflow: hidden;
   background: var(--bg); color: var(--ink); }
 .flowx::backdrop { background: #111318; }
@@ -4010,8 +4242,246 @@ button.att-body:hover, .msg-att:hover { background: var(--soft) }
 .plugin-row:last-child, .task-row:last-child { border-bottom: 0; }
 .plugin-row small, .task-row small { display: block; color: var(--muted); margin-top: 3px; }
 .task-filters { margin: 4px 0 10px; }
-.flow-manage { flex-wrap: wrap; margin-top: 8px; }
 .resource-panel .btn + .btn { margin-top: 7px; }
 @media (max-width: 720px) {
   .plugin-row, .task-row { flex-direction: column; }
 }
+
+/* ── 统一分栏（A）：左右分隔条可拖拽、键盘微调、双击恢复，按视图记忆 ──────
+   宽度写在 --nav-width / --inspect-width（用户拖拽后内联到 #layout）；收起保留宽度，
+   重新展开即恢复。右栏最大化继续沿用既有 terminal-max 网格（不新增第二套布局）。 */
+#layout { position: relative; }
+.pane-splitter {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 7px;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: col-resize;
+  touch-action: none;
+  outline: none;
+  color: var(--sub);
+}
+.pane-splitter::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: transparent;
+  transition: background var(--dur-1) var(--ease-out), width var(--dur-1) var(--ease-out);
+}
+.pane-splitter:hover::before,
+.pane-splitter:focus-visible::before,
+.pane-splitter.dragging::before {
+  width: 2px;
+  background: color-mix(in srgb, var(--accent) 60%, transparent);
+}
+.pane-splitter:focus-visible {
+  border-radius: var(--radius-sm);
+  box-shadow: var(--focus-ring);
+}
+.pane-splitter-left { left: calc(var(--nav-width) - 3px); }
+.pane-splitter-right { right: calc(var(--inspect-width) - 3px); }
+#layout.leftOff .pane-splitter-left,
+#layout.rightOff .pane-splitter-right,
+#layout.terminal-max .pane-splitter-right,
+#layout.emptyCatalog .pane-splitter-right,
+#layout.draft-view:not(.draftInspector) .pane-splitter-right { display: none; }
+body.pane-resizing,
+body.pane-resizing * {
+  cursor: col-resize !important;
+  user-select: none !important;
+}
+/* 收起后不留下 padding/border 造成的隐形溢出盒（轨道已是 0）。 */
+#layout.leftOff #sidebar { padding-inline: 0; border-right: 0; overflow: hidden; }
+#layout.rightOff #inspector { border-left: 0; overflow: hidden; }
+/* 右栏最大化时隐藏面包屑，把顶栏宽度让给标题。 */
+#layout.terminal-max .crumb { display: none; }
+
+/* 草稿视图的「权限」切换按钮：开合都可见，并按状态改变外观（F03）。 */
+.draft-right {
+  color: var(--muted);
+  font-size: 13px;
+  min-height: var(--control-sm);
+  padding: var(--space-1) var(--space-3);
+  gap: 6px;
+  border: 1px solid transparent;
+}
+.draft-right:hover { color: var(--ink); background: color-mix(in srgb, var(--ink) 6%, transparent); }
+.draft-right.active,
+.draft-right[aria-pressed="true"] {
+  color: var(--accent);
+  background: var(--soft);
+  border-color: color-mix(in srgb, var(--accent) 22%, transparent);
+}
+.draft-right svg { width: 15px; height: 15px; }
+
+/* 主题一致性：深色下普通图标按钮悬停需要可见的浅色叠加（A-F13）。 */
+:root[data-theme="dark"] :is(#top, #sidebar .brand, #inspector > .bar) .icon-btn:hover,
+:root[data-theme="dark"] .draft-right:hover { background: #ffffff0e; }
+:root[data-theme="dark"] .new:hover { background: var(--ui-hover-bg); }
+:root[data-theme="dark"] .draft-right:is(.active,[aria-pressed="true"]) {
+  color: var(--ui-mark);
+  background: var(--ui-selected-bg);
+  border-color: var(--ui-selected-border);
+}
+
+/* 左列与消息排版：列表 13/20、元数据 12/18，标题为主、项目/分支为辅。 */
+#sidebar .session-row .session { font-size: 13px; line-height: 20px; }
+#sidebar .session-row .session-meta { font-size: 12px; line-height: 18px; }
+#sidebar .workspace-label { font-size: 13px; line-height: 20px; }
+#sidebar .nav { font-size: 13px; line-height: 20px; }
+#top .crumb { font-size: 12px; }
+#top h1 { font-size: 15px; }
+#thread { padding-top: 26px; padding-bottom: 20px; }
+.foot { font-size: 12px; line-height: 18px; }
+@media (max-width: 920px) {
+  .pane-splitter { display: none; }
+}
+
+/* ── 中央会话列自适应（视觉复核第 1 项）────────────────────────────────────
+   以 main 的自身宽度（而非视口）为准：右栏扩展/最大化把主列挤窄时，
+   产物标题换行横读、次要信息省略、动作紧凑，输入区单行不孤行，快捷键提示先让位。 */
+main { container-type: inline-size; container-name: maincol; }
+@container maincol (max-width: 460px) {
+  #thread, #compose { padding-inline: 14px; }
+  #thread { padding-top: 20px; }
+  /* 产物卡：标题独占一行横读（省略号），MIME 与动作落在第二行。 */
+  #feed .art > summary { row-gap: 4px; }
+  #feed .art > summary > .grow { flex: 1 1 calc(100% - 24px); }
+  #feed .art > summary > small { flex: 0 1 auto; max-width: 46%; }
+  #feed .art > summary .icon-btn,
+  #feed .art > summary button.icon { width: 24px; min-width: 24px; height: 24px; min-height: 24px; padding: 3px; }
+  /* 输入区：模型/上下文/发送同一行，发送靠右；空间不足时模型名先省略。 */
+  #box { padding: 10px 10px 8px; border-radius: 16px; }
+  #actions { gap: 4px; row-gap: 4px; flex-wrap: wrap; }
+  #actions > .grow { display: none; }
+  #actions .model-btn { flex: 0 1 auto; min-width: 0; max-width: 50%; }
+  #actions .model-btn .effort-value { display: none; }
+  #actions .context-btn { flex: none; }
+  #actions .send { margin-left: auto; flex: none; }
+  /* 页脚：快捷键提示先让位；目标（工作区/环境/分支）单行可辨，只做省略不塌成纯图标。 */
+  .foot #send-hint { display: none; }
+  #context { flex-wrap: nowrap; overflow: hidden; gap: 2px; }
+  #context .toolbar-btn { padding: 3px 4px; gap: 3px; font-size: 12px; max-width: none; flex: 0 1 auto; }
+  #context .toolbar-btn svg:first-child { width: 14px; height: 14px; }
+  /* 窄列页脚去掉下拉箭头，把宽度让给工作区/环境名称（仍可点击，title 显示全名）。 */
+  #context .toolbar-btn svg:last-child { display: none; }
+  .who { flex-wrap: wrap; row-gap: 2px; gap: 4px; }
+  .user-actions { flex-wrap: wrap; row-gap: 0; }
+  .user-actions time { white-space: nowrap; flex: none; }
+  .user-actions .icon { width: 26px; height: 26px; padding: 4px; }
+}
+@container maincol (max-width: 300px) {
+  /* 极窄（如 1024 下右栏最大化）：MIME 与分支让位，保留标题、主动作与工作区/环境目标。 */
+  #feed .art > summary > small { display: none; }
+  #context [data-a="branchpick"] { display: none; }
+  #actions .model-btn { max-width: 62%; }
+}
+/* 历史 in_progress/retrying（会话未运行）：只作“上次记录”，不旋转、不暗示仍在执行（与右栏一致）。 */
+.tl-item.historical .tl-dot,
+.tl-child.historical .tl-dotbtn { color: var(--muted); }
+
+/* ── 统一视觉缩放（A 公共方案，FV01）────────────────────────────────────────
+   #layout 与所有 body 顶层浮层共用同一 --ui-scale，不叠加 zoom：
+   - 顶层浮层由本规则缩放；其内部元素不要再加 zoom（会二次缩放）。
+   - 缩放层内按“可视视口”排版的尺寸用 var(--ui-vw)/var(--ui-vh)（= 100vw/100dvh ÷ --ui-scale），
+     不要直接写 100vw/100dvh/vh；百分比与 inset:0 仍按缩放层本地坐标解析，可直接使用。
+   - 响应式断点：app.js 按有效宽度 innerWidth/--ui-scale 在 :root 上维护
+     data-ui-le1120/le980/le860/le760/le680/le650/le560/le540 与 data-ui-leh720/leh530，
+     缩放层内改用 :root[data-ui-leN] 代替 @media (max-width: Npx)。
+   - 指针坐标：缩放层内 JS 设置 fixed 元素 left/top 或换算拖拽位移时须除以 window.wyrmUiScale()。 */
+#layout { zoom: var(--ui-scale); }
+#modal, #agentPresetDialog, body > dialog.flowx, #flowCanvas, body > .ctx-menu, body > .ctx-popover, body > .folder-dialog, #toast, #approvalFloat, #shade {
+  zoom: var(--ui-scale);
+}
+/* 缩放 >100% 时的兜底：任何顶层弹窗都不得超出可视视口（各模块自身用 --ui-vw/--ui-vh 时更精确；
+   本规则仅在缩放时生效，scale=1 不改变原有尺寸）。 */
+:root[data-ui-scaled] body > #modal,
+:root[data-ui-scaled] body > #agentPresetDialog {
+  max-width: calc(var(--ui-vw) - 12px);
+  max-height: calc(var(--ui-vh) - 12px);
+}
+/* 右栏最大化：按可视宽度取 62%（保留原规则文本供静态断言，缩放时用本覆盖）。 */
+#layout.terminal-max { grid-template-columns: var(--nav-width) minmax(0, 1fr) min(calc(var(--ui-vw) * 0.62), 860px) }
+#layout.terminal-max.leftOff { grid-template-columns: 0 minmax(0, 1fr) min(calc(var(--ui-vw) * 0.62), 860px) }
+
+/* ── 输出图片（A · output-ui.js，第二阶段 01）：受控 Markdown 占位、工具图片与图片产物块 ── */
+.out-image,
+.out-image-fig { display: block; margin: 8px 0; max-width: 100%; }
+.out-image.is-pending,
+.out-image.is-blocked {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 4px 9px;
+  border: 1px dashed var(--rule);
+  border-radius: var(--radius-md);
+  background: var(--bg);
+  color: var(--muted);
+  font-size: 12px;
+  vertical-align: middle;
+}
+.out-image-note { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.out-image-note svg { width: 14px; height: 14px; flex: none; }
+.out-image-note .ellipsis { min-width: 0; max-width: 260px; }
+.out-image-alt { font-weight: 500; color: var(--ink); min-width: 0; overflow-wrap: anywhere; }
+.out-image.is-blocked small { color: var(--sub); font-size: 11.5px; }
+.out-image-fig {
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-lg);
+  background: var(--bg);
+  overflow: hidden;
+}
+.out-image-img {
+  display: block;
+  max-width: 100%;
+  max-height: 420px;
+  width: auto;
+  height: auto;
+  margin: 0 auto;
+  cursor: zoom-in;
+  object-fit: contain;
+  background: var(--surface);
+}
+.out-image-cap {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  padding: 6px 9px;
+  border-top: 1px solid var(--rule);
+  font-size: 12px;
+  color: var(--muted);
+}
+.out-image-alt { min-width: 0; flex: 0 1 auto; }
+.out-image-meta { color: var(--sub); font-size: 11px; flex: none; }
+.out-image-actions { display: inline-flex; align-items: center; gap: 4px; margin-left: auto; flex: none; }
+.out-image-actions .btn { min-height: 24px; padding: 2px 6px; font-size: 11.5px; gap: 4px; }
+.out-image-actions .btn svg { width: 12px; height: 12px; }
+.tool-body .out-image-fig, .tool-body .out-image { margin: 8px 0 4px; }
+:root[data-theme="dark"] .out-image-fig { background: var(--bg); border-color: var(--rule); }
+:root[data-theme="dark"] .out-image-img { background: var(--surface); }
+@container maincol (max-width: 460px) {
+  .out-image-cap { padding: 5px 7px; }
+  .out-image-actions { margin-left: 0; flex-wrap: wrap; }
+  .out-image-img { max-height: 300px; }
+}
+
+/* ── 顶栏当前项目规则快捷入口（底座 01） ── */
+.project-rules-btn {
+  flex: none;
+  color: var(--muted);
+}
+.project-rules-btn:hover,
+.project-rules-btn:focus-visible {
+  color: var(--ink);
+  background: var(--ui-hover-bg, var(--soft));
+}
+.project-rules-btn.on { color: var(--accent); }
+.project-rules-btn.na { color: var(--sub); }
+:root[data-theme="dark"] .project-rules-btn.on { color: var(--ui-mark, #b6a6ff); }

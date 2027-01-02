@@ -233,6 +233,10 @@ export class LocalProvider {
 
   get exec() {
     const self = this;
+    // 子进程 'exit' 只表示进程结束，stdio 管道里可能还有未送达的数据（快速退出时尤其明显）。
+    // 完成条件用 'close'（两条流都排空）；后代进程持有管道导致 close 迟迟不来时，从 exit 起
+    // 有界等待，超时按显式失败结算（不把丢失的输出当成功空输出）。
+    const STDIO_DRAIN_TIMEOUT_MS = 1000;
     return {
       spawn({ argv, cmd, cwd, env, envMode, owner, signal, onOutput, onExit }) {
         const file = argv?.file || (process.platform === "win32" ? "cmd.exe" : "sh");
@@ -246,33 +250,52 @@ export class LocalProvider {
         });
         const id = "lx-" + (++self._seq);
         const decoders = { stdout: new StringDecoder("utf8"), stderr: new StringDecoder("utf8") };
-        let exited = false, onAbort = null;
+        let exited = false, onAbort = null, drainTimer = null;
+        const killGroup = () => {
+          try {
+            if (process.platform === "win32") spawn("taskkill", ["/T", "/F", "/PID", String(child.pid)], { windowsHide: true });
+            else process.kill(-child.pid, "SIGKILL");
+          } catch { try { child.kill("SIGKILL"); } catch {} }
+        };
         const handle = {
           id, pid: child.pid, owner, child,
           write(data, close) { try { child.stdin.write(data); if (close) child.stdin.end(); } catch {} },
           kill() {
             if (exited) return;
-            try {
-              if (process.platform === "win32") spawn("taskkill", ["/T", "/F", "/PID", String(child.pid)], { windowsHide: true });
-              else process.kill(-child.pid, "SIGKILL");
-            } catch { try { child.kill("SIGKILL"); } catch {} }
+            killGroup();
           },
         };
         self._execs.set(id, handle);
         child.stdout.on("data", (d) => { const t = decoders.stdout.write(d); if (t) onOutput?.("stdout", t); });
         child.stderr.on("data", (d) => { const t = decoders.stderr.write(d); if (t) onOutput?.("stderr", t); });
         child.stdin.on("error", () => {});
-        const finish = (code, exitSignal) => {
+        // 防重复结算：exit / close / error / 排空超时 / 取消 都只结算一次。
+        const finish = (code, exitSignal, failure) => {
           if (exited) return;
           exited = true;
+          if (drainTimer) { clearTimeout(drainTimer); drainTimer = null; }
           if (onAbort) signal?.removeEventListener("abort", onAbort);
           self._execs.delete(id);
           const tail = decoders.stdout.end() + decoders.stderr.end();
           if (tail) onOutput?.("stdout", tail);
-          onExit?.({ code, signal: exitSignal });
+          onExit?.({ code, signal: exitSignal, ...(failure ? { error: failure } : {}) });
         };
-        child.on("exit", (code, signal) => finish(code, signal));
-        child.on("error", (e) => { onOutput?.("stderr", String(e.message || e)); finish(-1, null); });
+        child.on("exit", (code, exitSignal) => {
+          // 进程已结束：等 close 把两条流排空；若后代持有管道导致 close 不来，有界失败。
+          if (drainTimer || exited) return;
+          drainTimer = setTimeout(() => {
+            drainTimer = null;
+            if (exited) return;
+            const failure = Object.assign(Error("stdio 排空超时：子进程已退出但输出流未关闭（可能有后代进程持有管道）"), { code: "ESTDIODRAIN" });
+            onOutput?.("stderr", "\r\n[stdio 排空超时：子进程已退出但输出流未关闭，输出可能不完整]\r\n");
+            killGroup();
+            // 排空超时是显式失败：即使子进程退出码为 0，也不得按成功结算。
+            finish(-1, exitSignal, failure);
+          }, STDIO_DRAIN_TIMEOUT_MS);
+          drainTimer.unref?.();
+        });
+        child.on("close", (code, exitSignal) => finish(code ?? null, exitSignal ?? null));
+        child.on("error", (e) => { onOutput?.("stderr", String(e.message || e)); finish(-1, null, e); });
         if (signal) {
           onAbort = () => handle.kill();
           signal.addEventListener("abort", onAbort, { once: true });
@@ -295,9 +318,10 @@ export class LocalProvider {
           };
           handle = self.exec.spawn({
             argv, cmd, cwd, env, envMode, owner, onOutput,
-            onExit: ({ code, signal }) => {
-              if (timedOut) finish({ code: code ?? -1, signal, timeout: true });
-              else finish({ code: code ?? -1, signal });
+            onExit: ({ code, signal: exitSignal, error }) => {
+              const detail = error ? { error: error.message, ...(error.code === "ESTDIODRAIN" ? { stdioDrainTimeout: true } : {}) } : {};
+              if (timedOut) finish({ code: code ?? -1, signal: exitSignal, timeout: true, ...detail });
+              else finish({ code: code ?? -1, signal: exitSignal, ...detail });
             },
           });
           if (stdin != null) handle.write(stdin, true);
@@ -413,16 +437,17 @@ export class LocalProvider {
         child.stdout.on("data", (d) => { if (!closed) { const t = dec.out.write(d); if (t) onData?.(t); } });
         child.stderr.on("data", (d) => { if (!closed) { const t = dec.err.write(d); if (t) onData?.(t); } });
         child.stdin.on("error", () => {});
-        const finish = (code) => {
+        const finish = (code, error) => {
           if (closed) return;
           closed = true; handle.closed = true;
           self._ptys.delete(id);
           const tail = dec.out.end() + dec.err.end();
           if (tail) onData?.(tail);
-          onExit?.({ code: code ?? 0 });
+          // 终端结束契约：退出码未知为 null（不伪装成 0）；启动失败带 error 供上层区分 failed。
+          onExit?.({ code: code ?? null, ...(error ? { error } : {}) });
         };
         child.on("exit", (code) => finish(code));
-        child.on("error", () => finish(-1));
+        child.on("error", (error) => finish(null, error));
         if (cols !== 100 || rows !== 30) setTimeout(() => handle.resize(cols, rows), 150).unref();
         return handle;
       },

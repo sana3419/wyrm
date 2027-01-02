@@ -9,10 +9,12 @@ export async function withRepoLock(key, fn) {
   const prev = repoLocks.get(key) || Promise.resolve()
   let release
   const next = new Promise((r) => { release = r })
-  repoLocks.set(key, prev.then(() => next))
+  // 存入派生链本身，finally 才能按同一引用判断“队尾仍是自己”并删除条目。
+  const chained = prev.then(() => next)
+  repoLocks.set(key, chained)
   await prev
   try { return await fn() }
-  finally { release(); if (repoLocks.get(key) === next) repoLocks.delete(key) }
+  finally { release(); if (repoLocks.get(key) === chained) repoLocks.delete(key) }
 }
 
 const DEFAULT_SKIP = ['.git', '.wyrm', 'node_modules', 'dist', 'build', '__pycache__', '.cache', 'target', 'vendor']

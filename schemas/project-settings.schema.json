@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://wyrm.local/schemas/project-settings.schema.json",
+  "title": "Wyrm project settings (v1)",
+  "description": "Project-scoped settings read only after the project is explicitly authorized. Only these fields are applied; permissions, tools, hooks, endpoints and credentials are never project settings.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "Optional editor schema reference."
+    },
+    "version": {
+      "const": 1,
+      "default": 1,
+      "description": "Settings document version. Missing is treated as version 1; any other value is rejected."
+    },
+    "outputStyle": {
+      "type": "string",
+      "maxLength": 4096,
+      "description": "Preferred response style for sessions in this project. A session's explicit outputStyle wins."
+    },
+    "defaultThinking": {
+      "type": "string",
+      "enum": ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+      "description": "Default reasoning effort. A session's explicit thinkingLevel wins; unsupported levels are clamped to the selected model."
+    },
+    "context": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "maxInstructionChars": {
+          "type": "integer",
+          "minimum": 1024,
+          "maximum": 65536,
+          "default": 16384,
+          "description": "Maximum total Unicode characters of project and plugin instructions injected into a new run."
+        }
+      }
+    }
+  },
+  "examples": [
+    {
+      "version": 1,
+      "outputStyle": "Concise; state conclusions before evidence",
+      "defaultThinking": "high",
+      "context": { "maxInstructionChars": 16384 }
+    }
+  ]
+}

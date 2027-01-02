@@ -229,22 +229,32 @@ export class FileSettingsStorage implements SettingsStorage {
 
 		let release: (() => void) | undefined;
 		try {
-			// Only create directory and lock if file exists or we need to write
+			// Existing files are locked before reading so concurrent writers merge against
+			// the latest content. A missing file is read lock-free first; if the callback
+			// decides to write, re-check under lock in case another process created it.
 			const fileExists = existsSync(path);
 			if (fileExists) {
 				release = this.acquireLockSyncWithRetry(path);
 			}
-			const current = fileExists ? readFileSync(path, "utf-8") : undefined;
-			const next = fn(current);
+			let current = fileExists ? readFileSync(path, "utf-8") : undefined;
+			let next = fn(current);
 			if (next !== undefined) {
-				// Only create directory when we actually need to write
-				if (!existsSync(dir)) {
+				if (!fileExists) {
+					if (!existsSync(dir)) {
+						mkdirSync(dir, { recursive: true });
+					}
+					release = this.acquireLockSyncWithRetry(path);
+					const latest = existsSync(path) ? readFileSync(path, "utf-8") : undefined;
+					if (latest !== current) {
+						current = latest;
+						next = fn(current);
+					}
+				} else if (!existsSync(dir)) {
 					mkdirSync(dir, { recursive: true });
 				}
-				if (!release) {
-					release = this.acquireLockSyncWithRetry(path);
+				if (next !== undefined) {
+					writeFileSync(path, next, "utf-8");
 				}
-				writeFileSync(path, next, "utf-8");
 			}
 		} finally {
 			if (release) {
@@ -284,6 +294,7 @@ export class SettingsManager {
 	private globalSettingsLoadError: Error | null = null; // Track if global settings file had parse errors
 	private projectSettingsLoadError: Error | null = null; // Track if project settings file had parse errors
 	private writeQueue: Promise<void> = Promise.resolve();
+	private overrides: Partial<Settings> = {};
 	private errors: SettingsError[];
 	private settingsPaths: SettingsPaths;
 
@@ -305,7 +316,15 @@ export class SettingsManager {
 		this.projectSettingsLoadError = projectLoadError;
 		this.errors = [...initialErrors];
 		this.settingsPaths = settingsPaths;
-		this.settings = deepMergeSettings(this.globalSettings, this.projectSettings);
+		this.rebuildEffectiveSettings();
+	}
+
+	/** Recompute global + project + in-memory overrides after any layer changes. */
+	private rebuildEffectiveSettings(): void {
+		const merged = deepMergeSettings(this.globalSettings, this.projectSettings);
+		this.settings = Object.keys(this.overrides).length
+			? deepMergeSettings(merged, this.overrides as Settings)
+			: merged;
 	}
 
 	/** Create a SettingsManager that loads from files */
@@ -500,7 +519,7 @@ export class SettingsManager {
 		if (!trusted) {
 			this.projectSettings = {};
 			this.projectSettingsLoadError = null;
-			this.settings = deepMergeSettings(this.globalSettings, this.projectSettings);
+			this.rebuildEffectiveSettings();
 			return;
 		}
 
@@ -510,7 +529,7 @@ export class SettingsManager {
 		if (projectLoad.error) {
 			this.recordError("project", projectLoad.error);
 		}
-		this.settings = deepMergeSettings(this.globalSettings, this.projectSettings);
+		this.rebuildEffectiveSettings();
 	}
 
 	async reload(): Promise<void> {
@@ -538,12 +557,16 @@ export class SettingsManager {
 			this.recordError("project", projectLoad.error);
 		}
 
-		this.settings = deepMergeSettings(this.globalSettings, this.projectSettings);
+		this.rebuildEffectiveSettings();
 	}
 
 	/** Apply additional overrides on top of current settings */
 	applyOverrides(overrides: Partial<Settings>): void {
-		this.settings = deepMergeSettings(this.settings, overrides);
+		this.overrides = deepMergeObjects(
+			this.overrides as Record<string, unknown>,
+			overrides as Record<string, unknown>,
+		) as Partial<Settings>;
+		this.rebuildEffectiveSettings();
 	}
 
 	/** Mark a global field as modified during this session */
@@ -643,7 +666,7 @@ export class SettingsManager {
 	}
 
 	private save(): void {
-		this.settings = deepMergeSettings(this.globalSettings, this.projectSettings);
+		this.rebuildEffectiveSettings();
 
 		if (this.globalSettingsLoadError) {
 			return;
@@ -661,7 +684,7 @@ export class SettingsManager {
 	private saveProjectSettings(settings: Settings): void {
 		this.assertProjectTrustedForWrite();
 		this.projectSettings = structuredClone(settings);
-		this.settings = deepMergeSettings(this.globalSettings, this.projectSettings);
+		this.rebuildEffectiveSettings();
 
 		if (this.projectSettingsLoadError) {
 			return;

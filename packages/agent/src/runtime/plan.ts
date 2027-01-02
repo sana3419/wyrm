@@ -1,5 +1,15 @@
 import { createHash } from 'node:crypto';
 import { uid, validatePlan, check } from './core.mjs';
+
+type PlanBinding = {
+    sessionId?: string;
+    branchId?: string;
+    [key: string]: unknown;
+};
+type PlanUpdateOptions = {
+    expectedRevision?: number;
+    children?: Array<{ id: string; status: string; stepId?: string }>;
+};
 export function structuralVersion(steps, cwd) {
     return createHash('sha256')
         .update(JSON.stringify({ cwd, steps: steps.map((s) => [s.id, s.title]) }))
@@ -16,7 +26,7 @@ export function persistPlanApproval(manager, approval) {
     manager.appendCustomEntry('wyrm.plan.approval', approval);
     return approval;
 }
-export function nextPlanApproval(steps, cwd, revision, previous, request, binding = {}) {
+export function nextPlanApproval(steps, cwd, revision, previous, request, binding: PlanBinding = {}) {
     const version = structuralVersion(steps, cwd);
     const base = { revision, structuralVersion: version, cwd, request, ...binding };
     if (!steps.length)
@@ -109,7 +119,7 @@ export function normalizePlanInput(previous, input, children = []) {
     }
     return validatePlan(next);
 }
-export function applyPlanUpdate(manager, input, opts = {}) {
+export function applyPlanUpdate(manager, input, opts: PlanUpdateOptions = {}) {
     const current = readPlan(manager);
     if (opts.expectedRevision != null && opts.expectedRevision !== current.revision)
         throw new PlanConflictError(current.revision);

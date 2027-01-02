@@ -161,7 +161,18 @@ for (const [family, tag] of [
     if (typeof a.content !== 'string' || a.meta?.encoding !== 'base64' || !/^[-a-z0-9+/.]+$/.test(mime))
       return plainArtifact(a)
     const src = 'data:' + mime + ';base64,' + a.content.replace(/\s+/g, '')
-    if (tag === 'img') return '<img class="media" alt="' + esc(artifactName(a)) + '" src="' + esc(src) + '">'
+    // 位图产物：与右栏图片预览统一渲染（同一查看器/样式；点击在右栏打开，可缩放/平移/适配/1:1/多图切换）。
+    // SVG 等非位图继续走既有安全渲染路径，不进入图片查看器。
+    if (tag === 'img') {
+      if (typeof window.ImageViewer?.inlineHtml === 'function' && window.ImageViewer.isBitmapMime?.(mime)) {
+        const inline = window.ImageViewer.inlineHtml({
+          source: 'artifact', artifact: a, id: a.id, mimeType: mime, name: artifactName(a),
+          content: a.content, encoding: 'base64', size: a.size, alt: a.meta?.alt || artifactName(a),
+        })
+        if (inline) return inline
+      }
+      return '<img class="media" alt="' + esc(artifactName(a)) + '" src="' + esc(src) + '">'
+    }
     return '<' + tag + ' class="media" controls preload="metadata" src="' + esc(src) + '"></' + tag + '>'
   })
 }
@@ -415,6 +426,9 @@ async function loadChanges(box) {
     state = { cwd: s.cwd, env: envId, base, scope: 'uncommitted', commit: '', offset: 0, open: new Set() }
     changeSelections.set(owner, state)
   }
+  // 概览/预览深链指定的文件只消费一次：展开、滚动到可见并聚焦摘要。
+  const focusFile = state.focusFile || ''
+  state.focusFile = ''
   const { scope, commit, offset } = state
   const params = { id: owner, scope, commit }
   const button = (key, value, label, cls = '') => '<button type="button" class="' + cls +
@@ -505,6 +519,18 @@ async function loadChanges(box) {
       }
       if (state.open.has(file)) row.open = true
     })
+    if (focusFile) {
+      const index = items.findIndex((x) => x.path === focusFile)
+      const target = index >= 0 ? out.querySelectorAll('.change-row')[index] : null
+      if (target) requestAnimationFrame(() => {
+        if (!valid()) return
+        target.scrollIntoView({ block: 'center' })
+        const summary = target.querySelector('summary')
+        if (summary) { summary.tabIndex = -1; summary.focus({ preventScroll: true }) }
+        target.classList.add('flash')
+        setTimeout(() => target.classList.remove('flash'), 1400)
+      })
+    }
   } catch (error) {
     if (!valid()) return
     // Non-Git directories and missing history are normal empty states, not errors.

@@ -97,6 +97,10 @@ function sidebarTree(list) {
 function renderSidebar() {
   const oldList = $('#sidebar .projectList')
   const scroll = oldList?.scrollTop || 0
+  // 重建侧栏 DOM 时保留键盘焦点（按 data-a + data-v 定位），避免点击/回车后焦点掉回 body。
+  const activeEl = document.activeElement
+  const focusKey = activeEl && $('#sidebar').contains(activeEl) && activeEl.dataset?.a
+    ? activeEl.dataset.a + '|' + (activeEl.dataset.v || '') : null
   const all = sidebarSessions()
   const tree = sidebarTree(all.filter((s) => !s.archivedAt))
   const active = tree.roots
@@ -107,11 +111,11 @@ function renderSidebar() {
   const workspaceList = active.filter((s) => !s.pinnedAt && !(data.sections || []).some((sec) => sec.id === s.sectionId && !sec.hidden))
   const groups = sidebarGroups(workspaceList)
   const sectionHeader = (title, action, value, count) =>
-    '<div class="row sectionLabel"><span class="grow">' + esc(title) + (count != null ? ' <small>' + count + '</small>' : '') + '</span>' +
+    '<div class="row sectionLabel"><span class="grow ellipsis" title="' + esc(title) + '">' + esc(title) + (count != null ? ' <small>' + count + '</small>' : '') + '</span>' +
     (action ? ib(action, 'ellipsis', title + '菜单', value, 'tiny') : '') + '</div>'
   const html =
-    '<div class="brand">' + brand + ib('left', 'panel-left', '收起导航') + '</div>' +
-    btn('new', icon('square-pen') + '新建会话<span class="key">' + (/Mac/.test(navigator.platform) ? '⌘ K' : 'Ctrl K') + '</span>', 'primary new') +
+    '<div class="brand">' + brand + ib('left', 'panel-left', '收起导航' + (typeof shortcutHint === 'function' ? ' (' + shortcutHint('B') + ')' : '')) + '</div>' +
+    btn('new', icon('square-pen') + '新建会话<span class="key">' + (typeof shortcutHint === 'function' ? shortcutHint('K') : (/Mac/.test(navigator.platform) ? '⌘K' : 'Ctrl+K')) + '</span>', 'new') +
     '<div class="navlist">' +
       nav('search', 'search', '搜索会话', '', mode === 'search') +
       nav('skills', 'blocks', '技能', '', mode === 'skills') +
@@ -132,13 +136,13 @@ function renderSidebar() {
         const foldedKey = key || name
         return '<div class="workspace-group">' +
           '<div class="row sectionLabel">' +
-            btn('fold', icon(folded.has(foldedKey) ? 'chevron-right' : 'chevron-down') + (key ? icon('folder-closed') : '') + '<span class="grow ellipsis">' + esc(name) + '</span>' + envBadge(envId), 'workspace-label', foldedKey) +
+            btn('fold', icon(folded.has(foldedKey) ? 'chevron-right' : 'chevron-down') + (key ? icon('folder-closed') : '') + '<span class="grow ellipsis">' + esc(name) + '</span>' + envBadge(envId), 'workspace-label', foldedKey, envId && envId !== 'local' ? name + ' · ' + envName(envId) : name) +
             (key ? ib('workspacemenu', 'ellipsis', '工作区菜单', key, 'tiny') : '') +
           '</div>' +
           (folded.has(foldedKey) ? '' : list.map(tree.row).join('')) +
           '</div>'
       }).join('') +
-      (archived.length ? '<div class="row sectionLabel archivedToggle">' + btn('archived', icon('archive') + (showArchived ? '隐藏归档' : '已归档 ' + archived.length), 'nav') + '</div>' + (showArchived ? sessionGroup('已归档', archivedTree.roots, archivedTree.row) : '') : '') +
+      (archived.length ? '<div class="row sectionLabel archivedToggle">' + btn('archived', icon('archive') + (showArchived ? '隐藏归档' : '已归档 ' + archived.length), 'nav', '', showArchived ? '隐藏已归档会话' : '显示已归档会话（' + archived.length + '）') + '</div>' + (showArchived ? sessionGroup('已归档', archivedTree.roots, archivedTree.row) : '') : '') +
     '</div><div class="bottom">' +
       nav('settings', 'settings-2', '设置') +
       (!online ? '<div class="status offline">连接已断开，正在重连…</div>' : '') + '</div>'
@@ -147,6 +151,12 @@ function renderSidebar() {
   $('#sidebar').innerHTML = html
   localIcons($('#sidebar'))
   $('.projectList').scrollTop = scroll
+  if (focusKey) {
+    const cut = focusKey.indexOf('|')
+    const a = focusKey.slice(0, cut), v = focusKey.slice(cut + 1)
+    const target = [...$('#sidebar').querySelectorAll('[data-a]')].find((el) => el.dataset.a === a && (el.dataset.v || '') === v)
+    target?.focus({ preventScroll: true })
+  }
   const pinnedGroup = pinned.length ? document.querySelector('.sessionGroup') : null
   if (pinnedGroup) {
     pinnedGroup.addEventListener('dragover', (e) => e.preventDefault())

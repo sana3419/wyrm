@@ -187,7 +187,13 @@ async function main() {
 
     const restartHome = fs.mkdtempSync(path.join(os.tmpdir(), 'wyrm-task-restart-'))
     const childFile = fileURLToPath(import.meta.url)
-    const child = () => spawn(process.execPath, [childFile, '--restore-child', restartHome, baseUrl], { env: process.env, stdio: 'ignore' })
+    // 子进程 stderr 仅用于失败诊断（不改变断言）；stdio 忽略会丢失重启失败原因。
+    let restartChildErr = ''
+    const child = () => {
+      const proc = spawn(process.execPath, [childFile, '--restore-child', restartHome, baseUrl], { env: process.env, stdio: ['ignore', 'ignore', 'pipe'] })
+      proc.stderr.on('data', (chunk) => { restartChildErr += chunk })
+      return proc
+    }
     const waitFor = async (predicate, timeout = 5000) => {
       const start = Date.now()
       while (!predicate()) { if (Date.now() - start > timeout) throw new Error('waitFor timeout'); await new Promise((resolve) => setTimeout(resolve, 20)) }
@@ -200,11 +206,76 @@ async function main() {
     const second = child()
     const secondCode = await new Promise((resolve) => { second.on('exit', resolve); setTimeout(() => { second.kill('SIGKILL'); resolve(-1) }, 5000).unref() })
     const recovered = tasks.listTasks(restartHome)[0]
-    ok('真实进程重启恢复并完成', secondCode === 0 && recovered.status === 'completed' && recovered.recoveryCount >= 1)
+    const restartOk = secondCode === 0 && recovered.status === 'completed' && recovered.recoveryCount >= 1
+    assert.ok(restartOk, `真实进程重启恢复并完成 (code=${secondCode}, status=${recovered?.status}, recoveryCount=${recovered?.recoveryCount}, stderr=${restartChildErr.slice(-300)})`)
+    pass++; console.log('  ✓ 真实进程重启恢复并完成')
     const restartDownloads = downloads.length
     const third = child()
     const thirdCode = await new Promise((resolve) => { third.on('exit', resolve); setTimeout(() => { third.kill('SIGKILL'); resolve(-1) }, 3000).unref() })
     ok('再次重启不重复下载产物', thirdCode === 0 && downloads.length === restartDownloads)
+
+    // —— 锁边界确定性用例（不依赖碰概率）：新鲜死锁可恢复、陈旧/EPERM 活锁受保护、损坏锁宽限、竞争恢复者互斥、旧持有者释放不误删新锁 ——
+    const lockHome = fs.mkdtempSync(path.join(os.tmpdir(), 'wyrm-task-lock-'))
+    const lockFile = path.join(lockHome, 'tasks.json.lock')
+    const oldTime = new Date(Date.now() - 60000)
+    const waitFile = async (file, timeout = 5000) => { const start = Date.now(); while (!fs.existsSync(file)) { if (Date.now() - start > timeout) throw new Error('waitFile timeout ' + file); await new Promise((r) => setTimeout(r, 10)) } }
+    fs.writeFileSync(lockFile, '999999-deadbeef', { mode: 0o600 }) // 新鲜（mtime=now）+ 已退出 pid
+    const deadStart = Date.now()
+    const recoveredDead = tasks.recoverTasks(lockHome)
+    ok('新鲜死锁（持有进程已不存在）立即回收', recoveredDead === 0 && Date.now() - deadStart < 500 && !fs.existsSync(lockFile))
+    // 存活进程（mtime 已超 10 秒）绝不被强拆
+    const holder = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' })
+    await new Promise((resolve) => holder.once('spawn', resolve))
+    fs.writeFileSync(lockFile, String(holder.pid), { mode: 0o600 })
+    fs.utimesSync(lockFile, oldTime, oldTime)
+    let lockErr = null
+    try { tasks.withLock(lockHome, () => {}) } catch (e) { lockErr = e }
+    ok('存活 PID（mtime 超 10s）受保护不被强拆', lockErr?.code === 'ELOCKED' && fs.readFileSync(lockFile, 'utf8') === String(holder.pid))
+    holder.kill('SIGKILL')
+    await new Promise((resolve) => holder.once('exit', resolve))
+    // EPERM：pid 1（他人进程，process.kill(1,0) 返回 EPERM）同样视为存活
+    fs.writeFileSync(lockFile, '1', { mode: 0o600 })
+    fs.utimesSync(lockFile, oldTime, oldTime)
+    lockErr = null
+    try { tasks.withLock(lockHome, () => {}) } catch (e) { lockErr = e }
+    ok('EPERM 存活 PID（mtime 超 10s）受保护不被强拆', lockErr?.code === 'ELOCKED' && fs.existsSync(lockFile))
+    // 空/损坏锁：超 1 秒宽限后回收；新鲜空锁不立即抢
+    fs.writeFileSync(lockFile, 'not-a-pid', { mode: 0o600 })
+    fs.utimesSync(lockFile, oldTime, oldTime)
+    let ran = false
+    tasks.withLock(lockHome, () => { ran = true })
+    ok('空/损坏锁超宽限后回收', ran && !fs.existsSync(lockFile))
+    fs.writeFileSync(lockFile, '', { mode: 0o600 })
+    const emptyStart = Date.now()
+    tasks.withLock(lockHome, () => { ran = true })
+    const emptyMs = Date.now() - emptyStart
+    ok('新鲜空锁按宽限回收（不误抢）', ran && emptyMs >= 700 && emptyMs < 3000 && !fs.existsSync(lockFile))
+    // 两个竞争恢复者：同时遇到死锁，只能一个持有临界区，最终都成功且互斥
+    fs.writeFileSync(lockFile, '999999-cafebabe', { mode: 0o600 })
+    const orderLog = path.join(lockHome, 'order.log')
+    const lockerSrc = "import { register } from 'node:module'; register('./test/hooks.mjs', import.meta.url); import fs from 'node:fs'; const tasks = await import('./packages/coding-agent/src/core/flow/tasks.mjs'); const [home, log] = process.argv.slice(1); tasks.withLock(home, () => { fs.appendFileSync(log, 'start\\n'); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60); fs.appendFileSync(log, 'end\\n') })"
+    const racers = [0, 1].map(() => spawn(process.execPath, ['--input-type=module', '-e', lockerSrc, lockHome, orderLog], { cwd: ROOT, stdio: 'ignore' }))
+    const racerCodes = await Promise.all(racers.map((proc) => new Promise((resolve) => { const timer = setTimeout(() => { proc.kill('SIGKILL'); resolve(-1) }, 8000); proc.on('exit', (code) => { clearTimeout(timer); resolve(code) }) })))
+    const order = fs.existsSync(orderLog) ? fs.readFileSync(orderLog, 'utf8').trim().split('\n') : []
+    ok('两个竞争恢复者互斥且都成功', racerCodes.every((c) => c === 0) && order.join(',') === 'start,end,start,end' && !fs.existsSync(lockFile))
+    // 旧持有者释放不误删新锁：A 持锁（令牌 A）期间锁被回收并由主进程重新获取（令牌 M）；
+    // A 结束时只删自己的令牌，不得删掉 M 的锁。
+    const readyFile = path.join(lockHome, 'holder.ready')
+    const holderSrc = "import { register } from 'node:module'; register('./test/hooks.mjs', import.meta.url); import fs from 'node:fs'; const tasks = await import('./packages/coding-agent/src/core/flow/tasks.mjs'); const [home, ready] = process.argv.slice(1); tasks.withLock(home, () => { fs.writeFileSync(ready, '1'); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1200) })"
+    const slowHolder = spawn(process.execPath, ['--input-type=module', '-e', holderSrc, lockHome, readyFile], { cwd: ROOT, stdio: 'ignore' })
+    await waitFile(readyFile)
+    // 事件循环在临界区内被同步阻塞，不能用 exit 事件判定子进程结束；用 pid 存活探测。
+    const holderAlive = () => { try { process.kill(slowHolder.pid, 0); return true } catch (e) { return e.code === 'EPERM' } }
+    fs.writeFileSync(lockFile, '999999-00000000', { mode: 0o600 }) // 模拟旧锁被回收（新持有者尚未写入）
+    let tokenDuring = null
+    tasks.withLock(lockHome, () => {
+      const deadline = Date.now() + 4000
+      while (holderAlive() && Date.now() < deadline) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10)
+      tokenDuring = fs.existsSync(lockFile) ? fs.readFileSync(lockFile, 'utf8').trim() : null
+    })
+    const afterHolderExit = fs.existsSync(lockFile) ? fs.readFileSync(lockFile, 'utf8').trim() : null
+    const slowHolderCode = await new Promise((resolve) => (slowHolder.exitCode !== null ? resolve(slowHolder.exitCode) : slowHolder.once('exit', resolve)))
+    ok('旧持有者释放不误删新锁', slowHolderCode === 0 && tokenDuring && tokenDuring.startsWith(process.pid + '-') && tokenDuring !== '999999-00000000' && afterHolderExit === null)
 
     const httpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'wyrm-task-http-'))
     process.env.WYRM_HOME = httpHome
@@ -233,7 +304,7 @@ async function main() {
   } finally {
     server.closeAllConnections?.()
     await new Promise((resolve) => server.close(resolve))
-    for (const dir of [home, ...fs.readdirSync(os.tmpdir()).filter((name) => name.startsWith('wyrm-task-restart-') || name.startsWith('wyrm-task-http-')).map((name) => path.join(os.tmpdir(), name))]) fs.rmSync(dir, { recursive: true, force: true })
+    for (const dir of [home, ...fs.readdirSync(os.tmpdir()).filter((name) => name.startsWith('wyrm-task-restart-') || name.startsWith('wyrm-task-http-') || name.startsWith('wyrm-task-lock-')).map((name) => path.join(os.tmpdir(), name))]) fs.rmSync(dir, { recursive: true, force: true })
   }
   process.exit(0)
 }

@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "kind": "instructions",
+  "id": "instructions-demo",
+  "name": "项目规则示例（声明式指令包）",
+  "version": 1,
+  "description": "纯声明式指令包示例：启用后把 rules.md 作为项目指令提供给模型；不包含任何入口、脚本或运行时。启用范围为用户级，安装默认关闭。",
+  "instructions": ["rules.md"]
+}

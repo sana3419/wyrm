@@ -156,54 +156,63 @@ function findFreePort() {
   })
 }
 
-function startServer() {
-  return new Promise(async (resolve, reject) => {
-    try {
-      serverPort = await findFreePort()
-      const root = app.getAppPath()
-      const env = {
-        ...process.env,
-        ELECTRON_RUN_AS_NODE: '1',
-        PORT: String(serverPort),
-        WYRM_HOME: home,
-        WYRM_DESKTOP: '1',
-        WYRM_BACKEND_BUNDLE: app.isPackaged ? '1' : '0',
-        WYRM_STARTUP_LOG: '1',
+async function startServer() {
+  const port = await findFreePort()
+  if (isQuitting) return
+  const root = app.getAppPath()
+  const env = {
+    ...process.env,
+    ELECTRON_RUN_AS_NODE: '1',
+    PORT: String(port),
+    WYRM_HOME: home,
+    WYRM_DESKTOP: '1',
+    WYRM_BACKEND_BUNDLE: app.isPackaged ? '1' : '0',
+    WYRM_STARTUP_LOG: '1',
+  }
+  const child = spawn(process.execPath, [path.join(root, 'server.mjs')], {
+    cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
+  })
+  serverProcess = child
+  log('sidecar spawned pid=' + child.pid)
+  return new Promise((resolve, reject) => {
+    let phase = 'starting'
+    let pendingLine = ''
+    const readyLine = new RegExp(`^Wyrm\\s+http://127[.]0[.]0[.]1:${port}$`)
+    const timeout = setTimeout(() => fail(new Error('Wyrm 服务启动超时')), 60000)
+    function fail(error) {
+      if (phase === 'ended') return
+      const starting = phase === 'starting'
+      phase = 'ended'
+      clearTimeout(timeout)
+      log('sidecar stopped: ' + updateMessage(error))
+      if (starting) return reject(error)
+      serverPort = null
+      if (!isQuitting) {
+        const { dialog } = require('electron')
+        dialog.showErrorBox('Wyrm 后台服务中断', updateMessage(error) + '\n请重新启动 Wyrm。')
+        app.quit()
       }
-      serverProcess = spawn(process.execPath, [path.join(root, 'server.mjs')], {
-        cwd: root,
-        env,
-        stdio: ['ignore', 'pipe', 'pipe'],
-        windowsHide: true,
-      })
-      const started = Date.now()
-      log('sidecar spawned pid=' + serverProcess.pid)
-      const timeout = setTimeout(() => reject(new Error('Wyrm 服务启动超时')), 60000)
-      serverProcess.stdout.on('data', (chunk) => {
-        serverOutput = (serverOutput + chunk.toString()).slice(-65536)
-        if (/Wyrm\s+http:\/\/127\.0\.0\.1:\d+/.test(serverOutput)) {
-          clearTimeout(timeout)
-          log('sidecar reported ready')
-          resolve(serverPort)
-        }
-      })
-      serverProcess.stderr.on('data', (chunk) => {
-        serverOutput = (serverOutput + chunk.toString()).slice(-65536)
-        if (app.isPackaged) console.error(chunk.toString())
-      })
-      serverProcess.once('error', (error) => {
-        clearTimeout(timeout)
-        log('sidecar error: ' + updateMessage(error))
-        reject(error)
-      })
-      serverProcess.once('exit', (code, signal) => {
-        clearTimeout(timeout)
-        log('sidecar exited: ' + (signal || code))
-        if (Date.now() - started < 30000) reject(new Error('Wyrm 服务提前退出：' + (signal || code)))
-      })
-    } catch (error) {
-      reject(error)
     }
+    child.stdout.on('data', (chunk) => {
+      serverOutput = (serverOutput + chunk).slice(-65536)
+      if (phase !== 'starting') return
+      // A chunk can split a port number. Only accept our complete ready line.
+      const lines = (pendingLine + chunk).split(/\r?\n/)
+      pendingLine = lines.pop().slice(-65536)
+      if (!lines.some(line => readyLine.test(line.trim()))) return
+      clearTimeout(timeout)
+      phase = 'ready'
+      resolve(port)
+    })
+    child.stderr.on('data', (chunk) => {
+      serverOutput = (serverOutput + chunk).slice(-65536)
+      if (app.isPackaged) console.error(chunk.toString())
+    })
+    child.once('error', fail)
+    child.once('exit', (code, signal) => {
+      serverProcess = null
+      fail(new Error('Wyrm 服务退出：' + (signal || code)))
+    })
   })
 }
 
@@ -362,10 +371,12 @@ if (!app.requestSingleInstanceLock()) {
       // 先显示启动窗口，再等待后台 sidecar；Windows 冷启动约 20–30 秒，避免看起来无响应。
       createWindow()
       log('starting sidecar')
-      await startServer()
+      serverPort = await startServer()
+      if (isQuitting || !serverProcess) return
       log('sidecar ready on ' + serverPort)
       loadApp()
     } catch (error) {
+      if (isQuitting) return
       const { dialog } = require('electron')
       log('startup failed: ' + updateMessage(error))
       dialog.showErrorBox('Wyrm 启动失败', updateMessage(error) + '\n\n' + serverOutput.slice(-4000))

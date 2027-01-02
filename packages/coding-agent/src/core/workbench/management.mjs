@@ -261,6 +261,20 @@ export const MANAGEMENT_DENIED = new Set([
   'allow', 'approve_plan', 'reject_plan',
   'stop', 'cancel_queued', 'steer', 'compact', 'context_policy', 'rewind_preview', 'rewind',
   'pending_attachments',
+  // UI 专用：派生工作流由界面入口触发，不开放给 Agent（避免自动扩大 Agent 能力）。
+  'flow_derive',
+  // UI 专用：受控位图读取（工作区相对路径/工具结果图片块/会话所属资源），不开放给 Agent。
+  'session_image',
+  // UI 专用：按 runId 精确停止 Flow 运行（画布停止按钮），不开放给 Agent（避免扩大运行控制能力）。
+  'flow_cancel',
+  // UI 专用：项目规则/有效配置的查看与授权（信任只能由用户显式确认，Agent 不得读取或自授）、插件只读预检。
+  'project_policy_get', 'project_policy_set', 'plugin_preview',
+  // UI 专用：项目记忆（用户数据区人工条目）的查看/写入/启停/删除，仅用户显式操作，不开放给 Agent。
+  'project_memory_list', 'project_memory_save', 'project_memory_set_enabled', 'project_memory_delete',
+  // UI 专用：命名检查点（列表/创建/改名/删除/只读预览/文件恢复），恢复由用户确认且绝不覆盖外部修改。
+  'checkpoint_list', 'checkpoint_create', 'checkpoint_rename', 'checkpoint_delete', 'checkpoint_preview', 'checkpoint_restore',
+  // UI 专用：手机远程分享（显式单会话、仅回环、桌面确认手机消息、配对码/令牌仅内存），不开放给 Agent。
+  'remote_status', 'remote_start', 'remote_stop', 'remote_decide',
 ])
 const APPROVAL_TOKEN_ACTIONS = new Set(['plugin_install', 'runtime_prepare', 'runtime_install', 'runtime_cleanup', 'runtime_scripts'])
 

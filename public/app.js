@@ -56,6 +56,9 @@ const rich = (t) => {
   richCache.set(key, html)
   return html
 }
+// 助手 Markdown 的受控图片占位（A · output-ui.js）；净化配置仍与 rich() 一致，占位在净化后注入。
+const assistantRich = (text) =>
+  typeof window.OutputUI?.markdownHtml === 'function' ? window.OutputUI.markdownHtml(text) : rich(text)
 const label = {
   pending: '等待',
   in_progress: '执行中',
@@ -340,7 +343,457 @@ function syncProviderDraftAfterExternalChange(pid, mid = null, { authoritative =
   } else if (settingsEditingProvider === null && !envEditing) renderSettingsPanel()
 }
 function draw() {
+  // 产物标题在窄列只显示省略号：补 title 便于悬停看全名（不改变布局）。
+  for (const el of document.querySelectorAll('#feed .art > summary > .grow:not([title])')) el.title = el.textContent.trim()
   localIcons(document)
+}
+// ── Unified pane layout (A) ────────────────────────────────────────────────
+// Left/right split panes: widths + collapsed state persist in localStorage.
+// Right-pane maximize keeps the existing terminal/preview mechanism
+// (terminalMax + #layout.terminal-max + applyTerminalMax in inspector-ui.js).
+const PANE_LAYOUT_KEY = 'wyrmPaneLayout'
+const PANE_LIMITS = { nav: { min: 196, max: 440, ratio: 0.36 }, inspect: { min: 280, max: 760, ratio: 0.5 } }
+const PANE_CENTER_MIN = 360
+let panePrefs = { nav: null, inspect: null }
+const isMacPlatform = () => /Mac|iPhone|iPad|iPod/.test(navigator.platform || navigator.userAgent || '')
+const shortcutHint = (key, shift = false) =>
+  (isMacPlatform() ? '⌘' + (shift ? '⇧' : '') : 'Ctrl+' + (shift ? 'Shift+' : '')) + key
+const paneEl = (side) => (side === 'nav' ? $('#sidebar') : $('#inspector'))
+const paneZoom = () => {
+  const z = parseFloat(getComputedStyle(layout).zoom)
+  return Number.isFinite(z) && z > 0 ? z : 1
+}
+function paneVisibleWidth(side) {
+  const el = paneEl(side)
+  if (!el || el.getBoundingClientRect().width < 1) return 0
+  return Math.round(el.getBoundingClientRect().width / paneZoom())
+}
+function paneBounds(side) {
+  const lim = PANE_LIMITS[side]
+  const total = layout.clientWidth || Math.round(innerWidth / paneZoom())
+  const other = paneVisibleWidth(side === 'nav' ? 'inspect' : 'nav')
+  // 右栏最大化沿用 terminal-max「保留会话可见」语义：中栏可更窄，但左右之和不得溢出。
+  const maximized = layout.classList.contains('terminal-max')
+  const room = total - other - (maximized ? 240 : PANE_CENTER_MIN)
+  const max = Math.max(lim.min, Math.min(lim.max, Math.round(total * lim.ratio), room))
+  return { min: lim.min, max }
+}
+function clampPane(side, px) {
+  const b = paneBounds(side)
+  return Math.max(b.min, Math.min(b.max, Math.round(Number(px) || 0)))
+}
+function applyPaneWidths() {
+  for (const [side, prop] of [['nav', '--nav-width'], ['inspect', '--inspect-width']]) {
+    const pref = panePrefs[side]
+    if (Number.isFinite(pref)) layout.style.setProperty(prop, clampPane(side, pref) + 'px')
+    else layout.style.removeProperty(prop)
+  }
+}
+function savePanePrefs() {
+  try {
+    localStorage[PANE_LAYOUT_KEY] = JSON.stringify({
+      nav: Number.isFinite(panePrefs.nav) ? panePrefs.nav : null,
+      inspect: Number.isFinite(panePrefs.inspect) ? panePrefs.inspect : null,
+      leftOff: layout.classList.contains('leftOff'),
+      rightOff: layout.classList.contains('rightOff'),
+    })
+  } catch {}
+}
+function setPaneWidth(side, px, { persist = true } = {}) {
+  panePrefs[side] = clampPane(side, px)
+  applyPaneWidths()
+  if (persist) savePanePrefs()
+}
+function resetPaneWidth(side) {
+  panePrefs[side] = null
+  applyPaneWidths()
+  savePanePrefs()
+  toast((side === 'nav' ? '导航栏' : '检查器') + '宽度已恢复默认')
+}
+function revealRightPane() {
+  layout.classList.remove('rightOff')
+  if (innerWidth <= 920) layout.classList.add('showRight')
+  savePanePrefs()
+}
+function paneBtn(a, glyph, title, v, cl, pressed) {
+  window.UIActionRegistry?.register(a, { source: 'helper', title })
+  return '<button type="button" class="btn icon-btn icon ' + cl + '" data-a="' + a + '" data-v="' + esc(v) +
+    '" title="' + esc(title) + '" aria-label="' + esc(title) + '" aria-pressed="' + (pressed ? 'true' : 'false') + '">' + icon(glyph) + '</button>'
+}
+function paneTextBtn(a, glyph, label, v, cl, title, pressed) {
+  window.UIActionRegistry?.register(a, { source: 'helper', title })
+  return '<button type="button" class="btn ' + cl + '" data-a="' + a + '" data-v="' + esc(v) +
+    '" title="' + esc(title) + '" aria-label="' + esc(title) + '" aria-pressed="' + (pressed ? 'true' : 'false') + '">' +
+    icon(glyph) + '<span>' + esc(label) + '</span></button>'
+}
+function draftRightOpen() {
+  return innerWidth <= 920
+    ? layout.classList.contains('showRight')
+    : layout.classList.contains('draftInspector') && !layout.classList.contains('rightOff')
+}
+function paneCollapsedForChrome(side) {
+  const left = side === 'left'
+  // 窄屏用抽屉（showLeft/showRight）表达开合，桌面用 leftOff/rightOff。
+  if (innerWidth <= 920) return !layout.classList.contains(left ? 'showLeft' : 'showRight')
+  return layout.classList.contains(left ? 'leftOff' : 'rightOff')
+}
+function paneToggleTitle(side) {
+  const left = side === 'left'
+  const off = paneCollapsedForChrome(side)
+  return (off ? '显示' : '收起') + (left ? '导航' : '检查器') + ' (' + shortcutHint('B', !left) + ')'
+}
+function paneToggleButton(side, cl = '') {
+  const left = side === 'left'
+  return paneBtn(left ? 'left' : 'right', 'panel-' + side, paneToggleTitle(side), '',
+    ('pane-toggle-btn ' + cl).trim(), !paneCollapsedForChrome(side))
+}
+function syncPaneChrome() {
+  for (const el of document.querySelectorAll('#top [data-a="left"], #top [data-a="right"]')) {
+    const side = el.dataset.a
+    const isDraft = el.classList.contains('draft-right')
+    const title = isDraft ? (draftRightOpen() ? '收起权限面板' : '打开右栏切换权限模式') : paneToggleTitle(side)
+    const open = isDraft ? draftRightOpen() : !paneCollapsedForChrome(side)
+    el.title = title
+    el.setAttribute('aria-label', title)
+    el.setAttribute('aria-pressed', String(open))
+    if (isDraft) {
+      el.classList.toggle('active', open)
+      const text = el.querySelector('span')
+      if (text) text.textContent = open ? '收起' : '权限'
+    }
+  }
+  const brand = document.querySelector('#sidebar .brand [data-a="left"]')
+  if (brand) {
+    const title = '收起导航 (' + shortcutHint('B') + ')'
+    brand.title = title
+    brand.setAttribute('aria-label', title)
+  }
+  for (const [sel, hidden] of [
+    ['#splitLeft', layout.classList.contains('leftOff')],
+    ['#splitRight', layout.classList.contains('rightOff') || layout.classList.contains('terminal-max')],
+  ]) {
+    const el = $(sel)
+    if (el) el.tabIndex = hidden ? -1 : 0
+  }
+}
+function togglePane(side) {
+  closeMenu()
+  const left = side === 'left'
+  if (side === 'right' && terminalMax) { terminalMax = false; applyTerminalMax() }
+  if (innerWidth <= 920) {
+    const cls = left ? 'showLeft' : 'showRight'
+    const open = layout.classList.contains(cls)
+    layout.classList.remove('showLeft', 'showRight')
+    layout.classList.toggle(cls, !open)
+  } else if (!left && draft && mode === 'chat') {
+    const open = layout.classList.contains('draftInspector') && !layout.classList.contains('rightOff')
+    layout.classList.toggle('draftInspector', !open)
+    if (!open) layout.classList.remove('rightOff')
+    savePanePrefs()
+  } else {
+    layout.classList.toggle(left ? 'leftOff' : 'rightOff')
+    savePanePrefs()
+    applyPaneWidths()
+  }
+  render()
+}
+function bindPaneSplitter(el, side) {
+  if (!el) return
+  let drag = null
+  const width = () => paneVisibleWidth(side) || clampPane(side, side === 'nav' ? 240 : 380)
+  el.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0 || innerWidth <= 920) return
+    e.preventDefault()
+    drag = { id: e.pointerId, x: e.clientX, start: width() }
+    try { el.setPointerCapture(e.pointerId) } catch {}
+    el.classList.add('dragging')
+    document.body.classList.add('pane-resizing')
+  })
+  el.addEventListener('pointermove', (e) => {
+    if (!drag || e.pointerId !== drag.id) return
+    const dx = (e.clientX - drag.x) / paneZoom()
+    setPaneWidth(side, drag.start + (side === 'nav' ? dx : -dx), { persist: false })
+  })
+  const finish = (e) => {
+    if (!drag || (e && e.pointerId !== drag.id)) return
+    drag = null
+    el.classList.remove('dragging')
+    document.body.classList.remove('pane-resizing')
+    savePanePrefs()
+  }
+  el.addEventListener('pointerup', finish)
+  el.addEventListener('pointercancel', finish)
+  el.addEventListener('lostpointercapture', finish)
+  el.addEventListener('dblclick', () => resetPaneWidth(side))
+  el.addEventListener('keydown', (e) => {
+    if (innerWidth <= 920 || e.isComposing) return
+    const step = e.shiftKey ? 32 : 8
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+      e.preventDefault()
+      const dir = e.key === 'ArrowRight' ? 1 : -1
+      setPaneWidth(side, width() + (side === 'nav' ? dir : -dir) * step)
+    } else if (e.key === 'Home') {
+      e.preventDefault()
+      setPaneWidth(side, paneBounds(side).min)
+    } else if (e.key === 'End') {
+      e.preventDefault()
+      setPaneWidth(side, paneBounds(side).max)
+    } else if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault()
+      resetPaneWidth(side)
+    }
+  })
+}
+// ── 统一视觉缩放（A 公共方案，FV01）────────────────────────────────────────
+// 缩放层（#layout 与 body 顶层浮层）共用 :root 的 --ui-scale；本模块维护有效宽度断点属性
+// （data-ui-le* / data-ui-leh*），并给 JS 定位/拖拽提供 window.wyrmUiScale()：
+// 视口像素 ÷ scale = 缩放层本地像素（缩放层内 style.left/top、拖拽位移都用本地像素）。
+const UI_BREAKS = [
+  ['le1120', 1120, 'w'], ['le980', 980, 'w'], ['le860', 860, 'w'], ['le760', 760, 'w'],
+  ['le680', 680, 'w'], ['le650', 650, 'w'], ['le560', 560, 'w'], ['le540', 540, 'w'],
+  ['leh720', 720, 'h'], ['leh530', 530, 'h'],
+]
+function uiScale() {
+  const v = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--ui-scale'))
+  return Number.isFinite(v) && v > 0 ? v : 1
+}
+window.wyrmUiScale = uiScale
+function updateUiMetrics() {
+  const z = uiScale()
+  const ew = innerWidth / z, eh = innerHeight / z
+  const root = document.documentElement
+  root.setAttribute('data-ui-eff-w', String(Math.round(ew)))
+  root.setAttribute('data-ui-eff-h', String(Math.round(eh)))
+  root.toggleAttribute('data-ui-scaled', Math.abs(z - 1) > 0.001)
+  for (const [name, limit, axis] of UI_BREAKS) root.toggleAttribute('data-ui-' + name, (axis === 'w' ? ew : eh) <= limit)
+}
+function initPaneLayout() {
+  try {
+    const saved = JSON.parse(localStorage[PANE_LAYOUT_KEY] || '{}')
+    if (saved && typeof saved === 'object') {
+      if (Number.isFinite(saved.nav)) panePrefs.nav = saved.nav
+      if (Number.isFinite(saved.inspect)) panePrefs.inspect = saved.inspect
+      if (saved.leftOff === true) layout.classList.add('leftOff')
+      if (saved.rightOff === true) layout.classList.add('rightOff')
+    }
+  } catch {}
+  updateUiMetrics()
+  applyPaneWidths()
+  bindPaneSplitter($('#splitLeft'), 'nav')
+  bindPaneSplitter($('#splitRight'), 'inspect')
+  window.addEventListener('resize', () => { updateUiMetrics(); applyPaneWidths() })
+  // 任何模块改动 #layout 类（最大化、收起、草稿/浏览切换）后同步按钮并重新夹紧宽度。
+  new MutationObserver(() => { applyPaneWidths(); syncPaneChrome() }).observe(layout, { attributes: true, attributeFilter: ['class'] })
+  // 外观设置改变 --ui-scale（applyAppearance 写/删 :root 内联 style）后刷新有效断点并重新夹紧宽度。
+  new MutationObserver(() => { updateUiMetrics(); applyPaneWidths() }).observe(document.documentElement, { attributes: true, attributeFilter: ['style'] })
+  syncPaneChrome()
+}
+// ── Per-session view memory (A): switching must not lose reading/input state ─
+const feedMemory = new Map() // sessionId → { scrollTop, near, open }
+let feedRestore = null
+const caretMemory = new Map() // sessionId → { value, start, end }
+let historyReqSeq = 0 // Flow 运行历史/产物来源请求序号：切会话或新请求后旧响应作废
+function captureFeedView() {
+  if (!s || !feed || feed.hidden || !id || id === 'draft') return
+  const open = [...feed.querySelectorAll('details[open][data-detail]')].map((x) => x.dataset.detail)
+  const near = feed.scrollHeight - feed.clientHeight - feed.scrollTop < 55
+  feedMemory.delete(id)
+  feedMemory.set(id, { scrollTop: feed.scrollTop, near, open })
+  while (feedMemory.size > 100) {
+    const first = feedMemory.keys().next().value
+    if (first === id) break
+    feedMemory.delete(first)
+  }
+}
+function captureCaret() {
+  if (!id || id === 'draft') return
+  caretMemory.delete(id)
+  caretMemory.set(id, { value: input.value, start: input.selectionStart, end: input.selectionEnd })
+  while (caretMemory.size > 100) {
+    const first = caretMemory.keys().next().value
+    if (first === id) break
+    caretMemory.delete(first)
+  }
+}
+function restoreCaret() {
+  const saved = caretMemory.get(id)
+  if (!saved || saved.value !== input.value) return
+  try { input.setSelectionRange(saved.start, saved.end) } catch {}
+}
+function fitInput() {
+  input.style.height = 'auto'
+  if (input.value) input.style.height = input.scrollHeight + 'px'
+  else input.style.height = ''
+}
+function topFocusKey() {
+  const el = document.activeElement
+  if (!el || !el.closest || !el.closest('#top') || !el.dataset?.a) return null
+  return el.dataset.a + '|' + (el.dataset.v || '')
+}
+function restoreTopFocus(key) {
+  if (!key) return
+  const cut = key.indexOf('|')
+  const a = key.slice(0, cut), v = key.slice(cut + 1)
+  const target = [...document.querySelectorAll('#top [data-a]')].find((el) => el.dataset.a === a && (el.dataset.v || '') === v)
+  target?.focus({ preventScroll: true })
+}
+// ── 项目规则快捷入口与状态同步（底座 01）──────────────────────────────────
+// 只针对当前会话所属项目；未选会话（草稿）不显示/不误操作其他项目。实际读取/授权由设置页（D）与后端完成。
+let projectRulesQuickState = { owner: '', root: '', environmentId: '', enabled: null, supported: null, reason: '', at: 0, seq: 0, loading: false, missing: false }
+function currentProjectTarget() {
+  if (draft) return { sessionId: '', cwd: draft.cwd || '', environmentId: draft.environment || 'local' }
+  if (!s) return null
+  return { sessionId: id, cwd: s.cwd || '', environmentId: envIdOf(s) }
+}
+function projectRulesTitle(st = projectRulesQuickState, target = currentProjectTarget()) {
+  if (!target || !target.sessionId) return '项目规则（选择会话后可用）'
+  if (st.owner !== target.sessionId || st.supported === null) return '项目规则：读取中…'
+  if (st.supported === false) return '项目规则：暂不可用' + (st.reason ? '（' + st.reason + '）' : '')
+  if (st.enabled === true) return '项目规则：已启用（仅当前项目，下一轮生效）'
+  if (st.enabled === false) return '项目规则：未启用（点击查看或启用）'
+  return '项目规则'
+}
+function projectRulesEntryHtml() {
+  if (draft || !s) return ''
+  const target = currentProjectTarget()
+  const st = projectRulesQuickState
+  const known = target && st.owner === target.sessionId && st.supported !== null
+  const on = known && st.supported !== false && st.enabled === true
+  return ib('projectrules', on ? 'shield-check' : 'shield', projectRulesTitle(st, target), '', 'project-rules-btn' + (on ? ' on' : '') + (known && st.supported === false ? ' na' : ''))
+}
+function updateProjectRulesButton() {
+  const b = document.querySelector('#top [data-a="projectrules"]')
+  if (!b) return
+  const target = currentProjectTarget()
+  const st = projectRulesQuickState
+  const known = target && target.sessionId && st.owner === target.sessionId && st.supported !== null
+  const on = known && st.supported !== false && st.enabled === true
+  const title = projectRulesTitle(st, target)
+  b.title = title
+  b.setAttribute('aria-label', title)
+  b.classList.toggle('on', !!on)
+  b.classList.toggle('na', !!(known && st.supported === false))
+  const svg = b.querySelector('svg')
+  const name = on ? 'shield-check' : 'shield'
+  if (svg && !svg.classList.contains('lucide-' + name)) {
+    b.innerHTML = icon(name)
+    localIcons(b)
+  }
+}
+async function refreshProjectPolicy(force = false) {
+  const target = currentProjectTarget()
+  if (!target || !target.sessionId) {
+    projectRulesQuickState = { owner: '', root: '', environmentId: '', enabled: null, supported: null, reason: '', at: 0, seq: ++projectRulesQuickState.seq, loading: false }
+    updateProjectRulesButton()
+    return
+  }
+  const owner = target.sessionId
+  const now = Date.now()
+  const same = projectRulesQuickState.owner === owner
+  const actions = Array.isArray(data?.actions) ? data.actions : []
+  if (projectRulesQuickState.missing && actions.includes('project_policy_get')) force = true
+  if (!force && same && (projectRulesQuickState.loading || (projectRulesQuickState.supported !== null && now - projectRulesQuickState.at < 5000))) return
+  if (!force && same && projectRulesQuickState.supported === false && now - projectRulesQuickState.at < 10000) return
+  if (!actions.includes('project_policy_get')) {
+    projectRulesQuickState = { owner, root: '', environmentId: target.environmentId, enabled: null, supported: false, reason: '后端暂未提供项目规则接口', at: now, seq: ++projectRulesQuickState.seq, loading: false, missing: true }
+    updateProjectRulesButton()
+    return
+  }
+  const seq = ++projectRulesQuickState.seq
+  projectRulesQuickState = { ...projectRulesQuickState, owner, environmentId: target.environmentId, loading: true }
+  updateProjectRulesButton()
+  try {
+    const res = await api('project_policy_get', { id: owner }, owner)
+    if (seq !== projectRulesQuickState.seq || id !== owner || draft) return
+    projectRulesQuickState = {
+      owner, root: res?.root || '', environmentId: res?.environmentId || target.environmentId,
+      enabled: res?.enabled === true, supported: res?.supported !== false, reason: res?.reason || '',
+      at: Date.now(), seq, loading: false, missing: false,
+    }
+  } catch (e) {
+    if (seq !== projectRulesQuickState.seq || id !== owner || draft) return
+    projectRulesQuickState = { owner, root: '', environmentId: target.environmentId, enabled: null, supported: false, reason: (e && e.message) || '', at: Date.now(), seq, loading: false, missing: false }
+  }
+  updateProjectRulesButton()
+}
+// 设置页（D）完成 project_policy_get/set 或刷新后广播；A 只更新当前项目的快捷入口状态。
+window.addEventListener('wyrm:project-policy', (e) => {
+  const d = e?.detail || {}
+  const target = currentProjectTarget()
+  if (!target || !target.sessionId || draft) return
+  if (d.sessionId && d.sessionId !== target.sessionId) return
+  projectRulesQuickState = {
+    owner: target.sessionId, root: d.root ?? projectRulesQuickState.root, environmentId: d.environmentId ?? target.environmentId,
+    enabled: typeof d.enabled === 'boolean' ? d.enabled : projectRulesQuickState.enabled,
+    supported: d.supported === false ? false : (typeof d.supported === 'boolean' ? d.supported : true),
+    reason: d.reason || '', at: Date.now(), seq: ++projectRulesQuickState.seq, loading: false,
+  }
+  updateProjectRulesButton()
+  void refreshContext(id, true)
+})
+window.wyrmProjectRules = { state: () => ({ ...projectRulesQuickState }), refresh: (force = true) => refreshProjectPolicy(force) }
+// 设置弹窗关闭后（如 D 的项目规则页启停/刷新）同步一次当前项目入口状态；D 若广播 wyrm:project-policy 也会即时更新。
+if (typeof modal !== 'undefined' && modal && modal.addEventListener) {
+  modal.addEventListener('close', () => {
+    if (draft || !id) return
+    // 设置页（D）刚可能启用/停用了当前项目规则：优先复用其已获取的状态，避免重复请求；否则再刷新。
+    const st = window.ProjectRulesUI?.state?.()
+    const policy = st && st.key === id ? st.data : null
+    if (policy && typeof policy === 'object') {
+      projectRulesQuickState = {
+        owner: id, root: policy.root || '', environmentId: policy.environmentId || envIdOf(s), enabled: policy.enabled === true,
+        supported: policy.supported !== false, reason: policy.reason || '', at: Date.now(), seq: ++projectRulesQuickState.seq, loading: false, missing: false,
+      }
+      updateProjectRulesButton()
+      return
+    }
+    if (Array.isArray(data?.actions) && data.actions.includes('project_policy_get')) void refreshProjectPolicy(true)
+  })
+}
+function topBarHtml() {
+  const leftOff = layout.classList.contains('leftOff')
+  const rightOff = layout.classList.contains('rightOff')
+  // 桌面：开合入口在侧栏品牌行与检查器标签行；顶栏只在收起时补「显示」入口，避免堆按钮。
+  const leftCtl = paneToggleButton('left', leftOff ? '' : 'mobileOnly')
+  if (draft) {
+    const open = draftRightOpen()
+    return leftCtl + '<span class="grow"></span>' +
+      paneTextBtn('right', 'panel-right', open ? '收起' : '权限', '', 'draft-right' + (open ? ' active' : ''),
+        open ? '收起权限面板' : '打开右栏切换权限模式', open)
+  }
+  return leftCtl +
+    (flowSession ? btn('flows', icon('arrow-left') + '工作流目录', 'outline tiny') : '') +
+    '<span class="crumb">' + icon('folder') + esc(project(s.cwd).name) + envBadge(envIdOf(s)) + '<i>/</i></span>' +
+    projectRulesEntryHtml() +
+    (window.CommandPalette ? ib('cmdpalette', 'command', '命令面板（' + (window.CommandPalette.shortcutLabel?.() || 'Ctrl+Shift+P') + '）', '', 'cmd-btn') : '') +
+    '<h1 class="ellipsis" title="' +
+    esc(s.title) + '">' + esc(s.title) + '</h1><span class="grow"></span>' +
+    (flowSession ? ib('chat', 'messages-square', '返回会话') : s.archivedAt ? '' : ib('fork', 'git-branch-plus', '创建分支')) +
+    (s.archivedAt ? '' : btn('mailbox', icon('messages-square') + '<b class="mail-badge">' + (unreadMail(s) || '') + '</b>', 'icon mail-button', '', '会话消息')) +
+    ib('more', 'ellipsis', '会话选项') +
+    paneToggleButton('right', rightOff ? '' : 'mobileOnly')
+}
+function refreshExecBar() {
+  if (mode === 'chat' && !draft) window.refreshInspectorExecBar?.()
+}
+// ── 统一编辑/保存协议（A）：保存回包只确认本次提交的快照 ─────────────────────
+// 唯一实现在 settings-ui.js（D）：SettingsUI.snapshot() 取 {page, fields}，
+// finishSave(page, fields) 只清除与本次快照相同的草稿并返回「仍停留同页且无新编辑」，
+// isPage(page) 判断设置弹窗当前是否在该页。A 不再维护平行兜底或直接 delete settingsDraft。
+function settingsSnapshot() {
+  const snap = window.SettingsUI?.snapshot?.()
+  return { page: snap?.page || settingsCategory, fields: snap?.fields || {} }
+}
+function sameViewContext(owner) {
+  return owner.id === id && owner.mode === mode && owner.draft === !!draft && owner.flowSession === flowSession
+}
+// 设置页异步动作（预设/环境等）的晚到回包守卫：仍在该设置页且未被其他编辑态取代才重绘。
+function settingsPageActive(page) {
+  return !!(modal.open && modal.classList.contains('settings-modal') && settingsCategory === page &&
+    (typeof settingsRenderedCategory === 'undefined' || settingsRenderedCategory === page))
+}
+function settingsViewOwner() {
+  return { id, mode, draft: !!draft, flowSession }
 }
 // ── 运行环境 helpers ──────────────────────────────────────────────────────
 // 工作区身份 = environmentId + path。同名路径在不同环境绝不合并。
@@ -449,6 +902,7 @@ function resetDraftFolder(cwd, envId) {
   saveDraft()
 }
 function startDraft(cwd, fresh = false, envId = null, { keepBrowse = false } = {}) {
+  window.FileMention?.reset?.()
   const preserveBrowse = keepBrowse && browsing()
   // 新建草稿前先暂存当前草稿（含仅附件草稿）：暂存写入失败（如配额不足）时在改动任何
   // 界面状态之前中止并保留当前草稿，避免丢失未发送内容。
@@ -471,9 +925,19 @@ function startDraft(cwd, fresh = false, envId = null, { keepBrowse = false } = {
   }
   closeMenu()
   closeContextPopover()
-  if (!draft && id) panelMemory.set(id, panelMode)
+  if (!draft && id) {
+    panelMemory.set(id, panelMode)
+    captureFeedView()
+    captureCaret()
+  }
   panelMode = 'overview'
   layout.classList.remove('draftInspector')
+  if (terminalMax) { terminalMax = false; applyTerminalMax() }
+  previewData = null
+  window.PreviewWorkspace?.clear()
+  window.ImageViewer?.close?.()
+  feedRestore = null
+  historyReqSeq++
 
   if (!draft) {
     if (purgedSessions.has(id)) purgedSessions.delete(id) // 永久删除的会话不写回 drafts
@@ -484,6 +948,7 @@ function startDraft(cwd, fresh = false, envId = null, { keepBrowse = false } = {
   // stashed for recovery. Startup/switch restore the saved draft instead.
   draft = fresh ? newDraft() : loadDraft()
   input.value = draft.text || ''
+  fitInput()
   if (envId && envId !== draft.environment) {
     // 显式换环境：切到该环境的默认目录（或 home），并清掉环境相关缓存。
     // '~' 由后端按目标环境 home 解析（project / create_and_prompt 均支持）。
@@ -512,7 +977,7 @@ function startDraft(cwd, fresh = false, envId = null, { keepBrowse = false } = {
   filePreview = null
   fileItems = null
   panelArtifacts = []
-  input.style.height = ''
+  fitInput()
   suggest()
   closePanels()
   render()
@@ -531,6 +996,7 @@ function closePanels() {
 function adoptSession(next, { keepBrowse = false } = {}) {
   closeMenu()
   closeContextPopover()
+  window.FileMention?.reset?.()
   if (draft) {
     if (!saveDraft()) {
       // 本地存储已满：草稿快照写不进去，切换会丢失最新内容，因此中止切换并保留当前草稿。
@@ -562,7 +1028,15 @@ function adoptSession(next, { keepBrowse = false } = {}) {
   }
   panelMemory.set(id, panelMode)
   capturePanelScroll()
+  captureFeedView()
+  captureCaret()
   if (panelMode === 'files') stashFileView(id)
+  // 切会话不残留上一会话的预览/文件预览；目标会话自己的文件视图由下方 restoreFileView 恢复。
+  previewData = null
+  filePreview = null
+  window.PreviewWorkspace?.clear()
+  window.ImageViewer?.close?.()
+  historyReqSeq++
   panelMode = panelMemory.get(next) || 'overview'
   const selected = data.sessions.find((item) => item.id === next)
   if (selected?.parent) {
@@ -596,16 +1070,17 @@ function adoptSession(next, { keepBrowse = false } = {}) {
   inspectedScope = fileViewScope()
   if (panelMode !== 'terminal' && terminalMax) { terminalMax = false; applyTerminalMax() }
   panelArtifacts = []
-  sticky = true
+  const savedFeed = feedMemory.get(next)
+  feedRestore = savedFeed || null
+  sticky = !savedFeed
   input.value = drafts.get(id) || ''
-  input.style.height = ''
+  fitInput()
+  restoreCaret()
   suggest()
   return true
 }
 async function switchTo(next, options) {
   planEditDraft = null
-  previewData = null
-  filePreview = null
   if (terminalMax) { terminalMax = false; applyTerminalMax() }
   if (next === 'draft' || !next) return startDraft(undefined, false, null, options)
   if (!data.sessions.some((x) => x.id === next)) await reloadState()
@@ -626,7 +1101,7 @@ function sessionRow(x, family = null, nested = false) {
     'switch',
     (x.parent && !nested ? icon('git-branch') : '') +
       '<span class="grow ellipsis">' + esc(x.title) + '</span>' +
-      envBadge(envIdOf(x)) +
+      (nested ? '' : envBadge(envIdOf(x))) +
       statusIcon,
     'session ' + (x.id === id && mode === 'chat' ? 'selected' : ''),
     x.id,
@@ -654,9 +1129,20 @@ function sessionGroup(title, list, row) {
 function sidebar() {
   renderSidebar()
 }
-function diff(m, i) {
+// 严格解析命令边界传入的索引（dataset 字符串 / 数字）：仅非负整数（含 0）有效；null/空串/非数字一律 null。
+function parseIndex(v) {
+  if (typeof v === 'number') return Number.isInteger(v) && v >= 0 ? v : null
+  if (typeof v !== 'string') return null
+  const t = v.trim()
+  return /^\d+$/.test(t) ? Number(t) : null
+}
+function diff(m, i, opts = {}) {
   let num = 0
   const ext = fileType(m.file)
+  // 单次消息索引绑定动作（复制修改后片段 / 放大）：i 为有效整数索引（含 0）才渲染；
+  // 净差异（R 的 TurnChanges 传入 null）没有消息索引，只保留按文件绑定的打开/评论；
+  // 在放大弹窗内（noExpand）保留复制但不再嵌套「展开差异」。
+  const byIndex = Number.isInteger(i) && i >= 0
   return (
     '<div class="diff"><div class="diffhead"><span class="filetype" data-ext="' +
     ext +
@@ -669,10 +1155,10 @@ function diff(m, i) {
     '</span><span class="error change">−' +
     m.lines.filter((l) => l[0] === '-').length +
     '</span>' +
-    ib('copy', 'copy', '复制修改后片段', i, 'tiny') +
+    (byIndex ? ib('copy', 'copy', '复制修改后片段', i, 'tiny') : '') +
     ib('openfile', 'file-code', '在文件面板打开', m.file, 'tiny') +
     ib('diffcomment', 'message-square', '将选中行插入评论草稿', m.file, 'tiny') +
-    ib('expand', 'maximize-2', '展开差异', i, 'tiny') +
+    (byIndex && !opts.noExpand ? ib('expand', 'maximize-2', '展开差异', i, 'tiny') : '') +
     '</div><div class="code">' +
     m.lines
       .map(
@@ -728,6 +1214,23 @@ function toolPurpose(t) {
     default: return toolState(t)
   }
 }
+// 消息所属轮次：优先 turnId；旧记录无 turnId 时按最近一条非 steering 用户消息归轮（不跨轮错配）。
+function turnKeyAt(i) {
+  for (let k = i; k >= 0; k--) {
+    const x = s.messages[k]
+    if (x.role === 'user' && !x.steering) return String(x.turnId || ('u:' + (x.id || k)))
+  }
+  return ''
+}
+function turnHasReplyAfter(i) {
+  const key = turnKeyAt(i)
+  for (let k = i + 1; k < s.messages.length; k++) {
+    if (turnKeyAt(k) !== key) break
+    const x = s.messages[k]
+    if (x.role === 'assistant' || x.role === 'error') return true
+  }
+  return false
+}
 const isProse = (m) => !!m && ((m.role === 'assistant' && !!String(m.text || '').trim()) || m.role === 'error')
 const isToolOnly = (m) => !!m && m.role === 'assistant' && !!m.tools?.length && !String(m.text || '').trim() && !m.artifact && !m.tests
 // Tool groups are bounded by prose: a prose message owns its following tool-only
@@ -738,10 +1241,11 @@ function activityLayout() {
   for (let i = 0; i < s.messages.length; i++) {
     const m = s.messages[i]
     if (m.role !== 'assistant' && m.role !== 'error') { cur = null; continue }
-    if (isProse(m)) { cur = { start: i, turnId: m.turnId, tools: [...(m.tools || [])] }; groups.push(cur) }
+    const tk = turnKeyAt(i)
+    if (isProse(m)) { cur = { start: i, turnId: tk, tools: [...(m.tools || [])] }; groups.push(cur) }
     else if (isToolOnly(m)) {
-      if (cur && cur.turnId === m.turnId) cur.tools.push(...m.tools)
-      else { cur = { start: i, turnId: m.turnId, tools: [...m.tools] }; groups.push(cur) }
+      if (cur && cur.turnId === tk) cur.tools.push(...m.tools)
+      else { cur = { start: i, turnId: tk, tools: [...m.tools] }; groups.push(cur) }
     } else cur = null
   }
   const last = groups[groups.length - 1]
@@ -749,7 +1253,15 @@ function activityLayout() {
   return { groups: groups.filter((g) => g.tools.length), live }
 }
 function turnStartTime(turnId) {
-  const u = s.messages.find((m) => m.role === 'user' && (m.turnId || m.id) === turnId)
+  let u = null
+  for (let i = 0; i < s.messages.length; i++) {
+    const m = s.messages[i]
+    if (m.role === 'user' && !m.steering && turnKeyAt(i) === String(turnId)) { u = m; break }
+  }
+  if (!u) for (let i = s.messages.length - 1; i >= 0; i--) {
+    const m = s.messages[i]
+    if (m.role === 'user' && !m.steering) { u = m; break }
+  }
   return u?.time || Date.now()
 }
 function groupElapsed(group) {
@@ -776,6 +1288,23 @@ function commandText(t) {
 function calls(group, { live = false } = {}) {
   const tools = group.tools
   const active = tools.some((t) => !t.done)
+  // 工具读取到的位图（read 工具文本注记含 Read image file <path> [image/…]）：按会话工作区相对路径
+  // 生成受控图片占位，加载走 preview_file（环境+权限检查）；工作区外/远程只显示原因并保留文字。
+  // 工具结果图片：只认后端结构化投影 t.images（{index,mimeType,size}），按 toolCallId/index 经
+  // OutputUI → session_image(tool-result) 受控读取；不解析工具文字/路径，旧记录无 t.images 则不展示。
+  const toolImage = (t, k) => {
+    if (typeof window.OutputUI?.toolImagePlaceholder !== 'function' || !Array.isArray(t.images) || !t.images.length) return ''
+    const imgs = t.images.filter((im) => im && /^image\/(png|jpeg|jpg|gif|webp|bmp)$/i.test(String(im.mimeType || im.mime || '')))
+    return imgs.map((im) => {
+      const index = Number.isInteger(im.index) ? im.index : 0
+      const label = (toolPurpose(t) || t.name || '工具') + (imgs.length > 1 ? ' · 图片 ' + (index + 1) : ' · 图片')
+      return window.OutputUI.toolImagePlaceholder({
+        key: 'tool:' + group.start + ':' + k + ':' + index,
+        toolCallId: t.id, index, alt: label, name: label,
+        mime: im.mimeType || im.mime, size: im.size,
+      })
+    }).join('')
+  }
   const rows = tools.map((t, k) => {
     const cmd = commandText(t)
     const highlighted = t.name === 'bash' ? cmd.split('\n').map((l) => syntax(l, 'sh')).join('\n') : esc(cmd)
@@ -786,6 +1315,7 @@ function calls(group, { live = false } = {}) {
       '</summary><div class="tool-body">' +
       '<pre class="cmd">' + highlighted + '</pre>' +
       (t.output ? '<pre class="output">' + esc(t.output) + '</pre>' : (t.done ? '' : '<p class="hint">执行中…</p>')) +
+      toolImage(t, k) +
       (t.error ? '<p class="tool-error">执行失败' + (t.output ? '，见上方输出' : '') + '</p>' : '') +
       '</div></details>'
   }).join('')
@@ -794,6 +1324,507 @@ function calls(group, { live = false } = {}) {
     icon('chevron-right', 'arrow') +
     '</summary><div class="tool-list">' + rows + '</div></details>'
 }
+
+// ── 轮次视图（A）：同一用户请求/同一 turnId 汇成一条可展开过程摘要（图2）+ 最终回答 + R 的轮末文件汇总 ──
+function diffCounts(lines) {
+  const arr = Array.isArray(lines) ? lines : []
+  let added = 0, removed = 0
+  for (const l of arr) {
+    if (l && l[0] === '+') added++
+    else if (l && l[0] === '-') removed++
+  }
+  return { added, removed }
+}
+function turnRanges() {
+  const list = []
+  let cur = null
+  for (let i = 0; i < s.messages.length; i++) {
+    const m = s.messages[i]
+    if (m.role === 'user' && !m.steering) {
+      cur = { key: turnKeyAt(i), start: i, end: i, userIndex: i, userMsg: m, indices: [i] }
+      list.push(cur)
+    } else if (cur) {
+      cur.indices.push(i)
+      cur.end = i
+    } else {
+      cur = { key: turnKeyAt(i), start: i, end: i, userIndex: -1, userMsg: null, indices: [i] }
+      list.push(cur)
+    }
+  }
+  return list
+}
+function turnFinalIndex(turn) {
+  let final = null
+  for (const i of turn.indices) {
+    const m = s.messages[i]
+    if (m.role === 'error' || (m.role === 'assistant' && String(m.text || '').trim())) final = i
+  }
+  return final
+}
+function turnContext(turn) {
+  const changes = turn.userMsg?.turnChanges && typeof turn.userMsg.turnChanges === 'object' ? turn.userMsg.turnChanges : null
+  const diffByTool = new Map(), diffById = new Map(), opsByTool = new Map(), opsByDiffId = new Map()
+  for (const op of changes?.ops || []) {
+    if (!op) continue
+    if (op.toolCallId) opsByTool.set(op.toolCallId, op)
+    if (op.diffMessageId) opsByDiffId.set(op.diffMessageId, op)
+  }
+  for (const i of turn.indices) {
+    const m = s.messages[i]
+    if (m.role !== 'diff') continue
+    const tc = m.toolCallId || m.toolCallID || opsByDiffId.get(m.id)?.toolCallId || ''
+    const entry = { m, idx: i, toolCallId: tc }
+    if (m.id) diffById.set(m.id, entry)
+    if (tc) {
+      if (!diffByTool.has(tc)) diffByTool.set(tc, [])
+      diffByTool.get(tc).push(entry)
+    }
+  }
+  const paths = []
+  for (const i of turn.indices) {
+    const m = s.messages[i]
+    for (const t of m.tools || []) {
+      const op = opsByTool.get(t.id)
+      const diffs = diffByTool.get(t.id)
+      const raw = op?.path || diffs?.[0]?.m?.path || diffs?.[0]?.m?.file || t.args?.path || ''
+      const p = normRelPath(raw)
+      if (p) paths.push(p)
+    }
+  }
+  const fileLabels = uniqueFileLabels(paths)
+  return { changes, diffByTool, diffById, opsByTool, opsByDiffId, labels: fileLabels }
+}
+// 单个工具行与单次 diff 的关联（只认 toolCallId / ops.diffMessageId，不比较路径字符串）。
+function toolDiffInfo(t, ctx) {
+  if (!t || !t.id) return null
+  const diffs = ctx.diffByTool.get(t.id) || []
+  const op = ctx.opsByTool.get(t.id) || null
+  if (!diffs.length && !op) return null
+  if (t.error) return { failed: true, diffs, op, added: null, removed: null, kind: op?.tool || (t.name === 'write' ? 'write' : 'edit'), path: op?.path || diffs[0]?.m.path || diffs[0]?.m.file || '', status: op?.status || 'unknown' }
+  let added = op && Number.isFinite(op.added) ? op.added : null
+  let removed = op && Number.isFinite(op.removed) ? op.removed : null
+  if (added == null && removed == null && diffs.length) {
+    const c = diffs.reduce((a, d) => { const x = diffCounts(d.m.lines); return { added: a.added + x.added, removed: a.removed + x.removed } }, { added: 0, removed: 0 })
+    added = c.added
+    removed = c.removed
+  }
+  const kind = op?.tool || (t.name === 'write' ? 'write' : 'edit')
+  const path = op?.path || diffs[0]?.m.path || diffs[0]?.m.file || t.args?.path || ''
+  return { failed: false, diffs, op, added, removed, kind, path, status: op?.status || 'changed' }
+}
+// 规范化相对路径（POSIX，去 ./ 前缀）与最短唯一尾路径（同名文件如三个 index.js → client/index.js 等）。
+function normRelPath(p) {
+  return String(p || '').replace(/\\/g, '/').replace(/^\.\//, '')
+}
+function uniqueFileLabels(paths) {
+  const list = [...new Set(paths.filter(Boolean))]
+  const counts = new Map()
+  for (const path of list) {
+    const parts = path.split('/').filter(Boolean)
+    for (let i = parts.length - 1; i >= 0; i--) {
+      const suffix = parts.slice(i).join('/')
+      counts.set(suffix, (counts.get(suffix) || 0) + 1)
+    }
+  }
+  const labels = new Map()
+  for (const path of list) {
+    const parts = path.split('/').filter(Boolean)
+    let label = path
+    for (let i = parts.length - 1; i >= 0; i--) {
+      const suffix = parts.slice(i).join('/')
+      if (counts.get(suffix) === 1) { label = suffix; break }
+    }
+    labels.set(path, label)
+  }
+  return labels
+}
+function toolPathOf(t, ctx) {
+  const op = ctx?.opsByTool?.get?.(t.id)
+  const diffs = ctx?.diffByTool?.get?.(t.id)
+  const raw = op?.path || diffs?.[0]?.m?.path || diffs?.[0]?.m?.file || t?.args?.path || ''
+  return normRelPath(raw)
+}
+// 完成态摘要：按真实动作汇总（不拿第一项代表整组，不把任意命令当测试，不臆造成功/时间）。
+// 小组保留文件名；多次同类型操作（>4 步且同类型多文件）合并为“修改 2 个文件、写入 3 个文件…”；
+// 只描述操作，不把操作当净结果。
+function processSummary(entries) {
+  const toolEntries = entries.filter((e) => e.type === 'tool')
+  const tools = toolEntries.map((e) => e.t)
+  if (!tools.length) {
+    const parts = []
+    if (entries.some((e) => e.type === 'steer')) parts.push('插入指令')
+    if (entries.some((e) => e.type === 'diff')) parts.push('修改了文件')
+    if (entries.some((e) => e.type === 'prose')) parts.push('过程说明')
+    return parts.join('、') || '过程'
+  }
+  // 同一轮内同名文件用最短唯一尾路径区分（client/index.js / server/index.js）。
+  const labels = uniqueFileLabels(toolEntries.map((e) => e.path || normRelPath(e.t?.args?.path)).filter(Boolean))
+  const labelOf = (p) => labels.get(p) || baseName(p) || '文件'
+  const buckets = []
+  const bucket = (key) => {
+    let b = buckets.find((x) => x.key === key)
+    if (!b) { b = { key, files: [], phrases: [] }; buckets.push(b) }
+    return b
+  }
+  let commands = 0, failed = 0, pending = 0
+  const isTestCmd = (cmd) => /\b(node\s+--test|npm\s+(run\s+)?test|pnpm\s+(run\s+)?test|yarn\s+test|pytest|vitest|jest)\b|\.test\.[cm]?[jt]sx?\b|validate\.test/i.test(String(cmd || ''))
+  for (const e of toolEntries) {
+    const t = e.t
+    const name = t.name || ''
+    const path = e.path || normRelPath(t.args?.path)
+    if (t.error) {
+      failed++
+      // 失败的测试/命令仍如实归入动作（配合「N 项失败」后缀），不把失败工具当作成功修改文件。
+      if (name === 'bash') {
+        if (isTestCmd(t.args?.command)) {
+          const b = bucket('测试')
+          if (!b.phrases.includes('运行测试')) b.phrases.push('运行测试')
+        } else commands++
+      }
+      continue
+    }
+    if (!t.done) { pending++; continue }
+    if (name === 'read' || name === 'edit' || name === 'write') {
+      const verb = name === 'read' ? '读取' : name === 'edit' ? '修改' : '写入'
+      const b = bucket(verb)
+      const key = path || '文件'
+      if (!b.files.includes(key)) b.files.push(key)
+    } else if (name === 'bash') {
+      if (isTestCmd(t.args?.command)) {
+        const b = bucket('测试')
+        if (!b.phrases.includes('运行测试')) b.phrases.push('运行测试')
+      } else commands++
+    } else {
+      const lbl = name === 'grep' ? '搜索' : name === 'find' ? '查找文件' : name === 'ls' ? '查看目录' : toolPurpose(t)
+      const b = bucket('其他')
+      if (!b.phrases.includes(lbl)) b.phrases.push(lbl)
+    }
+  }
+  if (commands) {
+    const b = bucket('命令')
+    b.phrases.push(commands === 1 ? '执行了 1 条命令' : '执行了 ' + commands + ' 条命令')
+  }
+  const phrases = []
+  for (const b of buckets) {
+    if (b.key === '读取' || b.key === '修改' || b.key === '写入') {
+      // 多步且同类型多文件：合并计数（不逐个枚举长文件名）；小组或单文件保留最短唯一路径。
+      if (b.files.length > 1 && tools.length > 4) phrases.push(b.key + ' ' + b.files.length + ' 个文件')
+      else for (const f of b.files) phrases.push(b.key + ' ' + labelOf(f))
+    } else phrases.push(...b.phrases)
+  }
+  // 同一文件“读取 + 修改/写入”合并为“读取并修改 X”
+  for (let i = 0; i < phrases.length; i++) {
+    const m = /^读取 (.+)$/.exec(phrases[i])
+    if (!m) continue
+    for (const verb of ['修改', '写入']) {
+      const j = phrases.indexOf(verb + ' ' + m[1])
+      if (j > i) { phrases[i] = '读取并' + verb + ' ' + m[1]; phrases.splice(j, 1); break }
+    }
+  }
+  let text = phrases.slice(0, 5).join('、')
+  if (phrases.length > 5) text += ' 等'
+  if (!text && failed) text = failed + ' 项操作失败'
+  if (tools.length > 2) text += ' · ' + tools.length + ' 步'
+  if (failed && text !== failed + ' 项操作失败') text += ' · ' + failed + ' 项失败'
+  if (pending) text += ' · 未完成'
+  return text || toolPurpose(tools[0])
+}
+// 收起态紧凑摘要（窄列优先保留结果/失败/步骤数）：只显示动作概括（如「读取、修改并运行测试」），
+// 完整文件名/数量放在 title 与展开后的工具行里；失败/未完成后缀不被长文件名挤掉。
+function processSummaryCompact(entries) {
+  const tools = entries.filter((e) => e.type === 'tool').map((e) => e.t)
+  if (!tools.length) {
+    const parts = []
+    if (entries.some((e) => e.type === 'steer')) parts.push('指令')
+    if (entries.some((e) => e.type === 'diff')) parts.push('修改')
+    if (entries.some((e) => e.type === 'prose')) parts.push('说明')
+    return (parts.join('、') || '过程')
+  }
+  const verbs = []
+  const push = (v) => { if (v && !verbs.includes(v)) verbs.push(v) }
+  let failed = 0, pending = 0
+  for (const t of tools) {
+    // 失败/未完成工具仍计入动作概括（如「运行测试 · 1 项失败」），由后缀如实标明失败/未完成，不推断成功。
+    if (t.error) failed++
+    else if (!t.done) pending++
+    const name = t.name || ''
+    if (name === 'read') push('读取')
+    else if (name === 'edit') push('修改')
+    else if (name === 'write') push('写入')
+    else if (name === 'bash') {
+      const cmd = String(t.args?.command || '')
+      if (/\b(node\s+--test|npm\s+(run\s+)?test|pnpm\s+(run\s+)?test|yarn\s+test|pytest|vitest|jest)\b|\.test\.[cm]?[jt]sx?\b|validate\.test/i.test(cmd)) push('运行测试')
+      else push('执行命令')
+    } else if (name === 'grep') push('搜索')
+    else if (name === 'find') push('查找文件')
+    else if (name === 'ls') push('查看目录')
+    else push(toolPurpose(t).split(' ')[0] || '操作')
+  }
+  // 动作过多时优先保留结果性动作（运行测试 / 修改 / 写入 / 执行命令），最多 3 个并按原时序排列；其余以「等」概括。
+  let shown = verbs
+  let more = false
+  if (shown.length > 3) {
+    const PRIORITY = ['运行测试', '修改', '写入', '执行命令']
+    const picked = PRIORITY.filter((v) => shown.includes(v)).slice(0, 3)
+    for (const v of shown) {
+      if (picked.length >= 3) break
+      if (!picked.includes(v)) picked.push(v)
+    }
+    shown = shown.filter((v) => picked.includes(v))
+    more = shown.length < verbs.length
+  }
+  let text
+  if (shown.length <= 1) text = shown[0] || ''
+  else if (shown.length === 2) text = shown[0] + '并' + shown[1]
+  else text = shown.slice(0, -1).join('、') + '并' + shown[shown.length - 1]
+  if (more) text += '等'
+  if (!text && failed) text = failed + ' 项操作失败'
+  if (tools.length > 2) text += ' · ' + tools.length + ' 步'
+  if (failed && text !== failed + ' 项操作失败') text += ' · ' + failed + ' 项失败'
+  if (pending) text += ' · 未完成'
+  return text || '过程'
+}
+function toolImagesHtml(t, keyBase) {
+  if (typeof window.OutputUI?.toolImagePlaceholder !== 'function' || !Array.isArray(t.images) || !t.images.length) return ''
+  const imgs = t.images.filter((im) => im && /^image\/(png|jpeg|jpg|gif|webp|bmp)$/i.test(String(im.mimeType || im.mime || '')))
+  return imgs.map((im) => {
+    const index = Number.isInteger(im.index) ? im.index : 0
+    const label = (toolPurpose(t) || t.name || '工具') + (imgs.length > 1 ? ' · 图片 ' + (index + 1) : ' · 图片')
+    return window.OutputUI.toolImagePlaceholder({ key: 'tool:' + keyBase + ':' + index, toolCallId: t.id, index, alt: label, name: label, mime: im.mimeType || im.mime, size: im.size })
+  }).join('')
+}
+function toolRowHtml(t, i, k, ctx) {
+  const info = toolDiffInfo(t, ctx)
+  const failed = !!t.error || !!info?.failed
+  const editLike = !failed && info && (info.kind === 'edit' || info.kind === 'write')
+  // 同名文件用最短唯一尾路径区分（三个 index.js → client/index.js 等）；失败时仍可读具体文件。
+  const path = normRelPath(info?.path || toolPathOf(t, ctx))
+  const display = (ctx?.labels?.get(path) || baseName(path) || '文件')
+  const fileVerb = editLike
+    ? (info.kind === 'write' ? '已写入 ' : '已编辑 ')
+    : t.name === 'read' ? '读取 ' : t.name === 'edit' ? '编辑 ' : t.name === 'write' ? '写入 ' : ''
+  const title = fileVerb ? fileVerb + display : toolPurpose(t)
+  // 契约：单次 op 的 added/removed 为 null（未知/二进制/超限）时不显示数字，不得写 0。
+  const stat = editLike && Number.isFinite(info.added) && Number.isFinite(info.removed)
+    ? '<span class="tool-stat"><span class="ok change">+' + info.added + '</span><span class="error change">−' + info.removed + '</span></span>'
+    : ''
+  const body = []
+  if (info?.diffs?.length) {
+    for (const d of info.diffs) body.push('<div class="tool-diff" data-message="' + d.idx + '">' + diff(d.m, d.idx) + (d.m.truncated ? '<p class="hint">差异已截断</p>' : '') + '</div>')
+  }
+  if (!info?.diffs?.length) {
+    const cmd = commandText(t)
+    const highlighted = t.name === 'bash' ? cmd.split('\n').map((l) => syntax(l, 'sh')).join('\n') : esc(cmd)
+    body.push('<pre class="cmd">' + highlighted + '</pre>' + (t.output ? '<pre class="output">' + esc(t.output) + '</pre>' : (t.done ? '' : '<p class="hint">执行中…</p>')))
+    if (editLike && info?.status === 'net-zero') body.push('<p class="hint">无内容变化（净零）</p>')
+    body.push(toolImagesHtml(t, i + ':' + k))
+  } else if (t.images?.length) {
+    body.push(toolImagesHtml(t, i + ':' + k))
+  }
+  return '<details data-detail="tool-' + i + '-' + k + '" data-message="' + i + '" class="tool' + (failed ? ' errored' : '') + '"><summary>' +
+    '<span class="ellipsis grow">' + esc(title) + '</span>' + stat +
+    (failed ? '<span class="tool-err">失败</span>' : '') +
+    icon('chevron-right', 'arrow') +
+    '</summary><div class="tool-body">' + body.join('') +
+    (failed ? '<p class="tool-error">执行失败' + (t.output ? '，见上方输出' : '') + '</p>' : '') +
+    '</div></details>'
+}
+function processProseHtml(m, i) {
+  const blocks = bashBlocks(m.text)
+  // 面向用户的独立 artifact 不放进过程组（见 turnHtml 的 turn-artifact），这里只保留过程文字；
+  // 带 artifact 的消息其 tests 也随 artifact 一起展示，避免重复。
+  return '<div class="turn-prose" data-message="' + i + '">' +
+    (m.role === 'error' ? '<div class="md error">' + rich(m.text) + '</div>' : '<div class="md">' + assistantRich(m.text) + '</div>') +
+    (blocks.length ? '<div class="row run-blocks">' + blocks.map((command) => btn('runblock', icon('play') + '运行命令', 'outline tiny', JSON.stringify({ command, cwd: s.cwd }))).join('') + '</div>' : '') +
+    (m.tests && !m.artifact ? '<div class="row test">' + icon('circle-check') + '全部 ' + m.tests + ' 项测试通过</div>' : '') +
+    '</div>'
+}
+function steerHtml(m, i) {
+  return '<div class="turn-prose turn-steer" data-message="' + i + '">' +
+    (m.text ? '<div class="bubble">' + esc(m.text) + '</div>' : '') + messageAttachments(m) + '</div>'
+}
+function standaloneDiffHtml(m, i) {
+  const c = diffCounts(m.lines)
+  const ext = fileType(m.file || '')
+  return '<details class="diff-fold" data-detail="diff-' + i + '" data-message="' + i + '"><summary>' +
+    '<span class="filetype" data-ext="' + esc(ext) + '">' + esc(ext.toUpperCase()) + '</span>' +
+    '<span class="fileName ellipsis grow">' + esc(m.file || '') + '</span>' +
+    '<span class="ok change">+' + c.added + '</span><span class="error change">−' + c.removed + '</span>' +
+    icon('chevron-right', 'arrow') +
+    '</summary><div class="diff-fold-body">' + diff(m, i) + (m.truncated ? '<p class="hint">差异已截断</p>' : '') + '</div></details>'
+}
+function turnProcessEntries(turn, ctx, finalIndex) {
+  const entries = []
+  let k = 0
+  for (const i of turn.indices) {
+    const m = s.messages[i]
+    if (m.role === 'plan') continue // 计划/审批卡保持可见，不藏进过程
+    if (m.role === 'user') {
+      if (m.steering) entries.push({ type: 'steer', m, i })
+      continue
+    }
+    if (m.role === 'diff') {
+      const tc = m.toolCallId || m.toolCallID || ctx.opsByDiffId.get(m.id)?.toolCallId || ''
+      if (!tc || !ctx.diffByTool.has(tc)) entries.push({ type: 'diff', m, i })
+      continue
+    }
+    if (m.role === 'assistant' || m.role === 'error') {
+      const isFinal = i === finalIndex
+      if (!isFinal && (String(m.text || '').trim() || m.tests)) entries.push({ type: 'prose', m, i })
+      for (const t of m.tools || []) entries.push({ type: 'tool', t, i, k: k++, path: toolPathOf(t, ctx) })
+    }
+  }
+  return entries
+}
+function turnProcessHtml(turn, ctx, entries) {
+  const running = data.busy.includes(id) && entries.some((e) => e.type === 'tool' && e.t && !e.t.done)
+  let summary, fullSummary
+  if (running) {
+    const tools = entries.filter((e) => e.type === 'tool').map((e) => e.t)
+    const at = tools.findLast((t) => !t.done) || tools[0]
+    summary = toolPurpose(at) + '  ' + Math.max(0, Math.round((Date.now() - turnStartTime(turn.key)) / 1000)) + 's'
+    fullSummary = summary
+  } else {
+    // 收起态显示紧凑动作概括（失败/步骤不被长文件名截断）；完整内容在 title 与展开后的工具行中。
+    summary = processSummaryCompact(entries)
+    fullSummary = processSummary(entries)
+  }
+  const rows = entries.map((e) => {
+    if (e.type === 'tool') return toolRowHtml(e.t, e.i, e.k, ctx)
+    if (e.type === 'prose') return processProseHtml(e.m, e.i)
+    if (e.type === 'diff') return standaloneDiffHtml(e.m, e.i)
+    if (e.type === 'steer') return steerHtml(e.m, e.i)
+    return ''
+  }).join('')
+  return '<details class="turn-process' + (running ? ' active' : '') + '" data-detail="turn-' + turn.start + '">' +
+    '<summary><span class="tools-head ellipsis" title="' + esc(fullSummary) + '">' + esc(summary) + '</span>' + icon('chevron-right', 'arrow') + '</summary>' +
+    '<div class="tool-list">' + rows + '</div></details>'
+}
+// 检查点面板 / 本轮文件审阅：复用 B 的 ReviewUI（独立模块），容器为现有 show 对话框。
+function afterCheckpointRestore() {
+  gitCwd = ''
+  gitInfo = { current: '', local: [] }
+  if (panelMode === 'files' && refreshFileScope()) void loadInspectorPanel()
+  render()
+  if (panelMode === 'changes') void loadInspectorPanel()
+  if (id && !draft) void refreshContext(id, true)
+}
+function openCheckpointPanel({ start = null, review = false } = {}) {
+  if (!s || draft) return toast('请先打开会话')
+  if (typeof window.ReviewUI?.renderCheckpoints !== 'function') return toast('审阅与检查点模块未加载')
+  const turns = typeof turnRanges === 'function' ? turnRanges() : []
+  const turn = start != null ? turns.find((t) => t.start === start) : turns[turns.length - 1]
+  const owner = id
+  const ctx = {
+    session: s,
+    start: turn?.start ?? 0,
+    end: turn?.end ?? Math.max(0, s.messages.length - 1),
+    messageId: (turn?.userIndex >= 0 ? s.messages[turn.userIndex]?.id : '') || '',
+    onRefresh: () => {},
+    onRestored: () => afterCheckpointRestore(),
+  }
+  const reviewHtml = review && turn ? window.ReviewUI.renderTurnReview(s, ctx.start, ctx.end) : ''
+  show('检查点 · ' + (s.title || ''), '<div id="reviewRoot" class="review-root">' + (reviewHtml || (review ? '<p class="hint">本轮没有可审阅的文件变更记录（仅覆盖有记录的 write/edit 改动）。</p>' : '')) + '<div class="rv-cp-loading"><p class="hint">正在读取检查点…</p></div></div>', null, null)
+  // 复用现有 #modal：用语义类交给 B 的 review-ui.css 宽屏布局；关闭/切换时统一清理，不写死内联宽度。
+  modal.classList.add('review-wide')
+  modal.dataset.reviewMode = review ? 'review' : 'checkpoints'
+  const root = modal.querySelector('#reviewRoot')
+  if (!root) return
+  // 审阅入口聚焦本轮审阅内容；检查点入口聚焦命名输入。
+  requestAnimationFrame(() => {
+    if (!modal.open || !root.isConnected) return
+    const target = review
+      ? (modal.querySelector('.rv-review .rv-file.active') || modal.querySelector('.rv-review .rv-mode.active') || modal.querySelector('.rv-review'))
+      : modal.querySelector('[data-rv-cpname]')
+    if (target?.focus) target.focus({ preventScroll: true })
+  })
+  window.ReviewUI.bind(root, ctx)
+  void (async () => {
+    let list = []
+    let unavailable = ''
+    try { list = await api('checkpoint_list', { id: owner }) } catch (e) { unavailable = (e && e.message) || '接口不可用' }
+    if (!root.isConnected || id !== owner || draft) return
+    const tmp = document.createElement('div')
+    tmp.innerHTML = window.ReviewUI.renderCheckpoints(ctx.session, Array.isArray(list) ? list : [], unavailable ? { unavailable } : {})
+    root.querySelector('.rv-cp-loading')?.replaceWith(tmp.firstElementChild)
+    localIcons(root)
+    // 检查点入口在列表渲染完成后聚焦命名输入（审阅入口已聚焦审阅区，不抢焦点）。
+    if (!review && modal.open && root.isConnected) modal.querySelector('[data-rv-cpname]')?.focus({ preventScroll: true })
+  })()
+}
+function turnFinalHtml(m, i, turn) {
+  const blocks = bashBlocks(m.text)
+  const busy = data.busy.includes(id)
+  const changesHtml = typeof window.TurnChanges?.render === 'function' ? window.TurnChanges.render(s, turn.start, turn.end) || '' : ''
+  const hasChanges = !!(turn.userMsg?.turnChanges && turn.userMsg.turnChanges.status && turn.userMsg.turnChanges.status !== 'none' && Array.isArray(turn.userMsg.turnChanges.files) && turn.userMsg.turnChanges.files.length)
+  const controls = '<div class="controls">' + ib('copy', 'copy', '复制回复', i) +
+    (m.id && !busy ? ib('forkturn', 'git-fork', '从此处创建分支', i) : '') +
+    (hasChanges ? ib('turnreview', 'columns-2', '审阅本轮文件变更', turn.start, 'tiny') : '') +
+    (!busy ? ib('checkpoints', 'bookmark', '检查点…', turn.start, 'tiny') : '') +
+    (m.role === 'error' ? btn('modelsettings', '连接模型', 'link') : '') + '</div>'
+  return '<div data-message="' + i + '" class="turn-final">' +
+    '<div class="md ' + (m.role === 'error' ? 'error' : '') + '">' + (m.role === 'error' ? rich(m.text) : assistantRich(m.text)) + '</div>' +
+    (blocks.length ? '<div class="row run-blocks">' + blocks.map((command) => btn('runblock', icon('play') + '运行命令', 'outline tiny', JSON.stringify({ command, cwd: s.cwd }))).join('') + '</div>' : '') +
+    (m.tests ? '<div class="row test">' + icon('circle-check') + '全部 ' + m.tests + ' 项测试通过</div>' : '') +
+    (m.artifact ? artifactCard(m.artifact, i) : '') +
+    (changesHtml ? '<div class="turn-changes-slot" data-turn-changes="' + esc(turn.key) + '">' + changesHtml + '</div>' : '') +
+    controls +
+    turnActions(turn.userMsg || m, i) +
+    '</div>'
+}
+function turnFallbackControls(turn) {
+  const busy = data.busy.includes(id)
+  let lastIdx = -1
+  for (const i of turn.indices) {
+    const m = s.messages[i]
+    if (m.role === 'assistant' || m.role === 'error') lastIdx = i
+  }
+  if (lastIdx < 0) return ''
+  const m = s.messages[lastIdx]
+  return '<div class="controls">' + (m.id && !busy ? ib('forkturn', 'git-fork', '从此处创建分支', lastIdx) : '') +
+    (!busy ? ib('checkpoints', 'bookmark', '检查点…', turn.start, 'tiny') : '') + '</div>' +
+    turnActions(turn.userMsg || m, lastIdx)
+}
+function turnHtml(turn, live) {
+  if (live) return turn.indices.map((i) => messageView(s.messages[i], i, turn.userMsg)).join('')
+  const ctx = turnContext(turn)
+  const finalIndex = turnFinalIndex(turn)
+  const entries = turnProcessEntries(turn, ctx, finalIndex)
+  const plans = turn.indices.filter((i) => s.messages[i].role === 'plan')
+  const processHtml = entries.length ? turnProcessHtml(turn, ctx, entries) : ''
+  const userHtml = turn.userIndex >= 0 ? '<div data-message="' + turn.userIndex + '" class="turn-user">' + userMessage(s.messages[turn.userIndex], turn.userIndex) + '</div>' : ''
+  const plansHtml = plans.map((i) => '<div data-message="' + i + '">' + planCard(s.messages[i]) + '</div>').join('')
+  // 面向用户的独立 artifact（含无正文的纯产物消息）默认在过程之外，按消息顺序只出现一次；
+  // 保留 data-message 锚点与 artifactCard 操作，不复制过程正文；工具原始输出仍归工具行。
+  const artifactIdx = turn.indices.filter((i) => i !== finalIndex && s.messages[i]?.role === 'assistant' && s.messages[i].artifact)
+  const artifactsHtml = artifactIdx
+    .map((i) => {
+      const m = s.messages[i]
+      return '<div data-message="' + i + '" class="turn-artifact">' + artifactCard(m.artifact, i) +
+        (m.tests ? '<div class="row test">' + icon('circle-check') + '全部 ' + m.tests + ' 项测试通过</div>' : '') +
+        '</div>'
+    })
+    .join('')
+  const finalHtml = finalIndex != null ? turnFinalHtml(s.messages[finalIndex], finalIndex, turn) : ''
+  // 无最终正文的轮次（仅工具/中断）也要把轮末文件汇总插在过程之后、controls 之前，每轮只调用一次。
+  const fallbackChanges = finalIndex == null && typeof window.TurnChanges?.render === 'function' ? window.TurnChanges.render(s, turn.start, turn.end) || '' : ''
+  const fallback = finalIndex == null
+    ? (fallbackChanges ? '<div class="turn-changes-slot" data-turn-changes="' + esc(turn.key) + '">' + fallbackChanges + '</div>' : '') + turnFallbackControls(turn)
+    : ''
+  const who = (processHtml || finalHtml || artifactsHtml) && turn.userIndex >= 0 ? '<div class="who">' + logo + '</div>' : ''
+  return '<section class="turn" data-turn="' + esc(turn.key) + '">' + userHtml + plansHtml + who + processHtml + artifactsHtml + finalHtml + fallback + '</section>'
+}
+function revealMessageEl(i) {
+  const el = feed.querySelector('[data-message="' + i + '"]')
+  if (!el) return null
+  let p = el.parentElement
+  while (p && p !== feed) {
+    if (p.tagName === 'DETAILS' && !p.open) p.open = true
+    p = p.parentElement
+  }
+  return el
+}
+
 let actLayout = { groups: [], live: null }
 let lastLiveStart = -2, lastBusy = false, liveDirty = false
 function refreshLayout() { actLayout = activityLayout() }
@@ -805,6 +1836,9 @@ function renderLive() {
   const open = [...box.querySelectorAll('[open][data-detail]')].map((x) => x.dataset.detail)
   box.innerHTML = actLayout.live ? calls(actLayout.live, { live: true }) : ''
   for (const key of open) { const d = box.querySelector('[data-detail="' + key + '"]'); if (d) d.open = true }
+  // 空闲且无实时工具组时隐藏 live-area（避免空容器占位）；运行中即使尚无工具也保留小龙区域。
+  const area = box.parentElement
+  if (area) area.hidden = !actLayout.live && !data.busy.includes(id)
   localIcons(box)
 }
 // Editing stays local until send. Keep any unfinished composer text for
@@ -939,8 +1973,10 @@ function userMessage(m, i) {
     esc(age < 1 ? '刚刚' : age < 60 ? age + ' 分钟前' : time.toLocaleString('zh-CN', {
       month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })) + '</time>' : ''
   const canChange = m.id && !m.steering && !data.busy.includes(id) && !editingTurn()
+  // 同一轮的回复末尾已有「从此处创建分支」（语义相同）：有回复时用户消息不再重复放分支按钮；
+  // 无回复/被中断等没有回复末尾入口的轮次仍保留用户消息上的分支入口。
   return (m.text ? '<div class="bubble">' + esc(m.text) + '</div>' : '') + messageAttachments(m) + '<div class="user-actions">' + stamp +
-    (canChange ? ib('forkturn', 'git-fork', '从本轮回复后创建分支', i) +
+    (canChange ? (turnHasReplyAfter(i) ? '' : ib('forkturn', 'git-fork', '从本轮回复后创建分支', i)) +
       ib('rewind', 'rotate-ccw', '回退到发送这条消息之前', i) +
       ib('editturn', 'pencil', '编辑并重新发送', i) : '') +
     ib('copy', 'copy', '复制消息', i) + '</div>'
@@ -979,12 +2015,14 @@ function thread() {
       timeline() +
       '</div>'
     )
-  const turns = new Map()
-  for (const m of s.messages) if (m.role === 'user' && !m.steering) turns.set(m.turnId || m.id, m)
   refreshLayout()
-  return banner + s.messages.map((m, i) => messageView(m, i, turns.get(m.turnId || m.id))).join('') +
+  const busy = data.busy.includes(id)
+  const turns = turnRanges()
+  // 运行中的最后一轮沿用逐条消息渲染（实时工具组在底部 live-area 展示小龙与当前动作），
+  // 轮结束后整轮归并为「过程摘要 + 最终回答 + 轮末文件汇总」，不重复。
+  return banner + turns.map((t, idx) => turnHtml(t, busy && idx === turns.length - 1)).join('') +
     '<div id="timeline">' + timeline() + '</div>' +
-    '<div id="live-area"><div id="live-group"></div></div>'
+    '<div id="live-area"' + (busy ? '' : ' hidden') + '><div id="live-group"></div></div>'
 }
 const currentRun = () => history || (s.lastRun?.workflowId === current()?.id ? s.lastRun : null)
 const badgeOf = (c) =>
@@ -1024,9 +2062,13 @@ function timeline() {
   const idx = childIndexes()
   const runId = run?.id || s.lastRun?.id
   const done = items.filter((x) => x.status === 'completed').length
+  // 非 Flow 计划：会话当前未运行时，历史遗留的 in_progress/retrying 只表示「上次记录」，
+  // 不显示旋转图标或「执行中」语义（与右栏 R 的 historical 处理一致）。
+  const live = isFlow || !!data.busy?.includes(id)
   const rows = items
     .map((item) => {
       const status = item.status || 'pending'
+      const historical = !live && (status === 'in_progress' || status === 'retrying')
       const kids = isFlow
         ? idx.roots.filter((c) => c.runId === runId && c.nodeId === item.id)
         : idx.byStep.get(item.id) || []
@@ -1035,7 +2077,7 @@ function timeline() {
       const prog = item.progress
       return (
         '<div class="tl-item ' +
-        esc(status) +
+        esc(historical ? 'historical' : status) +
         '" data-tl="' +
         esc(item.id) +
         '"><button type="button" class="tl-dot" data-a="' +
@@ -1043,9 +2085,9 @@ function timeline() {
         '" data-v="' +
         esc(item.id) +
         '" title="' +
-        esc((label[status] || status) + ' · 点击在右栏定位') +
+        esc((historical ? '上次记录：' : '') + (label[status] || status) + ' · 点击在右栏定位') +
         '">' +
-        icon(symbol[status] || 'circle') +
+        icon(historical ? 'history' : symbol[status] || 'circle') +
         '</button><div class="tl-body"><div class="tl-title"><span class="ellipsis">' +
         esc(item.title || item.id) +
         '</span>' +
@@ -1058,7 +2100,7 @@ function timeline() {
             (prog.total ? ' · ' + (prog.done ?? 0) + '/' + prog.total : '') +
             '</div>'
           : '') +
-        kids.map((c) => childDot(c, idx.byParent)).join('') +
+        kids.map((c) => childDot(c, idx.byParent, live)).join('') +
         (isFlow && item.artifact ? artifactCard(item.artifact, 'tl-' + item.id) : '') +
         '</div></div>'
       )
@@ -1079,23 +2121,25 @@ function timeline() {
     '</div></details>'
   )
 }
-function childDot(c, byParent) {
+function childDot(c, byParent, live = true) {
   const descendants = byParent.get(c.id) || []
+  const status = c.status || 'pending'
+  const historical = !live && (status === 'in_progress' || status === 'retrying')
   return (
     '<div class="tl-child ' +
-    esc(c.status) +
+    esc(historical ? 'historical' : status) +
     '"><button type="button" class="tl-dotbtn" data-a="log" data-v="' +
     esc(c.id) +
     '">' +
-    icon(symbol[c.status] || 'bot') +
+    icon(historical ? 'history' : symbol[status] || 'bot') +
     '<span class="ellipsis">' +
     esc(childName(c)) +
     '</span>' +
     badgeOf(c) +
     '<small>' +
-    esc(label[c.status] || c.status) +
+    esc((historical ? '上次记录：' : '') + (label[status] || status)) +
     '</small></button>' +
-    descendants.map((x) => childDot(x, byParent)).join('') +
+    descendants.map((x) => childDot(x, byParent, live)).join('') +
     '</div>'
   )
 }
@@ -1139,19 +2183,30 @@ function chapterBar() {
   )
 }
 function turnActions(m, i) {
-  if (!m.actions?.length || dismissedActions.has(m.turnId)) return ''
-  const usage = s.messages.slice(i + 1).findLast((x) => x.usage)?.usage
+  const rawActions = Array.isArray(m.actions) ? m.actions : []
+  if (!rawActions.length && dismissedActions.has(m.turnId)) return ''
+  if (rawActions.length && dismissedActions.has(m.turnId)) return ''
+  // 轮末已有文件汇总（turnChanges 会渲染）时，「查看变更」与汇总重复 → 去掉；
+  // 仅在有实际可操作项或有意义用量（>0）时展示该栏；无动作且用量为 0/缺失时不出现独立空栏。
+  const hasSummary = !!(m.turnChanges && m.turnChanges.status && m.turnChanges.status !== 'none')
+  const actions = rawActions.filter((a) => !(hasSummary && a.action === 'panel' && a.value === 'changes' && /查看变更/.test(a.label || '')))
+  const at = s.messages.indexOf(m)
+  const usage = s.messages.slice(at >= 0 ? at : 0, Math.max(0, i) + 1).findLast((x) => x.usage)?.usage
+  const tokens = usage?.totalTokens
+  const hasUsage = Number.isFinite(tokens) // 含 0：有动作时准确显示 tokens 0
+  const meaningfulUsage = hasUsage && tokens > 0
+  if (!actions.length && !meaningfulUsage) return ''
   return (
     '<div class="turn-actions">' +
-    m.actions.map((a) => btn(a.action, a.label, 'outline tiny', a.value || '')).join('') +
-    (usage?.totalTokens != null ? '<small>tokens ' + usage.totalTokens + '</small>' : '<small>用量未知</small>') +
-    ib('dismissactions', 'x', '关闭后续动作', m.turnId, 'tiny') +
+    actions.map((a) => btn(a.action, a.label, 'outline tiny', a.value || '')).join('') +
+    (hasUsage ? '<small>tokens ' + tokens + '</small>' : '<small>用量未知</small>') +
+    (actions.length ? ib('dismissactions', 'x', '关闭后续动作', m.turnId, 'tiny') : '') +
     '</div>'
   )
 }
 function messageView(m, i, turn) {
   const next = s.messages[i + 1]
-  const end = !next || next.turnId !== m.turnId
+  const end = !next || turnKeyAt(i + 1) !== turnKeyAt(i)
   return '<div data-message="' + i + '">' + messageBody(m, i) + (end ? turnActions(turn || m, i) : '') + '</div>'
 }
 const approvalLabel = { drafting: '草稿', awaiting: '待批准', approved: '已批准', closed: '已结束' }
@@ -1185,7 +2240,7 @@ function messageBody(m, i) {
   let prev = i - 1
   while (prev >= 0 && (s.messages[prev].steering || ['diff', 'plan'].includes(s.messages[prev].role))) prev--
   const start = prev < 0 || s.messages[prev].role === 'user'
-  const end = !s.messages[i + 1] || s.messages[i + 1].role === 'user'
+  const end = !s.messages[i + 1] || turnKeyAt(i + 1) !== turnKeyAt(i)
   // 回复下方不再重复「从当前会话创建分支」（顶部已有整会话入口）：改为从此条回复处分叉。
   const controls = end
     ? '<div class="controls">' + ib('copy', 'copy', '复制回复', i) +
@@ -1201,7 +2256,7 @@ function messageBody(m, i) {
   const blocks = bashBlocks(m.text)
   return (
     (start ? '<div class="who">' + logo + '</div>' : '') +
-    '<div class="md ' + (m.role === 'error' ? 'error' : '') + '">' + rich(m.text) + '</div>' +
+    '<div class="md ' + (m.role === 'error' ? 'error' : '') + '">' + (m.role === 'error' ? rich(m.text) : assistantRich(m.text)) + '</div>' +
     (blocks.length
       ? '<div class="row run-blocks">' +
         blocks.map((command) => btn('runblock', icon('play') + '运行命令', 'outline tiny', JSON.stringify({ command, cwd: s.cwd }))).join('') +
@@ -1231,13 +2286,8 @@ function refreshFileScope() {
   return true
 }
 function inspector() {
-  if (previewData && panelMode !== 'files') {
-    if (previewData.path) filePath = previewParentPath(previewData)
-    fileItems = null
-    previewData = null
-    filePreview = null
-    if (terminalMax) { terminalMax = false; applyTerminalMax() }
-  }
+  // 预览只由 wyrmClosePreview / 切会话关闭：切到其他标签页时保留 previewData，
+  // 回到文件页可继续原来的预览（B22）。
   refreshFileScope()
   capturePanelScroll()
   const oldScroll = $('.dag-scroll')
@@ -1337,8 +2387,9 @@ async function loadInspectorPanel() {
     } else if (panelMode === 'terminal') {
       const tabs = (data.terminals || []).filter((t) => t.sessionId === id)
       if (!tabs.some((tab) => tab.terminalId === terminalId)) terminalId = tabs[0]?.terminalId || ''
-      if (terminalId && !terminalBuffers.has(terminalId)) void readTerminal(id, terminalId)
       const active = tabs.find((t) => t.terminalId === terminalId)
+      // 启动失败的终端条目不渲染 xterm 表面，也不读取缓冲（否则会弹「终端不存在或不属于当前会话」）。
+      if (terminalId && !active?.failed && !terminalBuffers.has(terminalId)) void readTerminal(id, terminalId)
       window.TerminalModule?.disposeAll()
       box.innerHTML = terminalPanelHtml(tabs, active)
       applyTerminalMax()
@@ -1397,6 +2448,7 @@ window.wyrmTogglePreviewMax = () => {
   }
 }
 window.wyrmClosePreview = () => {
+  window.ImageViewer?.close?.()
   window.PreviewWorkspace?.clear()
   if (previewData?.path) filePath = previewParentPath(previewData)
   fileItems = null
@@ -1408,8 +2460,11 @@ window.wyrmClosePreview = () => {
 window.wyrmRefreshPreview = () => loadInspectorPanel()
 window.wyrmPreviewMaximized = () => terminalMax
 window.wyrmOpenFilePreview = async (relativePath) => {
+  const owner = id, scope = fileScope()
   try {
-    const preview = await api('preview_file', { relativePath })
+    const preview = await api('preview_file', { relativePath }, owner)
+    // 请求在途时切了会话/目录：旧响应不得把预览开进新会话。
+    if (id !== owner || fileScope() !== scope) return
     filePreview = preview
     window.PreviewWorkspace?.open(preview)
   } catch (error) { toast('打开预览失败：' + error.message) }
@@ -1457,7 +2512,12 @@ async function readTerminal(owner, key) {
 }
 function terminalPatch(p) {
   const state = terminalBuffers.get(p.terminalId)
-  if (!state || (p.sequence && p.sequence <= state.sequence)) return
+  if (!state) {
+    // 缓冲尚未建立（如启动失败/立即退出提示先到）：转交 B 的终端提示缓存，避免丢弃。
+    window.wyrmTerminalNotice?.(p)
+    return
+  }
+  if (p.sequence && p.sequence <= state.sequence) return
   state.sequence = p.sequence || state.sequence
   state.pending?.push(p)
   state.text = (state.text + p.data).slice(-200000)
@@ -1583,6 +2643,133 @@ function childTree() {
   }
   return html
 }
+// ── Flow 运行历史（A）：以 flow_run_list 为权威，按当前工作流 + 当前会话筛选；状态与可恢复项对齐 B 的运行恢复 ──
+const FLOW_RUN_STATUS = { waiting: '等待人工', ready: '待恢复', interrupted: '已中断', failed: '失败', rejected: '已拒绝', cancelled: '已取消', completed: '已完成', running: '运行中' }
+const FLOW_RUN_RESUMABLE = new Set(['waiting', 'ready', 'interrupted', 'failed'])
+let flowRunsState = { key: '', seq: 0, loading: false, runs: null, error: '', at: 0 }
+const flowRunsKey = (w) => String(id || '') + '|' + String(w?.id || '')
+function flowPanelActiveFor(w) {
+  return (browsing() && mode === 'flows' && current()?.id === w.id) || (!browsing() && flowSession && current()?.id === w.id)
+}
+async function loadFlowRuns(w) {
+  const key = flowRunsKey(w)
+  const seq = ++flowRunsState.seq
+  flowRunsState = { key, seq, loading: true, runs: flowRunsState.key === key ? flowRunsState.runs : null, error: '', at: flowRunsState.at }
+  try {
+    const list = await api('flow_run_list')
+    if (seq !== flowRunsState.seq || flowRunsKey(current()) !== key) return // 过期回包不串页
+    flowRunsState = { key, seq, loading: false, runs: Array.isArray(list) ? list : [], error: '', at: Date.now() }
+  } catch (e) {
+    if (seq !== flowRunsState.seq || flowRunsKey(current()) !== key) return
+    flowRunsState = { key, seq, loading: false, runs: [], error: (e && e.message) || String(e), at: Date.now() }
+  }
+  if (flowPanelActiveFor(w)) {
+    inspector()
+    localIcons($('#inspector'))
+  }
+}
+function ensureFlowRuns(w) {
+  const key = flowRunsKey(w)
+  const st = flowRunsState
+  if (st.key === key && (st.loading || (st.runs && Date.now() - st.at < 3000))) return
+  if (st.key === key && st.loading) return
+  void loadFlowRuns(w)
+}
+function flowRunTime(ts) {
+  return ts
+    ? new Date(ts).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+    : ''
+}
+function flowHistoryHtml(w) {
+  ensureFlowRuns(w)
+  const key = flowRunsKey(w)
+  const st = flowRunsState.key === key ? flowRunsState : null
+  const flowRuns = (st?.runs || [])
+    .filter((r) => r && r.runId && (r.workflowId || r.workflow?.id) === w.id && (r.sessionId ?? r.owner ?? null) === id)
+    .sort((a, b) => (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0))
+  const flowRows = flowRuns
+    .map((r) => {
+      const status = String(r.status || '')
+      const label = FLOW_RUN_STATUS[status] || status || '未知'
+      const node = r.waiting?.nodeId || r.rejectedNode?.nodeId || ''
+      const date = flowRunTime(r.updatedAt || r.createdAt)
+      const canResume = FLOW_RUN_RESUMABLE.has(status)
+      return (
+        '<div class="run-row flow-run-row" data-run-status="' + esc(status) + '">' +
+        '<button type="button" class="nav runlist flow-run-open' + (history?.id === r.runId ? ' active' : '') + '" data-a="flowrunopen" data-v="' +
+        esc(r.runId) + '" data-wf="' + esc(w.id) + '" title="在画布中查看该运行详情（' + esc(r.runId) + '）">' +
+        icon('file-clock') +
+        '<span class="ellipsis grow">' + esc(label + (node ? ' · ' + node : '')) + '</span>' +
+        (date ? '<small>' + esc(date) + '</small>' : '') +
+        '</button>' +
+        (canResume ? btn('flowresume', icon('play') + '继续运行', 'outline tiny', r.runId, '按该运行快照继续（跳过已完成节点）') : '') +
+        '</div>'
+      )
+    })
+    .join('')
+  // 旧版工作流运行（uuid / 非 fr- 前缀）保留既有 history/resume 路径。
+  const legacyRows = s.runs
+    .map((x) => (typeof x === 'string' ? { id: x } : x))
+    .filter((run) => run && run.id && !String(run.id).startsWith('fr-'))
+    .map((run) => {
+      const title = run.title || '运行 ' + run.id.slice(0, 8)
+      const date = flowRunTime(run.time)
+      return btn(
+        'history',
+        icon('file-clock') +
+          '<span class="ellipsis grow">' +
+          esc(title) +
+          '</span>' +
+          (date ? '<small>' + esc(date) + '</small>' : ''),
+        'nav runlist ' + (run.id === history?.id ? 'active' : ''),
+        run.id,
+        title,
+      )
+    })
+    .join('')
+  const loadingHint = !st || (st.loading && !st.runs) ? '<p class="hint">正在读取运行记录…</p>' : ''
+  const errorHint = st?.error ? '<p class="hint">读取运行记录失败：' + esc(st.error) + '</p>' : ''
+  const empty = !loadingHint && !errorHint && !flowRows && !legacyRows ? '<p class="hint">当前会话还没有运行记录</p>' : ''
+  return loadingHint + errorHint + empty + flowRows + legacyRows
+}
+// 与 B 的 flow-ui 画布对齐：{ recovery:true, runId } 直接只读查看该运行快照/产物；
+// 继续运行走 { recovery:true } 的恢复列表并触发 B 的 fc-recover-run（复用 B 的 resumeRun 语义与拦截）。
+async function openFlowRunInCanvas(workflowId, runId, { resume = false } = {}) {
+  if (!workflowId || !runId) return
+  if (typeof window.openFlowCanvas !== 'function') return toast('画布组件未加载')
+  const target = data.workflows.find((x) => x.id === workflowId)
+  const nameMismatch = () => {
+    const dlg = document.querySelector('#flowx')
+    if (!dlg?.open) return false
+    const nameInput = dlg.querySelector('.fx-name')
+    return !!(target && nameInput && nameInput.value && nameInput.value !== target.name)
+  }
+  if (resume) {
+    await window.openFlowCanvas(workflowId, { recovery: true })
+    if (nameMismatch()) return toast('当前画布有未保存更改或正在编辑其他工作流，请先保存或关闭后再继续该运行')
+    const dlg = document.querySelector('#flowx')
+    if (!dlg?.open) return
+    let runBtn = null
+    for (let i = 0; i < 60; i++) {
+      runBtn = dlg.querySelector('.fx-recoverpop [data-run-id="' + CSS.escape(runId) + '"] [data-a="fc-recover-run"]')
+      if (runBtn) break
+      await new Promise((r) => setTimeout(r, 50))
+    }
+    if (!runBtn) return toast('该运行当前不可恢复')
+    runBtn.click()
+    return
+  }
+  await window.openFlowCanvas(workflowId, { recovery: true, runId })
+  if (nameMismatch()) return toast('当前画布有未保存更改或正在编辑其他工作流，请先保存或关闭后再查看该运行')
+  const dlg = document.querySelector('#flowx')
+  if (!dlg?.open) return
+  let shown = false
+  for (let i = 0; i < 60; i++) {
+    if (dlg.querySelector('.fx-histview:not([hidden])')) { shown = true; break }
+    await new Promise((r) => setTimeout(r, 50))
+  }
+  if (!shown) toast('该运行不属于当前工作流或已不可用')
+}
 function flowPanel() {
   const w = current(),
     r = currentRun()
@@ -1594,8 +2781,8 @@ function flowPanel() {
     icon('workflow') +
     esc(w.name) +
     '<span class="grow"></span>' +
-    ib('derive', 'copy-plus', '派生工作流') +
-    ib('opencanvas', 'pen-line', '打开画布', w.id) +
+    ib('opencanvas', 'pen-line', '编辑工作流', w.id, 'flow-edit') +
+    ib('flowmore', 'ellipsis', '更多操作', w.id, 'flow-more') +
     '</h3><p class="hint">' +
     esc(w.description) +
     '</p>' +
@@ -1610,7 +2797,7 @@ function flowPanel() {
           ? artifactCard(selected.artifact, 'node')
           : '<pre class="output">' + esc(selected.output || JSON.stringify(selected, null, 2)) + '</pre>')
       : '') +
-    '<p class="flow-buttons">' +
+    '<div class="flow-buttons">' +
     btn('run', icon('play') + '运行工作流', 'primary wide') +
     (browsing()
       ? btn('flow-session', icon('messages-square') + '在会话中打开', 'outline wide flow-open')
@@ -1618,38 +2805,10 @@ function flowPanel() {
     (history && history.status !== 'completed'
       ? btn('resume', icon('rotate-cw') + '继续运行（从已完成节点续跑）', 'outline wide', history.id)
       : '') +
-    '</p><div class="row flow-manage">' + btn('flowpublish', icon('plug-zap') + '发布为工具', 'outline tiny', w.id) +
-    btn('flowarchive', icon('archive') + '归档', 'outline tiny', w.id) +
-    btn('flowdelete', icon('trash-2') + '删除', 'outline tiny danger', w.id) +
-    btn('flowarchived', icon('history') + '已归档', 'outline tiny') + '</div></div><div class="section"><h3>' +
+    '</div></div><div class="section"><h3>' +
     icon('history') +
     '运行历史</h3>' +
-    (s.runs.length ? '' : '<p class="hint">当前会话还没有运行记录</p>') +
-    s.runs
-      .map((x) => {
-        const run = typeof x === 'string' ? { id: x } : x
-        const title = run.title || '运行 ' + run.id.slice(0, 8)
-        const date = run.time
-          ? new Date(run.time).toLocaleString('zh-CN', {
-              month: 'numeric',
-              day: 'numeric',
-              hour: '2-digit',
-              minute: '2-digit',
-            })
-          : ''
-        return btn(
-          'history',
-          icon('file-clock') +
-            '<span class="ellipsis grow">' +
-            esc(title) +
-            '</span>' +
-            (date ? '<small>' + esc(date) + '</small>' : ''),
-          'nav runlist ' + (run.id === history?.id ? 'active' : ''),
-          run.id,
-          title,
-        )
-      })
-      .join('') +
+    flowHistoryHtml(w) +
     '</div>'
   )
 }
@@ -1780,10 +2939,7 @@ function directoryRows() {
       '</h2><p>' +
       (searching ? '换个关键词，或清空搜索查看全部。' : spec.hint) +
       '</p>' +
-      (searching
-        ? btn('clearquery', '清空搜索', 'outline')
-        : btn(spec.action, icon('plus') + spec.add, 'primary') +
-          (mode === 'flows' ? ' ' + btn('flowarchived', icon('history') + '已归档工作流', 'outline') : '')) +
+      (searching ? btn('clearquery', '清空搜索', 'outline') : '') +
       '</div>'
     )
   }
@@ -1818,29 +2974,44 @@ function directoryRows() {
     })
     .join('')
 }
+// 目录计数与当前可见结果同一数据源；搜索分页时显示“已显示 N+”（可继续加载更多），不臆造总数。
+function directoryCount() {
+  const items = visibleItems()
+  const more = mode === 'search' && !!searchCursor
+  return { total: items.length, more, label: items.length + (more ? '+' : '') }
+}
+function syncDirectoryCount() {
+  const c = directoryCount()
+  const tag = $('#top .tag')
+  if (tag) {
+    tag.textContent = c.label
+    if (c.more) tag.title = '已显示 ' + c.total + ' 条，还有更多'
+    else tag.removeAttribute('title')
+  }
+  layout.classList.toggle('emptyCatalog', !c.total)
+  return c
+}
 function renderDirectory() {
   const spec = directories[mode]
-  const total = catalogItems().length
+  const count = directoryCount()
+  const total = count.total
   const fresh = directory.dataset.mode !== mode || !directory.querySelector('#query')
-  const left = ib(
-    'left',
-    'panel-left',
-    '显示导航',
-    '',
-    layout.classList.contains('leftOff') ? '' : 'mobileOnly',
-  )
+  const leftOff = layout.classList.contains('leftOff')
+  const rightOff = layout.classList.contains('rightOff')
+  const focusKey = topFocusKey()
   $('#top').innerHTML =
-    left +
+    paneToggleButton('left', leftOff ? '' : 'mobileOnly') +
     ib('chat', 'arrow-left', '返回会话') +
     '<h1 class="ellipsis">' +
     spec.title +
-    '</h1><span class="tag">' +
-    total +
+    '</h1><span class="tag"' +
+    (count.more ? ' title="已显示 ' + total + ' 条，还有更多"' : '') +
+    '>' +
+    esc(count.label) +
     '</span><span class="grow"></span>' +
-    (spec.action && total ? btn(spec.action, icon('plus') + spec.add, 'primary catalog-add') : '') +
-    (total
-      ? ib('right', 'panel-right', '显示详情', '', layout.classList.contains('rightOff') ? '' : 'mobileOnly')
-      : '')
+    (spec.action ? btn(spec.action, icon('plus') + spec.add, 'primary catalog-add') : '') +
+    (total ? paneToggleButton('right', rightOff ? '' : 'mobileOnly') : '')
+  restoreTopFocus(focusKey)
   if (fresh) {
     directory.dataset.mode = mode
     directory.innerHTML =
@@ -1853,6 +3024,7 @@ function renderDirectory() {
       '" value="' +
       esc(query) +
       '"></label>' +
+      (mode === 'flows' ? btn('flowarchived', icon('history') + '已归档', 'outline catalog-archived', '', '已归档工作流') : '') +
       ib('catalog-refresh', 'refresh-cw', '刷新目录') +
       '</div><div id="matches" aria-live="polite"></div><div id="directoryTimeline"></div></div>'
     directory.scrollTop = 0
@@ -1871,21 +3043,19 @@ function resourcePanel() {
     '<div class="section resource-panel"><h3>' +
     icon(directories[mode].icon) +
     esc(item.name) +
+    '<span class="grow"></span>' +
+    ib('resmore', 'ellipsis', '更多操作', item.name, 'res-more') +
     '</h3>' +
     (skill
       ? '<p class="hint">将技能命令插入当前会话，补充任务后发送。</p><pre class="output">' +
         esc('/skill:' + item.name) +
         '</pre>' +
-        btn('use-skill', icon('message-square-plus') + '在会话中使用', 'primary wide', item.name) +
-        btn('editskill', icon('pencil') + '编辑技能', 'outline wide', item.name) +
-        btn('deleteskill', icon('trash-2') + '移除技能', 'outline wide danger', item.name)
+        btn('use-skill', icon('message-square-plus') + '在会话中使用', 'primary wide', item.name)
       : '<p class="hint">' +
         esc(item.description) +
         '</p>' +
         (item.status ? '<p class="hint">连接状态 · ' + esc({ registered: '已注册', available: '可用', failed: '失败', connecting: '连接中' }[item.status] || item.status) + '</p>' : '') +
-        btn('testmcp', icon('plug-zap') + '测试连接', 'outline wide', item.name) +
-        btn('editmcp', icon('pencil') + '编辑配置', 'outline wide', item.name) +
-        btn('togglemcp', item.enabled ? '停用服务' : '启用服务', 'outline wide', item.name) +
+        btn('testmcp', icon('plug-zap') + '测试连接', 'primary wide', item.name) +
         (item.exposure
           ? '<p class="hint">工具加载方式 · ' +
             esc(
@@ -1896,7 +3066,6 @@ function resourcePanel() {
             '</p>'
           : '') +
         '<p class="hint">注册信息不代表当前连接状态。</p>' +
-        btn('deletemcp', icon('trash-2') + '移除服务器', 'outline wide danger', item.name) +
         btn('chat', icon('messages-square') + '返回会话', 'outline wide')) +
     '</div><div class="section resource-panel"><h3>' +
     icon('folder') +
@@ -1913,6 +3082,7 @@ function openDirectory(next) {
   mode = next
   flowSession = false
   history = null
+  historyReqSeq++
   nodeId = ''
   query = ''
   hits = null
@@ -1920,6 +3090,7 @@ function openDirectory(next) {
   searchCursor = null
   closePanels()
   layout.classList.remove('rightOff')
+  savePanePrefs()
   directory.scrollTop = 0
   render()
 }
@@ -1955,6 +3126,7 @@ async function filterDirectory(value) {
     }
   }
   $('#matches').innerHTML = directoryRows()
+  syncDirectoryCount()
   inspector()
   refreshTimeline()
   draw()
@@ -2019,7 +3191,10 @@ async function loadGitInfo(force = false) {
     gitInfo = info
     if (draft && !info.current && !draft.branch) draft.independent = false
     if (!browsing()) renderWorkspace()
-  } catch {}
+  } catch {
+    // 读取失败（如服务刚启动/临时断开）不锁死：清掉键让后续 render 重试。
+    if (gitCwd === key) gitCwd = ''
+  }
 }
 // Branch display can go stale after terminal git ops or another session sharing
 // the directory switches branches; refresh on focus and after terminal input.
@@ -2085,12 +3260,15 @@ function placeContextPopover() {
   const anchor = contextAnchor()
   if (!anchor || !anchor.getClientRects().length || panel.dataset.owner !== id || browsing()) return closeContextPopover()
   anchor.setAttribute('aria-expanded', 'true')
+  const z = uiScale()
   const r = anchor.getBoundingClientRect()
-  const w = panel.offsetWidth, h = panel.offsetHeight
-  const left = Math.max(8, Math.min(r.right - w, innerWidth - w - 8))
-  const top = r.top >= h + 16 ? r.top - h - 8 : Math.max(8, Math.min(r.bottom + 8, innerHeight - h - 8))
-  panel.style.left = left + 'px'
-  panel.style.top = top + 'px'
+  // offsetWidth/Height 是缩放层本地像素；换算成视口像素后再定位，最后把 left/top 除回本地像素。
+  const w = panel.offsetWidth * z, h = panel.offsetHeight * z
+  const m = 8 * z, g = 16 * z
+  const left = Math.max(m, Math.min(r.right - w, innerWidth - w - m))
+  const top = r.top >= h + g ? r.top - h - m : Math.max(m, Math.min(r.bottom + m, innerHeight - h - m))
+  panel.style.left = left / z + 'px'
+  panel.style.top = top / z + 'px'
 }
 const contextLabels = {
   messages: '对话消息', results: '工具结果', summaries: '历史摘要',
@@ -2147,6 +3325,9 @@ function drawContextPopover() {
         '<span>' + names.length + '</span></summary><ul>' + names.map((name) => '<li>' + esc(name) + '</li>').join('') + '</ul></details>'
     }
     if (!busy && u.tokens > 0 && s.messages.length) html += '<button type="button" class="outline wide" data-a="compactnow">' + icon('archive') + '立即压缩</button>'
+  }
+  if (u && !u.error && typeof window.ContextUI?.renderUsageDetails === 'function') {
+    try { html += window.ContextUI.renderUsageDetails(u, { draft: !!draft, busy, model, session: s }) } catch {}
   }
   const refocus = panel.contains(document.activeElement)
   panel.innerHTML = html
@@ -2356,27 +3537,18 @@ function render() {
     return
   }
   layout.classList.remove('emptyCatalog')
-  $('#top').innerHTML = draft ?
-    ib('left', 'panel-left', '显示导航', '', layout.classList.contains('leftOff') ? '' : 'mobileOnly') +
-    '<span class="grow"></span>' + btn('right', icon('panel-right') + '权限', 'draft-right ' + (layout.classList.contains('draftInspector') && !layout.classList.contains('rightOff') ? 'mobileOnly' : ''), '', '打开右栏切换权限模式') :
-    ib('left', 'panel-left', '显示导航', '', layout.classList.contains('leftOff') ? '' : 'mobileOnly') +
-    (flowSession ? btn('flows', icon('arrow-left') + '工作流目录', 'outline tiny') : '') +
-    '<span class="crumb">' +
-    icon('folder') +
-    esc(project(s.cwd).name) +
-    envBadge(envIdOf(s)) +
-    '<i>/</i></span><h1 class="ellipsis">' +
-    esc(draft ? '新会话' : s.title) +
-    '</h1><span class="grow"></span>' +
-    (flowSession ? ib('chat', 'messages-square', '返回会话') : s.archivedAt ? '' : ib('fork', 'git-branch-plus', '创建分支')) +
-    (draft || s.archivedAt ? '' : btn('mailbox', icon('messages-square') + '<b class="mail-badge">' +
-      (unreadMail(s) || '') + '</b>', 'icon mail-button', '', '会话消息')) +
-    (draft ? '' : ib('more', 'ellipsis', '会话选项')) +
-    ib('right', 'panel-right', '显示检查器', '', layout.classList.contains('rightOff') ? '' : 'mobileOnly')
-  const open = [...feed.querySelectorAll('details[open][data-detail]')].map((x) => x.dataset.detail)
-  const offset = feed.scrollTop,
-    near = feed.scrollHeight - feed.clientHeight - offset < 55
+  const topFocus = topFocusKey()
+  $('#top').innerHTML = topBarHtml()
+  restoreTopFocus(topFocus)
+  void refreshProjectPolicy()
+  const restore = feedRestore
+  feedRestore = null
+  const open = restore ? restore.open : [...feed.querySelectorAll('details[open][data-detail]')].map((x) => x.dataset.detail)
+  const offset = restore ? restore.scrollTop : feed.scrollTop,
+    near = restore ? restore.near : feed.scrollHeight - feed.clientHeight - offset < 55
   $('#messages').innerHTML = thread()
+  void window.OutputUI?.hydrate?.(feed, id)
+  window.TurnChanges?.bind?.(feed)
   $('#chapters').innerHTML = draft ? '' : chapterBar()
   renderRevision()
   renderAttachments()
@@ -2390,7 +3562,8 @@ function render() {
     const el = feed.querySelector('[data-detail="' + key + '"]')
     if (el) el.open = true
   }
-  feed.scrollTop = sticky || near ? feed.scrollHeight : offset
+  if (restore) feed.scrollTop = restore.near ? feed.scrollHeight : Math.min(restore.scrollTop, feed.scrollHeight)
+  else feed.scrollTop = sticky || near ? feed.scrollHeight : offset
   sticky = false
   inspector()
   $('#actions').innerHTML =
@@ -2408,6 +3581,7 @@ function render() {
   if (contextPopover) drawContextPopover()
   if (gitCwd !== workspaceKey(envIdOf(s), s.cwd)) gitInfo = { current: '', local: [] }
   renderWorkspace()
+  window.RemoteUI?.sync?.()
   $('#send-hint').textContent = localStorage.wyrmSendKey === 'ctrl-enter' ? 'Ctrl + Enter 发送' : 'Enter 发送　Shift + Enter 换行'
   input.placeholder = busy
     ? '输入要插入的新指令…'
@@ -2531,7 +3705,14 @@ setInterval(() => {
   if (head && actLayout.live) head.textContent = groupHead(actLayout.live)
 }, 1000)
 const events = new EventSource('/events')
+initPaneLayout()
 attInit()
+window.ReviewUI?.configure?.({ api })
+// 审阅/检查点弹窗关闭时统一清理语义类与模式标记（避免污染后续 show() 对话框）。
+modal.addEventListener('close', () => {
+  modal.classList.remove('review-wide')
+  delete modal.dataset.reviewMode
+})
 let flushFrame = 0
 const dirty = new Map()
 function flushDeltas() {
@@ -2577,10 +3758,12 @@ function flushDeltas() {
       const md = box.querySelector('.md')
       if (!md) continue
       md.classList.add('streaming')
-      md.innerHTML = rich(m.text)
+      md.innerHTML = m.role === 'error' ? rich(m.text) : assistantRich(m.text)
     }
   }
   dirty.clear()
+  void window.OutputUI?.hydrate?.(feed, id)
+  window.TurnChanges?.bind?.(feed)
   if (liveDirty) { renderLive(); liveDirty = false }
   updateActivity()
   if (near) feed.scrollTop = feed.scrollHeight
@@ -2651,9 +3834,23 @@ function patch({ type, sessionId, payload: p }) {
     const before = JSON.stringify(data.environments || [])
     data.environments = p.environments
     if (before === JSON.stringify(data.environments || [])) return
-    if (modal.open && settingsCategory === 'environments' && !envEditing) renderSettingsPanel()
+    if (!envEditing && settingsPageActive('environments')) renderSettingsPanel()
     if (!browsing()) render()
     else sidebar()
+    return
+  }
+  // 项目规则授权变化（SSE，可无会话 id）：同步当前项目快捷入口；不改设置页（D 自己更新/刷新）。
+  if (type === 'project_policy_updated') {
+    const t = currentProjectTarget()
+    if (!t || !t.sessionId || draft) return
+    if (p?.sessionId && p.sessionId !== t.sessionId) return
+    projectRulesQuickState = {
+      owner: t.sessionId, root: p?.root ?? projectRulesQuickState.root, environmentId: p?.environmentId ?? t.environmentId,
+      enabled: p?.enabled === true, supported: p?.supported !== false, reason: p?.reason || '',
+      at: Date.now(), seq: ++projectRulesQuickState.seq, loading: false, missing: false,
+    }
+    updateProjectRulesButton()
+    void refreshContext(id, true)
     return
   }
   // Global approval delta has no sessionId; handle before the per-session guard.
@@ -2666,9 +3863,31 @@ function patch({ type, sessionId, payload: p }) {
     // processed card never lingers in #approval.
     if (!browsing() && (had || has)) inspector()
     sidebar()
+    refreshExecBar()
+    return
+  }
+  // 项目记忆变化（可无会话 id）：刷新当前会话上下文用量/规则与记忆预算（D 的弹窗页面自行更新）。
+  if (type === 'project_memory_updated') {
+    if (!draft && id && (!sessionId || sessionId === id) && !browsing()) void refreshContext(id, true)
+    return
+  }
+  // 手机远程分享状态（SSE 仅含 hasPending，不含配对码/令牌/待确认原文）：由 RemoteUI 重新拉取状态。
+  if (type === 'remote_updated') {
+    window.RemoteUI?.onServerUpdate?.(p)
     return
   }
   if (!target || target.deletedAt) return
+  if (type === 'files_restored') {
+    // 检查点/恢复后文件已变：刷新文件/变更视图与当前会话。
+    if (target === s) {
+      gitCwd = ''
+      gitInfo = { current: '', local: [] }
+      if (panelMode === 'files' && refreshFileScope()) void loadInspectorPanel()
+      render()
+      if (panelMode === 'changes') void loadInspectorPanel()
+    }
+    return
+  }
   if (type === 'plan_updated' || type === 'workflow_updated') {
     const isFlow = type === 'workflow_updated'
     if (isFlow) {
@@ -2683,10 +3902,12 @@ function patch({ type, sessionId, payload: p }) {
       inspector()
       localIcons($('#inspector'))
     }
-    if (target === s) refreshTimeline()
+    if (target === s) { refreshTimeline(); refreshExecBar() }
     return
   }
   if (type === 'terminal_output') {
+    // 结构化终态（退出码/关闭/断线）转交 B 的 wyrmTerminalEnd；普通输出仍走 terminalPatch。
+    if (p?.end) window.wyrmTerminalEnd?.(sessionId, p)
     terminalPatch(p)
     return
   }
@@ -2717,9 +3938,11 @@ function patch({ type, sessionId, payload: p }) {
       }
       target.messages.length = p.from + p.messages.length
     }
+    flowRunsState.at = 0 // 运行开始/结束：下一次渲染重新拉取 Flow 运行历史
     if (target === s && !browsing()) render()
     else sidebar()
     if (type === 'run_finished' && target === s) refreshContext(id, true)
+    if (target === s) refreshExecBar()
     return
   }
   if (type === 'plan_approval_updated') {
@@ -2772,6 +3995,7 @@ function patch({ type, sessionId, payload: p }) {
           picker.innerHTML = esc(permissionNames[sessionConfig().mode]) + icon('chevron-down')
           localIcons(picker)
         }
+        refreshExecBar()
         return
       }
       if (Object.keys(p).every((key) => ['readRevision','pinnedAt','pinOrder','sectionId'].includes(key))) { sidebar(); return }
@@ -2780,6 +4004,7 @@ function patch({ type, sessionId, payload: p }) {
         if (next && !adoptSession(next.id, { keepBrowse: true })) return
       }
       render()
+      refreshExecBar()
     } else sidebar()
     return
   }
@@ -2788,7 +4013,7 @@ function patch({ type, sessionId, payload: p }) {
     const i = queues.findIndex((q) => q.sessionId === sessionId)
     if (i >= 0) queues[i] = { sessionId, ...p }
     else queues.push({ sessionId, ...p })
-    if (target === s) render()
+    if (target === s) { render(); refreshExecBar() }
     return
   }
   if (type === 'subagent_delta') {
@@ -2806,8 +4031,15 @@ function patch({ type, sessionId, payload: p }) {
     return
   }
   const item = (target.messages[p.index] ??= { role: 'assistant', text: '' })
+  // 后端增量事件携带轮次身份（turnId / turnStartedAt / toolCallId）：写入前端增量消息，供轮次归并与计时。
+  if (p.turnId && !item.turnId) item.turnId = p.turnId
+  if (p.turnStartedAt && p.turnId) {
+    const u = target.messages.find((x) => x.role === 'user' && x.turnId === p.turnId)
+    if (u && !u.time) u.time = p.turnStartedAt
+  }
   if (type === 'message_delta') item.text += p.delta
   else {
+    if (p.toolCallId && p.tool && !p.tool.id) p.tool.id = p.toolCallId
     if (type === 'tool_started') p.tool.startedAt ||= Date.now()
     if (type === 'tool_finished') p.tool.finishedAt = Date.now()
     const tools = (item.tools ??= [])
@@ -2862,6 +4094,10 @@ events.onmessage = (e) => {
       'approvals_updated',
       'environments_updated',
       'providers_updated',
+      'project_policy_updated',
+      'project_memory_updated',
+      'remote_updated',
+      'files_restored',
     ].includes(event.type) &&
     !event.payload.sessions
   ) {
@@ -2906,7 +4142,8 @@ events.onerror = () => {
 }
 function show(title, content, submit, handler) {
   closeMenu()
-  modal.classList.remove('settings-modal')
+  modal.classList.remove('settings-modal', 'review-wide')
+  delete modal.dataset.reviewMode
   modal.style.width = ''
   callback = handler
   modal.innerHTML =
@@ -2989,6 +4226,7 @@ function settings(tab) {
   openSettingsPanel(({ settings: 'general', session: 'general', plugins: 'extensions' })[tab] || tab)
 }
 function suggest() {
+  if (window.FileMention?.update?.()) return
   const list = input.value.startsWith('/') ? commands.filter(([c]) => c.trim().startsWith(input.value)) : []
   $('#suggest').innerHTML = list
     .map(([c, title]) => btn('insert', '<b>' + c + '</b>' + title, 'nav', c))
@@ -3079,19 +4317,22 @@ async function send(text, action = 'prompt') {
   }
   await api(action, attachments.length ? { text, attachments } : { text })
   if (attachments.length) attClearSent(sentFrom)
+  // 发送在途时用户可能已切到其他会话：切走时输入文本已存入 drafts，这里一并清掉，
+  // 避免切回后把已发送的内容又当成未发送草稿。
+  if (drafts.get(sentFrom) === text) drafts.set(sentFrom, '')
   if (sentFrom !== id || input.value !== text) return
   input.value = ''
-  input.style.height = ''
+  fitInput()
   suggest()
   input.focus()
 }
 input.oninput = () => {
   if (draft) saveDraft()
-  input.style.height = 'auto'
-  input.style.height = input.scrollHeight + 'px'
+  fitInput()
   suggest()
 }
 input.onkeydown = (e) => {
+  if (window.FileMention?.onKeyDown?.(e)) return
   const sendKey = localStorage.wyrmSendKey || 'enter'
   const shouldSend = sendKey === 'ctrl-enter'
     ? e.key === 'Enter' && (e.ctrlKey || e.metaKey)
@@ -3106,9 +4347,35 @@ input.onkeydown = (e) => {
   }
 }
 document.onkeydown = (e) => {
-  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k' && !modal.open) {
+  const mod = e.ctrlKey || e.metaKey
+  const key = String(e.key || '').toLowerCase()
+  if (mod && key === 'k' && !modal.open) {
     e.preventDefault()
     if (data) startDraft(undefined, true)
+    return
+  }
+  if (e.isComposing) return
+  // 命令面板：Ctrl/⌘+Shift+P（不占用既有 Ctrl+K、输入法与普通编辑快捷键；设置弹窗内不抢占）。
+  if (mod && e.shiftKey && !e.altKey && key === 'p' && !modal.open) {
+    e.preventDefault()
+    window.CommandPalette?.toggle?.()
+    return
+  }
+  // 焦点在可编辑控件时让给原生行为（输入法/撤销/文本快捷键），不改写用户输入。
+  const editable = e.target?.closest?.('input, textarea, select, [contenteditable="true"]')
+  if (mod && !e.altKey && !e.shiftKey && key === 'b' && !modal.open && !editable) {
+    e.preventDefault()
+    if (data) togglePane('left')
+    return
+  }
+  if (mod && !e.altKey && e.shiftKey && key === 'b' && !modal.open && !editable) {
+    e.preventDefault()
+    if (data) togglePane('right')
+    return
+  }
+  if (e.key === 'Escape' && !modal.open && !activeMenu &&
+      (layout.classList.contains('showLeft') || layout.classList.contains('showRight'))) {
+    closePanels()
   }
 }
 document.oninput = (e) => {
@@ -3127,20 +4394,9 @@ document.oninput = (e) => {
   if (e.target.id === 'query') filterDirectory(e.target.value)
 }
 $('#shade').onclick = closePanels
-// 设置页普通偏好自动保存（默认模型/推理力度），失败回滚并提示。
-document.addEventListener('change', async (e) => {
-  const sel = e.target.closest('select[data-autosave]')
-  if (sel && modal.open && settingsCategory === 'models') {
-    const prev = sel.value
-    const field = sel.name
-    try {
-      await api('settings_update', { [field]: sel.value })
-    } catch (err) {
-      sel.value = prev
-      toast('自动保存失败：' + err.message)
-    }
-    return
-  }
+// 设置页普通偏好自动保存（select[data-autosave]）由 settings-ui.js（D）独占处理；
+// 此处只保留供应商块展开记忆，不再保留旧的重复提交路径。
+document.addEventListener('change', (e) => {
   const det = e.target.closest('details.provider-block')
   if (det) providerExpanded = det.open ? det.dataset.provider : null
 })
@@ -3224,15 +4480,7 @@ document.onclick = async (e) => {
   switch (a) {
     case 'left':
     case 'right':
-      if (a === 'right' && terminalMax) { terminalMax = false; applyTerminalMax() }
-      if (innerWidth <= 920) {
-        layout.classList.toggle(a === 'left' ? 'showLeft' : 'showRight')
-      } else if (a === 'right' && draft && mode === 'chat') {
-        const open = layout.classList.contains('draftInspector') && !layout.classList.contains('rightOff')
-        layout.classList.toggle('draftInspector', !open)
-        if (!open) layout.classList.remove('rightOff')
-      } else layout.classList.toggle(a + 'Off')
-      render()
+      togglePane(a)
       break
     case 'switch':
       switchTo(v)
@@ -3360,27 +4608,26 @@ document.onclick = async (e) => {
     case 'changes':
     case 'artifacts': {
       const next = a === 'panel' ? v : a
+      if (a === 'panel') revealRightPane()
       capturePanelScroll()
       if (panelMode === 'files') stashFileView(id)
       panelMemory.set(id, next)
       panelMode = next
       if (next === 'files') restoreFileView(id)
-      else if (previewData) {
-        if (previewData.path) filePath = previewParentPath(previewData)
-        fileItems = null
-        previewData = null
-        filePreview = null
-      }
-      if (next !== 'terminal' && !(next === 'files' && previewData) && terminalMax) { terminalMax = false; applyTerminalMax() }
+      // 离开文件页保留 previewData/filePreview（文件列表已由 stashFileView 保存），
+      // 预览存在时保留扩展宽度；只有切到非终端且无预览时才退出 terminal-max（B22）。
+      if (next !== 'terminal' && !previewData && terminalMax) { terminalMax = false; applyTerminalMax() }
       inspector()
       break
     }
     case 'artifactopen':
+      revealRightPane()
       openInspectorArtifact(v)
       break
     case 'changedeep': {
       let target = {}
       try { target = JSON.parse(v) } catch {}
+      revealRightPane()
       openInspectorChange(target.scope, target.file)
       break
     }
@@ -3482,6 +4729,15 @@ document.onclick = async (e) => {
     case 'attdownload':
       await attDownload(v)
       break
+    case 'outimgopen':
+      await window.OutputUI?.openImage?.(v)
+      break
+    case 'imageattach':
+      await window.OutputUI?.addImage?.(v)
+      break
+    case 'imagecopy':
+      await window.OutputUI?.copyImage?.(v)
+      break
     case 'artifactpreview': {
       const art =
         typeof v === 'string' && v.startsWith('art:')
@@ -3522,7 +4778,7 @@ document.onclick = async (e) => {
     }
     case 'chapter': {
       const index = chapters().find((c) => c.turnId === v)?.index
-      if (index != null) flash(feed.querySelector('[data-message="' + index + '"]'))
+      if (index != null) flash(revealMessageEl(index))
       break
     }
     case 'detail': {
@@ -3545,6 +4801,33 @@ document.onclick = async (e) => {
       break
     case 'sessionmenu':
       sessionMenu(v, b)
+      window.RemoteUI?.augmentSessionMenu?.(v)
+      break
+    case 'remoteshare':
+      closeMenu()
+      window.RemoteUI?.openDialog?.(v)
+      break
+    case 'remoteopen':
+      closeMenu()
+      window.RemoteUI?.openDialog?.(v || undefined)
+      break
+    case 'remotestart':
+      await window.RemoteUI?.start?.(v || undefined)
+      break
+    case 'remotestop':
+      await window.RemoteUI?.stop?.(v || undefined)
+      break
+    case 'remotecopy':
+      await window.RemoteUI?.copyCode?.()
+      break
+    case 'remoteaccept':
+      await window.RemoteUI?.decide?.(v, true)
+      break
+    case 'remotereject':
+      await window.RemoteUI?.decide?.(v, false)
+      break
+    case 'remoterefresh':
+      await window.RemoteUI?.refresh?.()
       break
     case 'renamesession':
       renameSessionDialog(v)
@@ -3678,14 +4961,23 @@ document.onclick = async (e) => {
       const art = panelArtifacts[Number(v.slice(4))]
       if (!art) throw Error('产物不可用')
       if (art.runId) {
-        history = await api('history', { run: art.runId })
+        const owner = id, seq = ++historyReqSeq
+        let result
+        try {
+          result = await api('history', { run: art.runId }, owner)
+        } catch (error) {
+          if (id === owner && seq === historyReqSeq) toast(error.message)
+          break
+        }
+        if (id !== owner || seq !== historyReqSeq) break
+        history = result
         workflow = history.workflowId
         nodeId = art.nodeId || ''
         openFlowSession()
       } else {
         const i = s.messages.findIndex((m) => m.artifact?.id === art.id)
-        const el = i >= 0 ? feed.querySelector('[data-message="' + i + '"]') : null
-        if (el) { layout.classList.remove('rightOff'); flash(el); el.scrollIntoView({ block: 'center', behavior: 'smooth' }) }
+        const el = i >= 0 ? revealMessageEl(i) : null
+        if (el) { revealRightPane(); flash(el); el.scrollIntoView({ block: 'center', behavior: 'smooth' }) }
         else toast('来源消息已不在当前记录中')
       }
       break
@@ -3719,7 +5011,7 @@ document.onclick = async (e) => {
           keepAttachments = keepAttachments.filter((id) => !drop.has(id))
         }
         await api('clear_session', { id: v, keepAttachments })
-        if (id === v && clearedEdit) input.value = clearedEdit.previous
+        if (id === v && clearedEdit) { input.value = clearedEdit.previous; fitInput() }
         revisions.delete(v)
         drafts.delete(v)
         // 仅编辑中清空才需要处理预填列表：恢复进入编辑前的待发送附件并释放预填列表。
@@ -3797,6 +5089,7 @@ document.onclick = async (e) => {
     }
     case 'more':
       sessionMenu(id, b)
+      window.RemoteUI?.augmentSessionMenu?.(id)
       break
     case 'sidebaroptions':
       openMenu([
@@ -3991,14 +5284,17 @@ document.onclick = async (e) => {
         await api('stop', { scope: 'current' })
       }
       modal.close()
+      refreshExecBar()
       break
     case 'stopscope':
       await api('stop', { scope: 'current' })
       modal.close()
+      refreshExecBar()
       break
     case 'stopclear':
       await api('stop', { scope: 'session' })
       modal.close()
+      refreshExecBar()
       break
     case 'queue': {
       const q = data.queues?.find((x) => x.sessionId === id)
@@ -4030,10 +5326,11 @@ document.onclick = async (e) => {
       break
     case 'searchresult': {
       const [sessionId, messageId] = v.split(':')
+      if (!data.sessions.some((x) => x.id === sessionId && !x.deletedAt)) return toast('会话不存在或已移除')
       await switchTo(sessionId)
       const index = s.messages.findIndex((m) => m.id === messageId)
       if (index >= 0) {
-        const el = feed.querySelector('[data-message="' + index + '"]')
+        const el = revealMessageEl(index)
         if (el) {
           el.scrollIntoView({ block: 'center', behavior: 'smooth' })
           el.classList.add('flash')
@@ -4053,6 +5350,7 @@ document.onclick = async (e) => {
         searchHits.push(...(result.items || []).filter((x) => !seen.has(x.sessionId + ':' + x.messageId)))
         searchCursor = result.nextCursor
         $('#matches').innerHTML = directoryRows()
+        syncDirectoryCount()
         draw()
       } finally { searchMoreBusy = false }
       break
@@ -4078,15 +5376,18 @@ document.onclick = async (e) => {
       await api('approve_plan', { approvalId: v, revision: s.planApproval?.revision })
       modal.close()
       render()
+      refreshExecBar()
       break
     case 'rejectplan':
       await api('reject_plan', { approvalId: v })
       modal.close()
       render()
+      refreshExecBar()
       break
     case 'allow':
     case 'deny':
       await api('allow', { token: v, allow: a === 'allow' })
+      refreshExecBar()
       break
     case 'plan':
       startInlinePlanEdit()
@@ -4124,8 +5425,7 @@ document.onclick = async (e) => {
       break
     }
     case 'tlnode':
-      layout.classList.remove('rightOff')
-      if (innerWidth <= 920) layout.classList.add('showRight')
+      revealRightPane()
       nodeId = nodeId === v ? '' : v
       inspector()
       draw()
@@ -4138,33 +5438,41 @@ document.onclick = async (e) => {
       window.AgentPresetsUI?.openEditor(preset)
       break
     }
-    case 'agentpresetduplicate':
+    case 'agentpresetduplicate': {
+      const page = settingsCategory
       await api('agent_preset_duplicate', { id: v })
       await reloadSettingsData()
-      if (modal.open && modal.classList.contains('settings-modal')) renderSettingsPanel()
+      // 晚到回包：仅仍停留在「Agent 预设」页且未打开预设编辑器时重绘列表。
+      if (settingsPageActive(page) && page === 'agent' && !document.getElementById('agentPresetDialog')?.open) renderSettingsPanel()
       toast('预设已复制')
       break
-    case 'agentpresetdelete':
+    }
+    case 'agentpresetdelete': {
       if (!confirm('删除预设「' + ((data.settings?.agentPresets || []).find((p) => p.id === v)?.name || v) + '」？')) break
+      const page = settingsCategory
       await api('agent_preset_delete', { id: v })
       await reloadSettingsData()
-      if (modal.open && modal.classList.contains('settings-modal')) renderSettingsPanel()
+      if (settingsPageActive(page) && page === 'agent' && !document.getElementById('agentPresetDialog')?.open) renderSettingsPanel()
       toast('预设已删除')
       break
+    }
     case 'agentpresettoggle': {
       const preset = (data.settings?.agentPresets || []).find((p) => p.id === v)
       if (!preset) break
+      const page = settingsCategory
       await api('agent_preset_save', { preset: { ...preset, enabled: !preset.enabled } })
       await reloadSettingsData()
-      if (modal.open && modal.classList.contains('settings-modal')) renderSettingsPanel()
+      if (settingsPageActive(page) && page === 'agent' && !document.getElementById('agentPresetDialog')?.open) renderSettingsPanel()
       break
     }
-    case 'agentpresetrestore':
+    case 'agentpresetrestore': {
+      const page = settingsCategory
       await api('agent_preset_restore_builtin')
       await reloadSettingsData()
-      if (modal.open && modal.classList.contains('settings-modal')) renderSettingsPanel()
+      if (settingsPageActive(page) && page === 'agent' && !document.getElementById('agentPresetDialog')?.open) renderSettingsPanel()
       toast('已恢复内置预设')
       break
+    }
     case 'agentpresetuse':
       window.wyrmUseAgentPreset?.(v)
       break
@@ -4227,10 +5535,14 @@ document.onclick = async (e) => {
       toast('已复制')
       break
     }
-    case 'expand':
-      show(m.file, diff(m, v))
-      modal.style.width = 'min(840px,94vw)'
+    case 'expand': {
+      // dataset 的 v 是字符串：严格转换有效数字索引（0 有效，null/空串/非数字 → null 省略索引绑定动作）；
+      // 弹窗内保留复制/打开/评论，不再嵌套「展开差异」；净差异复制由 R 单独提供。
+      const idx = parseIndex(v)
+      show(m.file, diff(m, idx, { noExpand: true }))
+      modal.style.width = 'min(840px, calc(var(--ui-vw) * 0.94))'
       break
+    }
     case 'copyuri':
     case 'download':
     case 'exportreport': {
@@ -4333,7 +5645,7 @@ document.onclick = async (e) => {
       } catch (e) { toast(e.message) }
       await refreshEnvironments()
       if (!browsing()) render()
-      if (modal.open && settingsCategory === 'environments' && !envEditing) renderSettingsPanel()
+      if (!envEditing && settingsPageActive('environments')) renderSettingsPanel()
       break
     }
     case 'scratchchat':
@@ -4427,10 +5739,15 @@ document.onclick = async (e) => {
           checked: m.key === s.model, action: 'model', value: m.key })),
         ...(levels.length > 1 ? [{ label: '推理力度', icon: 'brain', hint: effortNames[effort] || effort || '默认',
           children: levels.map((value) => ({ label: effortNames[value] || value, checked: value === effort, action: 'seteffort', value })) }] : []),
-        ...(!data.models.length ? [{ label: '尚未配置模型', detail: '请前往设置中的「模型与供应商」添加。', icon: 'info' }] : []),
+        // 未配置模型时直接进入已有的模型管理，而不是只给一句提示。
+        ...(!data.models.length ? [{ label: '前往设置添加模型', detail: '打开「模型与供应商」', icon: 'settings-2', action: 'modelsettings' }] : []),
       ], b, 'model-menu')
       break
     }
+    case 'modelsettings':
+      closeMenu()
+      openSettingsPanel('models')
+      break
     case 'model': {
       if (!draft && data.busy.includes(id) && s.model !== v) return toast('本轮结束后可切换模型')
       const owner = id
@@ -4488,11 +5805,14 @@ document.onclick = async (e) => {
         : { distro: String(form.envDistro || '').trim() }
       if (type === 'ssh' && !config.host) return toast('请填写 SSH 主机地址')
       if (type === 'wsl' && !config.distro) return toast('请填写或选择 WSL 发行版')
-      const saved = await api('environment_save', { id: envEditing?.id || null, type, name, config, defaultCwd: String(form.envCwd || '').trim() || undefined })
-      envEditing = null
+      // 捕获发起编辑的实体与页面：晚到回包不得关闭/重绘用户新打开的其他环境编辑或别的设置页。
+      const editingId = envEditing?.id || null
+      const owner = settingsViewOwner()
+      const saved = await api('environment_save', { id: editingId, type, name, config, defaultCwd: String(form.envCwd || '').trim() || undefined })
+      if ((envEditing?.id || null) === editingId) envEditing = null
       await refreshEnvironments()
-      renderSettingsPanel()
-      render()
+      if (envEditing === null && settingsPageActive('environments')) renderSettingsPanel()
+      if (sameViewContext(owner)) render()
       toast('运行环境「' + saved.name + '」已保存')
       break
     }
@@ -4505,10 +5825,11 @@ document.onclick = async (e) => {
     case 'envdelete': {
       const env = envOf(v)
       show('删除运行环境', '<p>将删除「' + esc(env?.name || v) + '」的连接配置。该环境的会话与历史记录会保留，离线仍可查看、搜索和管理。</p>', '删除', async () => {
+        const owner = settingsViewOwner()
         await api('environment_delete', { id: v })
         await refreshEnvironments()
-        renderSettingsPanel()
-        render()
+        if (!envEditing && settingsPageActive('environments')) renderSettingsPanel()
+        if (sameViewContext(owner)) render()
         toast('环境配置已删除，会话保留')
       })
       break
@@ -4521,7 +5842,7 @@ document.onclick = async (e) => {
         toast('「' + envName(v) + '」连接正常' + (r.bridge ? ' · Bridge ' + r.bridge.version : '') + (r.info?.hostname ? ' · ' + r.info.hostname : ''))
       } catch (e) { toast(e.message) }
       await refreshEnvironments()
-      if (modal.open && settingsCategory === 'environments' && !envEditing) renderSettingsPanel()
+      if (!envEditing && settingsPageActive('environments')) renderSettingsPanel()
       if (!browsing()) render()
       break
     }
@@ -4533,14 +5854,14 @@ document.onclick = async (e) => {
         toast('Bridge 已更新' + (r.bridge ? ' · ' + r.bridge.version : ''))
       } catch (e) { toast(e.message) }
       await refreshEnvironments()
-      if (modal.open && settingsCategory === 'environments' && !envEditing) renderSettingsPanel()
+      if (!envEditing && settingsPageActive('environments')) renderSettingsPanel()
       break
     }
     case 'envclearbridge':
       show('清理 Bridge 缓存', '<p>将清除「' + esc(envName(v)) + '」远端的 Bridge 缓存文件，下次连接时自动重新部署。不影响该环境的项目文件。</p>', '清理', async () => {
         await api('environment_clear_bridge', { id: v })
         await refreshEnvironments()
-        renderSettingsPanel()
+        if (!envEditing && settingsPageActive('environments')) renderSettingsPanel()
         toast('已清理远端 Bridge 缓存')
       })
       break
@@ -4552,7 +5873,7 @@ document.onclick = async (e) => {
       providerModelEditorDirty = false
       envEditing = null
       if (v === 'environments') void refreshEnvironments().then(() => {
-        if (modal.open && settingsCategory === 'environments' && !envEditing) renderSettingsPanel()
+        if (!envEditing && settingsPageActive('environments')) renderSettingsPanel()
       })
       if (['extensions', 'tasks'].includes(v)) void ManagementUI.load(v)
       renderSettingsPanel()
@@ -4581,33 +5902,63 @@ document.onclick = async (e) => {
       renderSettingsPanel()
       break
     case 'savesettings': {
-      const savedPage = settingsCategory
+      // 契约（D）：首个 await 前取快照；reloadState 后由 SettingsUI.finishSave 结束本次快照；
+      // 仅应用成功且 canRender && isPage 时重绘设置页；不直接操作 settingsDraft。
+      const saved = settingsSnapshot()
+      const savedPage = saved.page
+      const owner = settingsViewOwner()
       const form = Object.fromEntries(new FormData(modal.querySelector('form')))
-      if (settingsCategory === 'general') {
-        localStorage.wyrmStartup = form.startup
-        localStorage.wyrmSendKey = form.sendKey
-        await api('settings_update', { autoTitle: form.autoTitle === 'on' })
-      } else if (settingsCategory === 'appearance') {
-        localStorage.wyrmAppearance = JSON.stringify({ theme: form.theme, accent: form.accent, scale: form.scale, contentWidth: form.contentWidth, codeSize: form.codeSize, animations: form.animations === 'on' })
-        applyAppearance()
-      } else if (settingsCategory === 'agent') {
-        await api('settings_update', { outputStyle: form.outputStyle, concurrency: Number(form.concurrency), maxDepth: Number(form.maxDepth), retry: Number(form.retry) })
-      } else if (settingsCategory === 'permissions') {
-        await api('settings_update', { mode: form.mode, write: form.write === 'on', shell: form.shell === 'on', web: form.web === 'on', allow: String(form.allow || '').split(',').map((x) => x.trim()).filter(Boolean), deny: String(form.deny || '').split(',').map((x) => x.trim()).filter(Boolean) })
-      } else if (settingsCategory === 'notifications') {
-        await api('settings_update', { notifications: { completion: form.completion === 'on', approval: form.approval === 'on', failure: form.failure === 'on' } })
-      } else if (settingsCategory === 'workspace') {
-        await api('settings_update', { defaultWorktree: form.defaultWorktree === 'on', worktreeRoot: form.worktreeRoot, branchPrefix: form.branchPrefix, protectedBranches: String(form.protectedBranches || '').split(',').map((x) => x.trim()).filter(Boolean) })
-      } else if (settingsCategory === 'hooks') {
-        const config = {}
-        for (const event of ['pre_tool', 'post_tool', 'session_end']) config[event] = String(form['hook_' + event] || '').split('\n').map((x) => x.trim()).filter(Boolean)
-        await api('hooks', { config: JSON.stringify(config) })
+      // 保存状态走 D 的唯一语义：saving → （finishSave 内置 saved）/ error；成功不写 #problem。
+      window.SettingsUI?.setSaveState?.('saving', saved.page)
+      try {
+        if (savedPage === 'general') {
+          await api('settings_update', { autoTitle: form.autoTitle === 'on' })
+          // 接口成功后再写本地偏好：失败不留下半生效状态（A-F16）。
+          localStorage.wyrmStartup = form.startup
+          localStorage.wyrmSendKey = form.sendKey
+        } else if (savedPage === 'appearance') {
+          localStorage.wyrmAppearance = JSON.stringify({ theme: form.theme, accent: form.accent, scale: form.scale, contentWidth: form.contentWidth, codeSize: form.codeSize, animations: form.animations === 'on' })
+          applyAppearance()
+          updateUiMetrics()
+          applyPaneWidths()
+        } else if (savedPage === 'agent') {
+          await api('settings_update', { outputStyle: form.outputStyle, concurrency: Number(form.concurrency), maxDepth: Number(form.maxDepth), retry: Number(form.retry) })
+        } else if (savedPage === 'permissions') {
+          await api('settings_update', { mode: form.mode, write: form.write === 'on', shell: form.shell === 'on', web: form.web === 'on', allow: String(form.allow || '').split(',').map((x) => x.trim()).filter(Boolean), deny: String(form.deny || '').split(',').map((x) => x.trim()).filter(Boolean) })
+        } else if (savedPage === 'notifications') {
+          await api('settings_update', { notifications: { completion: form.completion === 'on', approval: form.approval === 'on', failure: form.failure === 'on' } })
+        } else if (savedPage === 'workspace') {
+          await api('settings_update', { defaultWorktree: form.defaultWorktree === 'on', worktreeRoot: form.worktreeRoot, branchPrefix: form.branchPrefix, protectedBranches: String(form.protectedBranches || '').split(',').map((x) => x.trim()).filter(Boolean) })
+        } else if (savedPage === 'hooks') {
+          const config = {}
+          for (const event of ['pre_tool', 'post_tool', 'session_end']) config[event] = String(form['hook_' + event] || '').split('\n').map((x) => x.trim()).filter(Boolean)
+          await api('hooks', { config: JSON.stringify(config) })
+        }
+      } catch (error) {
+        // 保存失败：页脚「保存失败」+ #problem 错误色（D 语义），表单内容与草稿保留。
+        window.SettingsUI?.setSaveState?.('error', saved.page, error.message || String(error))
+        break
       }
-      await reloadState()
-      delete settingsDraft[savedPage]
-      if (modal.open && modal.classList.contains('settings-modal')) renderSettingsPanel()
-      render()
-      toast('本页设置已保存')
+      // reloadState 返回 { payload, applied }：applied=true 表示本次响应已应用到 data；
+      // applied=false 表示期间已有更新快照/重载（data 更新或随后刷新），此时不重绘设置页。
+      let applied = false, reloadOk = false
+      try {
+        const result = await reloadState()
+        applied = result?.applied === true
+        reloadOk = true
+      } catch (error) {
+        window.SettingsUI?.setSaveState?.('idle', saved.page)
+        toast('设置已保存，但刷新状态失败：' + error.message)
+      }
+      // 刷新成功即结束本次快照（applied=false 表示数据已被更新快照取代，仍清/留草稿但不重绘）；
+      // 仅 fetch 抛错时跳过 finishSave、保留表单草稿（D 契约）。finishSave 只把已保存页置为
+      // saved 状态；若用户已切页，当前页按自己的草稿状态显示，不显示过期成功。
+      const canRender = reloadOk ? !!window.SettingsUI?.finishSave?.(saved.page, saved.fields) : false
+      const current = applied && canRender && window.SettingsUI?.isPage?.(saved.page)
+      // 外观页保存后立即应用：成功态带细节「本页已保存 · 外观已应用」（仅仍在本页且无新编辑时）。
+      if (current && savedPage === 'appearance') window.SettingsUI?.setSaveState?.('saved', saved.page, '外观已应用')
+      if (current) renderSettingsPanel()
+      if (sameViewContext(owner)) render()
       break
     }
     case 'settingsdefaultcwd': {
@@ -4992,13 +6343,32 @@ document.onclick = async (e) => {
       toast('连接成功 · ' + result.model + ' · ' + result.latencyMs + 'ms')
       break
     }
-    case 'savesearch':
-      await api('search_settings', searchFormDraft())
+    case 'savesearch': {
+      const saved = settingsSnapshot()
+      const owner = settingsViewOwner()
+      window.SettingsUI?.setSaveState?.('saving', saved.page)
+      try {
+        await api('search_settings', searchFormDraft())
+      } catch (error) {
+        window.SettingsUI?.setSaveState?.('error', saved.page, error.message || String(error))
+        break
+      }
       searchKeyClear = { search: false, fetch: false }
-      await reloadState()
-      renderSettingsPanel()
-      toast('搜索设置已保存')
+      let applied = false, reloadOk = false
+      try {
+        const result = await reloadState()
+        applied = result?.applied === true
+        reloadOk = true
+      } catch (error) {
+        window.SettingsUI?.setSaveState?.('idle', saved.page)
+        toast('搜索设置已保存，但刷新状态失败：' + error.message)
+      }
+      const canRender = reloadOk ? !!window.SettingsUI?.finishSave?.(saved.page, saved.fields) : false
+      const current = applied && canRender && window.SettingsUI?.isPage?.(saved.page)
+      if (current) renderSettingsPanel()
+      if (sameViewContext(owner)) render()
       break
+    }
     case 'clearsearchkey': {
       searchKeyClear[v] = true
       const box = modal.querySelector('#' + v + 'Fields')
@@ -5037,6 +6407,30 @@ document.onclick = async (e) => {
     case 'modelsettings':
       openSettingsPanel('models')
       break
+    case 'cmdpalette':
+      window.CommandPalette?.open?.()
+      break
+    case 'checkpoints':
+      openCheckpointPanel({ start: Number(v) || 0 })
+      break
+    case 'turnreview':
+      openCheckpointPanel({ start: Number(v) || 0, review: true })
+      break
+    case 'projectrules': {
+      const target = currentProjectTarget()
+      if (!target || !target.sessionId) return toast('请先选择会话后再设置项目规则')
+      if (typeof window.SettingsUI?.openProjectRules === 'function') {
+        window.SettingsUI.openProjectRules({ sessionId: target.sessionId, cwd: target.cwd, environmentId: target.environmentId })
+        break
+      }
+      // D 的设置页：openSettingsPanel('rules') 归一为「项目规则」页（settings-ui.js），使用当前会话/项目上下文。
+      if (typeof openSettingsPanel === 'function') {
+        openSettingsPanel('rules')
+        break
+      }
+      toast('项目规则页面尚未就绪')
+      break
+    }
     case 'settings':
     case 'session':
     case 'permissions':
@@ -5176,6 +6570,25 @@ document.onclick = async (e) => {
       }
       break
     }
+    case 'resmore': {
+      // 技能/MCP 详情的低频管理动作收进「更多」；菜单项按打开时的条目名绑定，确认/原动作不变。
+      const item = visibleItems().find((x) => x.id === v)
+      if (!item) return toast('条目不存在或已移除')
+      if (mode === 'skills')
+        openMenu([
+          { label: '编辑技能', icon: 'pencil', action: 'editskill', value: item.name },
+          { divider: true },
+          { label: '移除技能…', icon: 'trash-2', action: 'deleteskill', value: item.name, danger: true },
+        ], b, 'res-menu')
+      else
+        openMenu([
+          { label: '编辑配置', icon: 'pencil', action: 'editmcp', value: item.name },
+          { label: item.enabled ? '停用服务' : '启用服务', icon: item.enabled ? 'power-off' : 'power', action: 'togglemcp', value: item.name },
+          { divider: true },
+          { label: '移除服务器…', icon: 'trash-2', action: 'deletemcp', value: item.name, danger: true },
+        ], b, 'res-menu')
+      break
+    }
     case 'editskill': {
       const file = await api('read_skill', { name: v })
       show(
@@ -5260,6 +6673,7 @@ document.onclick = async (e) => {
       mode = 'chat'
       flowSession = false
       history = null
+      historyReqSeq++
       closePanels()
       render()
       break
@@ -5272,8 +6686,7 @@ document.onclick = async (e) => {
         history = null
         nodeId = ''
       } else selection[mode] = v
-      layout.classList.remove('rightOff')
-      if (innerWidth <= 920) layout.classList.add('showRight')
+      revealRightPane()
       render()
       $('#inspector').scrollTop = 0
       break
@@ -5284,15 +6697,29 @@ document.onclick = async (e) => {
       if (nodeId && innerWidth > 920)
         flash((browsing() ? directory : feed).querySelector('[data-tl="' + CSS.escape(nodeId) + '"]'))
       break
-    case 'history':
-      history = await api('history', { run: v })
+    case 'flowrunopen':
+      await openFlowRunInCanvas(b.dataset.wf || workflow, v, { resume: false })
+      break
+    case 'flowresume':
+      await openFlowRunInCanvas(b.dataset.wf || workflow, v, { resume: true })
+      break
+    case 'history': {
+      const owner = id, seq = ++historyReqSeq
+      let result
+      try { result = await api('history', { run: v }, owner) }
+      catch (error) { if (id === owner && seq === historyReqSeq) toast(error.message); break }
+      // 请求在途时切了会话或发起了更新的历史请求：旧响应作废，不污染当前视图。
+      if (id !== owner || seq !== historyReqSeq) break
+      history = result
       workflow = history.workflowId
       nodeId = ''
       openFlowSession()
       break
+    }
     case 'resume': {
       const previous = history, owner = id
       history = null
+      historyReqSeq++
       workflow = previous?.workflowId || workflow
       nodeId = ''
       openFlowSession()
@@ -5373,6 +6800,19 @@ document.onclick = async (e) => {
       )
       break
     }
+    case 'flowmore': {
+      // 低频管理动作收进「更多」；菜单项按打开时的实体 ID 绑定，避免切换选中后误作用。
+      const target = data.workflows.find((x) => x.id === v)
+      if (!target) return toast('工作流不存在或已移除')
+      openMenu([
+        { label: '派生工作流', icon: 'copy-plus', action: 'derive', value: target.id },
+        { label: '发布为工具', icon: 'plug-zap', action: 'flowpublish', value: target.id },
+        { label: '归档', icon: 'archive', action: 'flowarchive', value: target.id },
+        { divider: true },
+        { label: '删除工作流…', icon: 'trash-2', action: 'flowdelete', value: target.id, danger: true },
+      ], b, 'flow-menu')
+      break
+    }
     case 'flowpublish':
       await api('flow_publish', { id: v })
       toast('工作流已发布为可调用工具')
@@ -5380,8 +6820,10 @@ document.onclick = async (e) => {
     case 'flowarchive':
       show('归档工作流？', '<p>归档后将不在当前工作流目录显示，可随时从「已归档」恢复。</p>', '归档', async () => {
         await api('flow_archive', { id: v })
-        workflow = ''
-        history = null
+        if (workflow === v) {
+          workflow = ''
+          history = null
+        }
         render()
         toast('工作流已归档')
       })
@@ -5396,30 +6838,41 @@ document.onclick = async (e) => {
       render()
       toast('工作流已恢复')
       break
-    case 'flowdelete':
-      show('删除工作流？', '<p>将删除「' + esc(v) + '」及其发布工具。运行记录保留，但此操作不可撤销。</p>', '删除工作流', async () => {
+    case 'flowdelete': {
+      const target = data.workflows.find((x) => x.id === v)
+      show('删除工作流？', '<p>将删除「' + esc(target?.name || v) + '」及其发布工具。运行记录保留，但此操作不可撤销。</p>', '删除工作流', async () => {
         await api('flow_delete', { id: v })
-        workflow = ''
-        history = null
+        if (workflow === v) {
+          workflow = ''
+          history = null
+        }
         render()
         toast('工作流已删除')
       })
       break
+    }
     case 'flowedit':
       openFlowCanvas()
       break
     case 'derive': {
-      const source = current()
+      const source = (v && data.workflows.find((x) => x.id === v)) || current()
       if (!source) return toast('请先选择要派生的工作流')
-      const copy = structuredClone(source)
-      delete copy.id
-      copy.name = (copy.name || source.id) + ' 副本'
+      const name = (source.name || source.id) + ' 副本'
       try {
-        const saved = await api('flow_save', { workflow: copy })
+        // 契约定版：派生只走服务端 flow_derive（存储层原子创建新 ID 与独立版本链）；
+        // 服务端报错时不得回退为客户端二次写入。
+        const saved = await api('flow_derive', { sourceWorkflowId: source.id, name })
+        const newId = saved?.id
+        if (!newId) throw Error('服务端未返回副本 ID')
         history = null
+        historyReqSeq++
         hits = null
         query = ''
-        await openFlowCanvas(saved.id)
+        workflow = newId
+        nodeId = ''
+        await openFlowCanvas(newId)
+        render()
+        toast('已派生为「' + (saved.name || name) + '」')
       } catch (error) { toast('派生工作流失败：' + error.message) }
       break
     }

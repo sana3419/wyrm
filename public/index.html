@@ -5,6 +5,15 @@
     <meta name="viewport" content="width=device-width,initial-scale=1" />
     <title>Wyrm · Agent 工作台</title>
     <link rel="stylesheet" href="/style.css" />
+    <link rel="stylesheet" href="/review-ui.css" />
+    <link rel="stylesheet" href="/command-palette.css" />
+    <link rel="stylesheet" href="/inspector-pro.css" />
+    <link rel="stylesheet" href="/flow-pro.css" />
+    <link rel="stylesheet" href="/settings-pro.css" />
+    <link rel="stylesheet" href="/context-ui.css" />
+    <link rel="stylesheet" href="/remote-ui.css" />
+    <link rel="stylesheet" href="/image-viewer.css" />
+    <link rel="stylesheet" href="/turn-changes.css" />
     <link rel="stylesheet" href="/vendor/xterm/xterm.css" />
     <meta name="theme-color" content="#6951df" />
     <link rel="icon" type="image/svg+xml" href="/brand/favicon.svg" />
@@ -12,6 +21,7 @@
   <body>
     <div id="layout">
       <aside id="sidebar"></aside>
+      <div id="splitLeft" class="pane-splitter pane-splitter-left" role="separator" aria-orientation="vertical" aria-label="调整导航栏宽度（方向键微调，双击恢复默认）" aria-controls="sidebar" tabindex="0"></div>
       <main>
         <header id="top"></header>
         <section id="directory" hidden></section>
@@ -39,6 +49,7 @@
           <div class="foot"><span id="context"></span><span id="send-hint">Enter 发送　 Shift + Enter 换行</span></div>
         </div>
       </main>
+      <div id="splitRight" class="pane-splitter pane-splitter-right" role="separator" aria-orientation="vertical" aria-label="调整检查器宽度（方向键微调，双击恢复默认）" aria-controls="inspector" tabindex="0"></div>
       <aside id="inspector"></aside>
     </div>
     <div id="shade"></div>
@@ -50,16 +61,24 @@
     <script src="/marked.js"></script>
     <script src="/purify.js"></script>
     <script src="/views.js"></script>
+    <script src="/output-ui.js"></script>
+    <script src="/turn-changes.js"></script>
+    <script src="/review-ui.js"></script>
     <script src="/path-util.js"></script>
     <script src="/session-ui.js"></script>
+    <script src="/command-palette.js"></script>
     <script src="/sidebar-ui.js"></script>
     <script src="/settings-ui.js"></script>
+    <script src="/context-ui.js"></script>
+    <script src="/remote-ui.js"></script>
     <script src="/attachment-ui.js"></script>
+    <script src="/image-actions.js"></script>
     <script src="/inspector-ui.js"></script>
     <script src="/vendor/xterm/xterm.js"></script>
     <script src="/vendor/xterm/addon-fit.js"></script>
     <script src="/terminal-module.js"></script>
     <script src="/preview-ui.js"></script>
+    <script src="/image-viewer.js"></script>
     <script src="/agent-presets-ui.js"></script>
     <script src="/branch-ui.js"></script>
     <script src="/management-ui.js"></script>

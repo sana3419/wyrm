@@ -1,0 +1,372 @@
+/* Wyrm Flow Pro — Flow 画布增强层（在 style.css 之后加载；index.html 依序加载）
+   作用域仅 :root 主题桥接与 .flowx / .fx-*：主题跟随应用外观、全图/可读编辑与语义缩放、
+   双侧栏可收起、选中后属性加宽、节点信息层级、拒绝/取消终态配色。
+   未加载本文件时 Flow 仍按 style.css 基线可用。 */
+
+/* ── 1. 主题跟随应用外观 ───────────────────────────────────────────────────
+   style.css 的 .flowx 把 --bg/--surface/--ink… 重定义成固定深色调色板；
+   这里在 :root 捕获应用语义 token（计算发生在 :root，值即应用浅/深色 token），
+   .flowx 再引用桥接变量，从而随 :root[data-theme] 自动切换。 */
+:root {
+  --fx-tone-bg: var(--bg);
+  --fx-tone-surface: var(--surface);
+  --fx-tone-surface-2: var(--surface-2);
+  --fx-tone-soft: var(--soft);
+  --fx-tone-rule: var(--rule);
+  --fx-tone-ink: var(--ink);
+  --fx-tone-muted: var(--muted);
+  --fx-tone-sub: var(--sub);
+  --fx-tone-accent: var(--accent);
+  --fx-tone-ok: var(--ok);
+  --fx-tone-code: var(--inline-code-bg);
+}
+.flowx {
+  --bg: var(--fx-tone-bg);
+  --surface: var(--fx-tone-surface);
+  --surface-2: var(--fx-tone-surface-2);
+  --soft: var(--fx-tone-soft);
+  --rule: var(--fx-tone-rule);
+  --ink: var(--fx-tone-ink);
+  --muted: var(--fx-tone-muted);
+  --sub: var(--fx-tone-sub);
+  --accent: var(--fx-tone-accent);
+  --ok: var(--fx-tone-ok);
+  --inline-code-bg: var(--fx-tone-code);
+  --fx-bad: #c0394b;
+  --fx-warn: #9a6a00;
+  --fx-edge: #98a0b2;
+  --fx-shadow: 0 8px 24px rgba(22, 26, 44, .10);
+  --fx-pop-shadow: 0 14px 44px rgba(22, 26, 44, .16);
+  color-scheme: light;
+}
+:root[data-theme="dark"] .flowx {
+  --fx-bad: #ff9da8;
+  --fx-warn: #ffce8a;
+  --fx-edge: #7f8899;
+  --fx-shadow: 0 8px 24px #05070b45;
+  --fx-pop-shadow: 0 14px 44px #18102b3a;
+  color-scheme: dark;
+}
+.flowx::backdrop { background: #f2f3f5; }
+:root[data-theme="dark"] .flowx::backdrop { background: #141518; }
+.flowx .fx-evis { stroke: var(--fx-edge); }
+.fx-marker { fill: var(--fx-edge); }
+.fx-marker-ok { fill: var(--ok); }
+.fx-marker-run { fill: var(--accent); }
+.fx-marker-bad { fill: var(--fx-bad); }
+.flowx .fx-edge-label text { font-size: 10px; font-weight: 500; }
+.flowx .fx-card { box-shadow: var(--fx-shadow); }
+.flowx .fx-pop { box-shadow: var(--fx-pop-shadow); }
+.flowx .fx-minimap, .flowx .fx-tools, .flowx .fx-reopen, .flowx .fx-viewhint, .flowx .fx-connecthint { box-shadow: var(--fx-shadow); }
+.flowx .fx-toast { background: color-mix(in srgb, var(--ink) 92%, transparent); color: var(--surface); }
+/* 运行/保存提示定位在画布舞台内、小地图左侧的剩余区域居中，不遮挡右下角小地图 */
+.flowx .fx-stage > .fx-toast {
+  position: absolute; left: 12px; right: 168px; bottom: calc(10px + var(--fx-tools-h, 36px) + 8px); transform: none;
+  margin-inline: auto; width: fit-content; max-width: calc(100% - 180px);
+  text-align: center;
+}
+
+/* ── 2. 双侧栏可收起 + 选中后属性面板可加宽（编辑空间） ──────────────────
+   栏宽 = 断点基准（--fx-*-base）× 收起/加宽状态（--fx-*-w），避免断点规则覆盖收起/加宽。 */
+.flowx .fx-main {
+  --fx-lib-base: 226px;
+  --fx-props-base: 308px;
+  --fx-lib-w: var(--fx-lib-base);
+  --fx-props-w: var(--fx-props-base);
+  grid-template-columns: var(--fx-lib-w) minmax(0, 1fr) var(--fx-props-w);
+}
+/* 显式列定位：任一侧栏 display:none 时，其余两栏不会被自动布局挤到错误列。 */
+.flowx .fx-main > .fx-lib { grid-column: 1; }
+.flowx .fx-main > .fx-stage { grid-column: 2; }
+.flowx .fx-main > .fx-props { grid-column: 3; }
+/* 有效宽度适配：沿用 A 的统一缩放方案（app.js 在 :root 维护 data-ui-le*，按 innerWidth/--ui-scale），
+   缩放层内不用 @media；120% 时按有效宽度收紧栏宽与顶栏（与 style.css 的 @media 规则同值，缩放时以本规则为准）。 */
+:root[data-ui-le1120] .flowx .fx-main { --fx-lib-base: 200px; --fx-props-base: 280px; }
+:root[data-ui-le1120] .flowx .fx-top { gap: 8px; padding: 0 10px; }
+:root[data-ui-le1120] .flowx .fx-top .fx-btn-label { display: none; }
+:root[data-ui-le1120] .flowx .fx-top .btn { padding: 6px 9px; }
+:root[data-ui-le980] .flowx .fx-main { --fx-lib-base: 172px; --fx-props-base: 240px; }
+:root[data-ui-le980] .flowx .fx-top .fx-name { min-width: 96px; }
+:root[data-ui-le980] .flowx .fx-saved-text { display: none; }
+:root[data-ui-le980] .flowx .fx-libmodes { padding-left: 4px; }
+.flowx .fx-main.fx-lib-collapsed { --fx-lib-w: 0px; }
+.flowx .fx-main.fx-props-collapsed { --fx-props-w: 0px; }
+.flowx .fx-main.fx-props-wide { --fx-props-w: clamp(360px, calc(var(--ui-vw) * 0.4), 460px); }
+.flowx .fx-main.fx-lib-collapsed > .fx-lib,
+.flowx .fx-main.fx-props-collapsed > .fx-props { display: none; }
+.flowx .fx-props { display: flex; flex-direction: column; overflow: hidden; }
+.flowx .fx-propsbar {
+  display: flex; align-items: center; gap: 4px; flex: none; padding: 7px 8px 7px 12px;
+  border-bottom: 1px solid var(--rule); font-size: 12px; color: var(--muted);
+}
+.flowx .fx-propsbar-title { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; color: var(--ink); }
+.flowx .fx-propsbar-title svg { width: 14px; height: 14px; color: var(--accent); }
+.flowx .fx-propsbar button.icon { width: 26px; height: 26px; padding: 0; }
+.flowx .fx-propsbar button.icon svg { width: 14px; height: 14px; }
+.flowx .fx-propsbar button.icon:disabled { opacity: .4; }
+.flowx .fx-props-widebtn[aria-pressed="true"] { color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); }
+.flowx .fx-propsinner { flex: 1; min-height: 0; overflow-y: auto; scrollbar-width: thin; }
+.flowx .fx-libhead .row { gap: 6px; }
+.flowx .fx-libhead .fx-lib-toggle { flex: none; width: 28px; height: 28px; padding: 0; }
+.flowx .fx-libhead .fx-lib-toggle svg { width: 15px; height: 15px; }
+.flowx .fx-reopen {
+  position: absolute; top: 10px; z-index: 5; display: inline-flex; align-items: center; gap: 5px;
+  padding: 5px 8px; border: 1px solid var(--rule); border-radius: 8px; background: var(--surface);
+  color: var(--muted); font-size: 12px;
+}
+.flowx .fx-reopen:hover { color: var(--accent); border-color: var(--accent); }
+.flowx .fx-reopen[hidden] { display: none; }
+.flowx .fx-reopen svg { width: 14px; height: 14px; }
+.flowx .fx-reopen-lib { left: 10px; }
+.flowx .fx-reopen-props { right: 10px; }
+.flowx .fx-main.fx-props-wide .fx-propsinner .fx-pad { padding: 14px 16px; }
+.flowx .fx-main.fx-props-wide .fx-codeblock { min-height: 260px; }
+
+/* ── 3. 视口提示（可读编辑视图未显示全部节点时）与工具条状态 ─────────────── */
+.flowx .fx-viewhint {
+  position: absolute; top: 10px; left: 50%; transform: translateX(-50%); z-index: 4;
+  display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px;
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--rule)); border-radius: 999px;
+  background: var(--surface); color: var(--muted); font-size: 11.5px;
+}
+.flowx .fx-viewhint:hover { color: var(--ink); border-color: var(--accent); }
+.flowx .fx-viewhint[hidden] { display: none; }
+.flowx .fx-viewhint svg { width: 13px; height: 13px; color: var(--accent); }
+.flowx .fx-viewhint b { color: var(--accent); font-weight: 600; }
+.flowx .fx-tools { z-index: 4; max-width: calc(100% - 20px); flex-wrap: wrap; }
+.flowx .fx-tools button:disabled { opacity: .4; }
+.flowx .fx-tools button[aria-pressed="true"] { color: var(--accent); background: var(--soft); }
+/* 舞台较窄、工具条与小地图同排放不下时：小地图上移到工具条上方（高度由 JS 实测写入 --fx-tools-h），
+   缩放按钮始终可点（工具条 z-index 高于小地图）。 */
+.flowx .fx-stage.fx-chrome-stacked .fx-minimap { bottom: calc(10px + var(--fx-tools-h, 36px) + 10px); }
+.flowx .fx-viewhint { max-width: calc(100% - 170px); }
+.flowx .fx-viewhint > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ── 4. 节点信息层级与语义缩放（卡片尺寸保持 240×132，端口/连线坐标不变） ── */
+.flowx .fx-node .fx-card { padding: 8px 11px 7px; gap: 4px; }
+.flowx .fx-nhead { font-size: 13.5px; gap: 6px; }
+.flowx .fx-nhead b { font-size: 13.5px; line-height: 1.25; }
+.flowx .fx-node-icon { width: 22px; height: 22px; border-radius: 6px; }
+.flowx .fx-node-icon svg { width: 13px; height: 13px; }
+.flowx .fx-node-status {
+  font-size: 10.5px; font-weight: 500; padding: 1px 5px; border-radius: 999px;
+  background: color-mix(in srgb, currentColor 12%, transparent);
+}
+.flowx .fx-node-status svg { width: 10px; height: 10px; }
+.flowx .fx-ndel { width: 20px; height: 20px; }
+.flowx .fx-ndel svg { width: 13px; height: 13px; }
+.flowx .fx-tags { gap: 3px; }
+.flowx .fx-tag { font-size: 10.5px; padding: 1px 5px; line-height: 1.35; }
+.flowx .fx-nsum { font-size: 12px; line-height: 1.35; min-height: 0; }
+.flowx .fx-nfoot { gap: 4px; }
+.flowx .fx-nstat { font-size: 11px; }
+.flowx .fx-nodeact { padding: 2px 5px; font-size: 11px; gap: 3px; }
+.flowx .fx-nodeact svg { width: 11px; height: 11px; }
+/* 操作按钮默认只显示图标（避免和指标抢 240px 底栏）；悬停/选中/聚焦时展开文字。 */
+.flowx .fx-nodeact .fx-act-label { display: none; }
+.flowx .fx-node:hover .fx-nodeact .fx-act-label,
+.flowx .fx-node.fx-sel .fx-nodeact .fx-act-label,
+.flowx .fx-node:focus-within .fx-nodeact .fx-act-label { display: inline; }
+/* 语义缩放：缩小先隐藏次要操作，再简化摘要；名称、类型、状态保留。 */
+.flowx .fx-stage.fx-zoom-far .fx-actions { display: none; }
+.flowx .fx-stage.fx-zoom-tiny .fx-nsum,
+.flowx .fx-stage.fx-zoom-tiny .fx-tag-model,
+.flowx .fx-stage.fx-zoom-tiny .fx-nfoot { display: none; }
+.flowx .fx-stage.fx-zoom-tiny .fx-node .fx-card { padding: 7px 9px 6px; }
+.flowx .fx-stage.fx-zoom-far .fx-node.fx-sel .fx-actions { display: flex; }
+
+/* ── 5. 运行终态：拒绝/取消与失败/完成区分（不误显示已完成） ──────────────── */
+.flowx .fx-st-rejected { color: var(--fx-bad); display: inline-flex; align-items: center; gap: 4px; }
+.flowx .fx-st-cancel { color: var(--muted); display: inline-flex; align-items: center; gap: 4px; }
+.flowx .fx-outcome-note { color: var(--muted); font-size: 11px; }
+.flowx .fx-runstate.fx-st-rejected,
+.flowx .fx-runstate.fx-st-cancel { font-weight: 600; }
+.flowx .fx-human-consequence { margin: 3px 0 0 !important; font-size: 11.5px; color: var(--muted); }
+.flowx .fx-runsummary .fx-outcome-note { flex: none; }
+
+/* ── 画布内图片预览（第二阶段 01）：复用 ImageViewer 视图/操作，浮在画布顶层，不关闭画布、不新建弹窗 ── */
+.flowx .fx-imgview {
+  position: absolute;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: var(--bg);
+  color: var(--ink);
+}
+.flowx .fx-imgview[hidden] { display: none; }
+.flowx .fx-imgview-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 48px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--rule);
+  background: var(--surface);
+  min-width: 0;
+}
+.flowx .fx-imgview-back { flex: none; gap: 6px; }
+.flowx .fx-imgview-title { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; line-height: 1.3; }
+.flowx .fx-imgview-title b { font-size: 13.5px; font-weight: 600; color: var(--ink); }
+.flowx .fx-imgview-title small { font-size: 11.5px; color: var(--muted); }
+.flowx .fx-imgview-actions { flex: none; display: flex; align-items: center; gap: 2px; }
+.flowx .fx-imgview-actions .icon { width: 30px; height: 30px; min-width: 30px; min-height: 30px; color: var(--muted); }
+.flowx .fx-imgview-actions .icon:hover { color: var(--ink); background: var(--soft); }
+.flowx .fx-imgview-body { flex: 1 1 auto; min-height: 0; min-width: 0; display: flex; flex-direction: column; background: var(--surface); }
+.flowx .fx-imgview-body > .iv-shell { flex: 1 1 auto; min-height: 0; }
+.flowx .fx-imgview .iv-viewport { background: color-mix(in srgb, var(--ink) 6%, var(--bg)); }
+.flowx .fx-imgview .iv-image { background: var(--surface); box-shadow: 0 4px 18px color-mix(in srgb, var(--ink) 22%, transparent); }
+.flowx .fx-imgview .iv-bar,
+.flowx .fx-imgview .iv-strip { background: var(--surface); border-top-color: var(--rule); }
+.flowx .fx-imgview .iv-thumb { background: var(--bg); border-color: var(--rule); }
+.flowx .fx-imgview .iv-state { color: var(--muted); }
+.flowx .fx-imgview .iv-state b { color: var(--ink); }
+.flowx .fx-imgview .iv-state small { color: var(--sub); }
+.flowx .fx-imgview .iv-state.iv-error > svg { color: var(--fx-warn); }
+/* 有效宽度收紧时（含 120% 倍率）保持返回与操作按钮可点、不溢出 */
+:root[data-ui-le1120] .flowx .fx-imgview-bar { gap: 6px; padding: 6px 10px; }
+:root[data-ui-le1120] .flowx .fx-imgview .iv-bar { padding: 4px 6px; gap: 1px; }
+:root[data-ui-le1120] .flowx .fx-imgview .iv-bar .btn.tiny { padding-inline: 5px; }
+:root[data-ui-le980] .flowx .fx-imgview-back span { display: none; }
+
+/* 运行产物里的可点击图片（点击打开画布内图片预览） */
+.flowx .fx-resimgbtn {
+  position: relative;
+  display: inline-block;
+  max-width: 100%;
+  padding: 0;
+  border: 1px solid var(--rule);
+  border-radius: 7px;
+  overflow: hidden;
+  background: var(--bg);
+  cursor: zoom-in;
+  line-height: 0;
+  margin-top: 7px;
+}
+.flowx .fx-resimgbtn .fx-resimg { margin-top: 0; border-radius: 0; }
+.flowx .fx-resimgbtn:hover { border-color: color-mix(in srgb, var(--accent) 55%, var(--rule)); }
+.flowx .fx-resimgbtn:focus-visible { box-shadow: var(--focus-ring); }
+.flowx .fx-resimg-badge {
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--surface) 90%, transparent);
+  color: var(--ink);
+  font-size: 11px;
+  line-height: 1.5;
+  box-shadow: 0 1px 4px color-mix(in srgb, var(--ink) 18%, transparent);
+}
+.flowx .fx-resimg-badge svg { width: 12px; height: 12px; }
+.flowx .fx-resnote { max-width: 62em; line-height: 1.6; }
+
+/* ── 6. 第三轮全界面一致性 sweep（Flow 范围）：克制视觉 ─────────────────────
+   复用 F 的公共语义 token（--ui-selected-bg/fg/border、--ui-hover-bg/border、--ui-tag-bg/fg、--ui-mark），
+   不额外叠加紫色；保留状态色（拒绝/失败/取消/警告）与代码、Diff 颜色；不改公共 --soft 与其他页面。 */
+.flowx {
+  --fx-hover: var(--ui-hover-bg, color-mix(in srgb, var(--ink) 4%, transparent));
+  --fx-press: var(--ui-selected-bg, color-mix(in srgb, var(--ink) 6%, transparent));
+  --fx-hover-border: var(--ui-hover-border, var(--rule));
+  --fx-sel-border: var(--ui-selected-border, color-mix(in srgb, var(--accent) 45%, var(--rule)));
+  --fx-sel-fg: var(--ui-selected-fg, var(--ink));
+  --fx-mark: var(--ui-mark, var(--accent));
+  --fx-tag-bg: var(--ui-tag-bg, color-mix(in srgb, var(--accent) 10%, transparent));
+  --fx-tag-fg: var(--ui-tag-fg, var(--accent));
+}
+/* 小地图：视口框用公共选中叠加 + 选中边，选中节点用标识色 */
+.flowx .fx-mini-viewport { fill: var(--fx-press); stroke: var(--fx-sel-border); stroke-width: 1; }
+.flowx .fx-mini-node { fill: var(--sub); opacity: .55; }
+.flowx .fx-mini-node.fx-sel { fill: var(--fx-mark); opacity: 1; }
+/* 底部面板标签：激活态用公共选中叠加/文字/边，不再整块 --soft 紫底 */
+.flowx .fx-tab { color: var(--muted); }
+.flowx .fx-tab:hover { color: var(--ink); background: var(--fx-hover); }
+.flowx .fx-tab.active { color: var(--fx-sel-fg); background: var(--fx-press); box-shadow: inset 0 0 0 1px var(--fx-sel-border); }
+.flowx .fx-tab.active small { color: var(--fx-mark); }
+/* 节点库与工具条：悬浮用公共悬浮叠加；按下/激活态用公共选中叠加 + 选中边 + 标识色 */
+.flowx .fx-libitem:hover { background: var(--fx-hover); }
+.flowx .fx-libitem:hover svg { color: var(--fx-mark); }
+.flowx .fx-node-icon { background: var(--fx-tag-bg); color: var(--fx-tag-fg); }
+.flowx .fx-tools button:hover { background: var(--fx-hover); color: var(--ink); }
+.flowx .fx-tools button[aria-pressed="true"] { color: var(--fx-mark); background: var(--fx-press); box-shadow: inset 0 0 0 1px var(--fx-sel-border); }
+.flowx .fx-propsbar button.icon:hover { background: var(--fx-hover); color: var(--ink); }
+.flowx .fx-props-widebtn[aria-pressed="true"] { color: var(--fx-mark); background: var(--fx-press); box-shadow: inset 0 0 0 1px var(--fx-sel-border); }
+.flowx .fx-nodeact:hover { background: var(--fx-hover); border-color: var(--fx-hover-border); }
+.flowx .fx-node.fx-sel .fx-card { border-color: var(--fx-sel-border); box-shadow: 0 0 0 2px color-mix(in srgb, var(--fx-sel-border) 55%, transparent); }
+.flowx .fx-resrow .outline:hover { background: var(--fx-hover); border-color: var(--fx-hover-border); }
+.flowx .fx-imgview-actions .icon:hover { background: var(--fx-hover); color: var(--fx-sel-fg); }
+.flowx .fx-imgview .iv-bar .btn[aria-pressed="true"] { background: var(--fx-press); color: var(--fx-mark); border-color: var(--fx-sel-border); }
+.flowx .fx-imgview .iv-viewport:focus-visible { box-shadow: inset var(--focus-ring); }
+
+/* ── 7. 运行停止与历史只读查看（flow_cancel 按 runId 精确取消；快照/产物只读）── */
+.flowx .fx-stopbtn[hidden] { display: none; }
+.flowx .fx-top .fx-stopbtn { color: var(--ink); }
+.flowx .fx-top .fx-stopbtn:not(:disabled):hover { border-color: color-mix(in srgb, var(--fx-bad) 55%, var(--rule)); color: var(--fx-bad); }
+.flowx .fx-stopbtn:disabled { opacity: .62; cursor: progress; }
+.flowx .fx-stopbtn[aria-busy="true"] svg { animation: fx-spin 1s linear infinite; }
+@keyframes fx-spin { to { transform: rotate(360deg); } }
+
+.flowx .fx-histview {
+  position: absolute;
+  inset: 0;
+  z-index: 55;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: var(--bg);
+  color: var(--ink);
+}
+.flowx .fx-histview[hidden] { display: none; }
+.flowx .fx-histview-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 48px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--rule);
+  background: var(--surface);
+  min-width: 0;
+}
+.flowx .fx-histview-back { flex: none; gap: 6px; }
+.flowx .fx-histview-title { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; line-height: 1.3; }
+.flowx .fx-histview-title b { font-size: 13.5px; font-weight: 600; color: var(--ink); }
+.flowx .fx-histview-title small { font-size: 11.5px; color: var(--muted); }
+.flowx .fx-histview-bar > .icon { width: 30px; height: 30px; min-width: 30px; min-height: 30px; color: var(--muted); }
+.flowx .fx-histview-bar > .icon:hover { color: var(--ink); background: var(--fx-hover); }
+.flowx .fx-histview-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 14px 18px 24px; outline: none; scrollbar-width: thin; }
+.flowx .fx-histnote { display: flex; align-items: flex-start; gap: 6px; margin: 0 0 12px; font-size: 12px; color: var(--muted); line-height: 1.55; }
+.flowx .fx-histnote svg { width: 14px; height: 14px; flex: none; margin-top: 2px; color: var(--fx-mark); }
+.flowx .fx-histsection { margin: 0 0 16px; padding: 12px 14px; border: 1px solid var(--rule); border-radius: 10px; background: var(--surface); }
+.flowx .fx-histsection h4 { margin: 0 0 8px; font-size: 12.5px; font-weight: 600; color: var(--ink); }
+.flowx .fx-histmeta { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 12px; margin: 0; font-size: 12px; }
+.flowx .fx-histmeta dt { color: var(--muted); }
+.flowx .fx-histmeta dd { margin: 0; color: var(--ink); overflow-wrap: anywhere; }
+.flowx .fx-histmeta code { font-size: 11.5px; }
+.flowx .fx-histnodes { display: flex; flex-direction: column; gap: 4px; }
+.flowx .fx-histnode { display: flex; align-items: center; gap: 8px; min-width: 0; padding: 4px 6px; border-radius: 6px; font-size: 12.5px; }
+.flowx .fx-histnode:hover { background: var(--fx-hover); }
+.flowx .fx-histnode b { font-weight: 550; }
+.flowx .fx-histnode small { color: var(--sub); font-size: 11px; flex: none; max-width: 40%; }
+.flowx .fx-histkind { flex: none; font-size: 10.5px; padding: 1px 6px; border-radius: 999px; background: var(--fx-tag-bg); color: var(--fx-tag-fg); }
+.flowx .fx-histreslist { display: flex; flex-direction: column; gap: 6px; }
+.flowx .fx-histres { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 6px 8px; border: 1px solid var(--rule); border-radius: 8px; background: var(--bg); }
+.flowx .fx-histres > .row:first-child { flex: 1 1 220px; min-width: 0; }
+.flowx .fx-histres > .row:first-child svg { width: 15px; height: 15px; color: var(--muted); flex: none; }
+.flowx .fx-histres small { color: var(--muted); font-size: 11px; flex: none; }
+.flowx .fx-histres-actions { flex: none; gap: 4px; }
+.flowx .fx-histres-actions .outline { padding: 3px 8px; font-size: 11.5px; gap: 4px; }
+.flowx .fx-histres-actions .outline:hover { background: var(--fx-hover); border-color: var(--fx-hover-border); }
+.flowx .fx-histout { margin-top: 10px; }
+.flowx .fx-histout summary { cursor: pointer; font-size: 12px; color: var(--muted); }
+.flowx .fx-histout .fx-pre { max-height: 260px; overflow: auto; margin-top: 6px; }
+:root[data-ui-le1120] .flowx .fx-histview-bar { gap: 6px; padding: 6px 10px; }
+:root[data-ui-le980] .flowx .fx-histview-back span { display: none; }
+:root[data-ui-le980] .flowx .fx-histview-body { padding: 10px 12px 20px; }

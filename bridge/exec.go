@@ -18,8 +18,6 @@ type execChan struct {
 	killed   bool // explicit kill/cancel requested
 	timedOut bool
 	done     chan struct{}
-	pumps    sync.WaitGroup
-	exitOnce sync.Once
 	finished bool
 }
 
@@ -65,20 +63,18 @@ func (s *server) execRun(p paramObj, owner string) (any, error) {
 		}
 	}
 	applyProcAttr(cmd)
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, mapError(err)
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		return nil, mapError(err)
-	}
+	// A non-file Writer makes os/exec own the pipe readers. Wait drains both
+	// copies before returning, even when the child exits during a frame write.
+	cmd.Stdout = execOutput{s, ch, "stdout"}
+	cmd.Stderr = execOutput{s, ch, "stderr"}
+	// A background descendant may inherit the pipes and never close them.
+	// Report ErrWaitDelay as a non-success rather than hang or claim success.
+	cmd.WaitDelay = 2 * time.Second
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, mapError(err)
 	}
 	e := &execChan{ch: ch, owner: owner, cmd: cmd, stdin: stdin, srv: s, done: make(chan struct{})}
-	e.pumps.Add(2)
 	s.chMu.Lock()
 	if _, exists := s.execs[ch]; exists {
 		s.chMu.Unlock()
@@ -113,34 +109,26 @@ func (s *server) execRun(p paramObj, owner string) (any, error) {
 		})
 	}
 
-	go e.pump("stdout", stdout)
-	go e.pump("stderr", stderr)
 	go e.wait()
 	return map[string]any{"pid": cmd.Process.Pid}, nil
 }
 
-func (e *execChan) pump(stream string, r io.Reader) {
-	defer e.pumps.Done()
-	buf := make([]byte, 32<<10)
-	for {
-		n, err := r.Read(buf)
-		if n > 0 {
-			e.srv.emit("exec.out", e.ch, map[string]any{
-				"stream": stream,
-				"data":   encodeB64(buf[:n]),
-			})
-		}
-		if err != nil {
-			return
-		}
-	}
+type execOutput struct {
+	srv    *server
+	ch     string
+	stream string
+}
+
+func (w execOutput) Write(data []byte) (int, error) {
+	w.srv.emit("exec.out", w.ch, map[string]any{
+		"stream": w.stream,
+		"data":   encodeB64(data),
+	})
+	return len(data), nil
 }
 
 func (e *execChan) wait() {
 	err := e.cmd.Wait()
-	// cmd.Wait closed the pipe read ends; wait for both pumps to flush their
-	// final exec.out frames before announcing exec.exit.
-	e.pumps.Wait()
 	code := 0
 	signal := ""
 	if err != nil {

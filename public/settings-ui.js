@@ -20,49 +20,182 @@ let mediaPresetDraft = null
 // Keep only edited pages, scoped to this window and never persisted to disk.
 const settingsDraft = {}
 let settingsInitial = ''
-function settingsFields() {
+let settingsRenderedCategory = ''
+const settingsScrollPositions = {}
+const searchProviderDrafts = { search: {}, fetch: {} }
+let searchClearDraft = { search: false, fetch: false }
+const providerDraftCache = new Map()
+let providerDraftContextKey = ''
+const envDraftCache = new Map()
+let pendingProviderSaveKey = ''
+let pendingEnvSaveKey = ''
+let resumeProviderKey = ''
+let resumeEnvKey = ''
+let settingsSaveState = { page: '', state: 'idle', message: '' }
+let settingsFeedbackObserver = null
+let projectPolicyState = { key: '', data: null, loading: false, error: '', seq: 0, busy: false }
+let projectPolicyFocus = ''
+let projectMemoryController = null
+let projectMemorySnapshot = null
+function settingsFields(root = modal.querySelector('.settings-shell')) {
   const draft = {}
-  for (const el of modal.querySelectorAll('.settings-shell [name]')) {
+  if (!root) return draft
+  for (const el of root.querySelectorAll('[name]')) {
+    if (!el.name) continue
     draft[el.name] = el.type === 'checkbox' ? el.checked : el.value
   }
   return draft
 }
-function captureSettingsForm() {
-  if (!modal.querySelector('.settings-shell') || !settingsCategory || settingsEditingProvider || envEditing || settingsCategory === 'media') return
-  const draft = settingsFields()
-  if (JSON.stringify(draft) === settingsInitial) delete settingsDraft[settingsCategory]
-  else settingsDraft[settingsCategory] = draft
+function hasSettingsDraft(category) {
+  if (settingsDraft[category]) return true
+  if (category === 'search') return !!(searchClearDraft.search || searchClearDraft.fetch)
+  if (category === 'media') return !!(mediaPresetDraft && mediaPresetDraft.__fields)
+  if (category === 'models') return [...providerDraftCache.values()].some((entry) => entry.dirty)
+  if (category === 'environments') return [...envDraftCache.values()].some((entry) => entry.dirty)
+  return false
 }
-function rememberSettingsOnClose() {
-  captureSettingsForm()
+function updateSettingsSaveHint() {
+  const hint = modal.querySelector('#settingsSaveHint')
+  if (!hint || !settingsRenderedCategory) return
+  const page = settingsRenderedCategory
+  const dirty = hasSettingsDraft(page)
+  const state = settingsSaveState.page === page ? settingsSaveState.state : 'idle'
+  let text = '本页已保存'
+  if (state === 'saving') text = '正在保存…'
+  else if (state === 'error') text = '保存失败'
+  else if (dirty) text = '有未保存更改'
+  else if (state === 'saved' && settingsSaveState.message) text = '本页已保存 · ' + settingsSaveState.message
+  hint.textContent = text
+  hint.dataset.dirty = dirty ? 'true' : 'false'
+  hint.dataset.state = state
+  hint.title = state === 'error' ? settingsSaveState.message : ''
+}
+function clearSettingsFeedback() {
+  const el = modal.querySelector('#problem')
+  if (!el) return
+  el.textContent = ''
+  el.style.display = 'none'
+  delete el.dataset.tone
+  delete el.dataset.toneText
+}
+function showSettingsFeedback(message, tone = 'info') {
+  const el = modal.querySelector('#problem')
+  if (!el) return
+  const text = String(message || '')
+  el.textContent = text
+  el.dataset.tone = tone
+  el.dataset.toneText = text
+  el.style.display = 'block'
+}
+function setSettingsSaveState(state, page = settingsRenderedCategory || settingsCategory, message = '') {
+  settingsSaveState = { page: page || '', state, message: String(message || '') }
+  if (state === 'error') showSettingsFeedback(message ? '保存失败：' + message : '保存失败', 'error')
+  else if (state === 'saved' || state === 'saving') clearSettingsFeedback()
+  updateSettingsSaveHint()
+}
+function clearStaleSuccessFeedback() {
+  const el = modal.querySelector('#problem')
+  if (!el) return
+  const text = (el.textContent || '').trim()
+  if (!text) return
+  const success = el.dataset.tone === 'success' ||
+    (!/(失败|错误|无效|无法|不能)/.test(text) && /(已保存|已应用|已更新|已恢复|已复制|已删除|已启用|已停用|已卸载|已回滚|已清理|已连接|成功)/.test(text))
+  if (!success) return
+  el.textContent = ''
+  el.style.display = 'none'
+  delete el.dataset.tone
+  delete el.dataset.toneText
+}
+function observeSettingsFeedback() {
+  if (settingsFeedbackObserver) {
+    settingsFeedbackObserver.disconnect()
+    settingsFeedbackObserver = null
+  }
+  const el = modal.querySelector('#problem')
+  if (!el) return
+  const classify = () => {
+    const text = (el.textContent || '').trim()
+    if (!text) {
+      delete el.dataset.tone
+      delete el.dataset.toneText
+      return
+    }
+    if (el.dataset.toneText === text) return
+    delete el.dataset.toneText
+    if (/(失败|错误|无效|无法|不能|请先|请填写|请选择|不存在|超时|拒绝|异常|冲突|未找到|未授权|不可|没有|缺少)/.test(text)) el.dataset.tone = 'error'
+    else if (/(已保存|已应用|已更新|已恢复|已复制|已删除|已启用|已停用|已卸载|已回滚|已清理|已连接|连接正常|连接可用|成功|可用|已请求|已向远端)/.test(text)) el.dataset.tone = 'success'
+    else el.dataset.tone = 'info'
+  }
+  settingsFeedbackObserver = new MutationObserver(classify)
+  settingsFeedbackObserver.observe(el, { childList: true, characterData: true, subtree: true, attributes: true, attributeFilter: ['style'] })
+  classify()
+}
+function captureSettingsForm() {
+  clearStaleSuccessFeedback()
+  const shell = modal.querySelector('.settings-shell')
+  if (!shell || !settingsRenderedCategory) return
+  const category = settingsRenderedCategory
+  if (settingsEditingProvider) return captureProviderDraft()
+  if (category === 'environments' && envEditing) return captureEnvDraft()
+  if (category === 'media' && mediaPresetDraft) return captureMediaPresetDraft()
+  const draft = settingsFields(shell)
+  if (category === 'search') {
+    captureSearchFields('search', searchSel.search)
+    captureSearchFields('fetch', searchSel.fetch)
+  }
+  if (JSON.stringify(draft) === settingsInitial) delete settingsDraft[category]
+  else settingsDraft[category] = draft
+  updateSettingsSaveHint()
+}
+function scrubSensitiveDrafts() {
   if (settingsDraft.search) {
     for (const field of Object.keys(settingsDraft.search)) if (field.endsWith('Key')) delete settingsDraft.search[field]
   }
+  for (const kind of ['search', 'fetch']) {
+    for (const draft of Object.values(searchProviderDrafts[kind])) {
+      for (const field of Object.keys(draft)) if (field.endsWith('Key')) delete draft[field]
+    }
+  }
+  for (const entry of providerDraftCache.values()) if (entry.fields) delete entry.fields.providerKey
+}
+function rememberSettingsOnClose() {
+  if (projectMemoryController) {
+    const snap = projectMemoryController.state()
+    projectMemorySnapshot = snap && (snap.editing || snap.preview) ? snap : null
+    projectMemoryController.destroy()
+    projectMemoryController = null
+  }
+  captureSettingsForm()
+  scrubSensitiveDrafts()
+  searchKeyClear = { search: false, fetch: false }
+  searchClearDraft = { search: false, fetch: false }
   searchClearKeys = []
 }
 function restoreSettingsForm() {
-  const draft = settingsDraft[settingsCategory]
-  const form = modal.querySelector('form')
+  const category = settingsRenderedCategory || settingsCategory
+  if (category === 'search') return restoreSearchDraft()
+  const draft = settingsDraft[category]
+  const form = modal.querySelector('.settings-shell')
   if (!draft || !form) return
   for (const el of form.querySelectorAll('[name]')) {
     if (!(el.name in draft)) continue
-    if (el.type === 'checkbox') el.checked = draft[el.name]
+    if (el.type === 'checkbox') el.checked = !!draft[el.name]
     else el.value = draft[el.name]
   }
 }
 const settingsCategories = [
   ['general', '常规', 'settings-2'], ['appearance', '外观', 'palette'], ['models', '模型与供应商', 'cpu'],
   ['media', '媒体预设', 'image'], ['agent', 'Agent 预设', 'bot'], ['permissions', '权限与安全', 'shield-check'], ['search', '联网搜索', 'globe'],
-  ['workspace', '工作区与 Git', 'folder-git'], ['environments', '运行环境', 'server'],
+  ['workspace', '工作区与 Git', 'folder-git'], ['project', '项目规则', 'file-text'], ['environments', '运行环境', 'server'],
   ['notifications', '通知', 'bell'], ['hooks', 'Hooks', 'webhook'],
-  ['extensions', '插件管理', 'blocks'], ['tasks', '异步任务', 'list-clock'],
-  ['data', '数据管理', 'database'], ['about', '关于 Wyrm', 'info'],
+  ['extensions', '插件管理', 'blocks'], ['tasks', '异步任务', 'list-todo'],
+  ['data', '数据管理', 'hard-drive'], ['about', '关于 Wyrm', 'info'],
 ]
 function settingsRow(label, control, hint = '') {
   return '<div class="setting-row"><div class="setting-label"><span>' + esc(label) + '</span>' + (hint ? '<small>' + esc(hint) + '</small>' : '') + '</div><div class="setting-control">' + control + '</div></div>'
 }
 function settingsSelect(name, value, options, autosave = '') {
-  return '<select name="' + name + '"' + (autosave ? ' data-autosave="1"' : '') + '>' + options.map(([v, t]) => '<option value="' + esc(v) + '"' + (String(v) === String(value) ? ' selected' : '') + '>' + esc(t) + '</option>').join('') + '</select>'
+  return '<select name="' + name + '"' + (autosave ? ' data-autosave="1" data-prev="' + esc(String(value)) + '"' : '') + '>' + options.map(([v, t]) => '<option value="' + esc(v) + '"' + (String(v) === String(value) ? ' selected' : '') + '>' + esc(t) + '</option>').join('') + '</select>'
 }
 function modelPurposeSelect(purpose, value) {
   const mediaKinds = ['image', 'video', 'tts', 'asr']
@@ -77,17 +210,48 @@ function applyAppearance() {
   root.dataset.theme = a.theme && a.theme !== 'system' ? a.theme : (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
   root.classList.toggle('reduce-motion', a.animations === false)
   if (a.animations !== false && document.querySelector('.swimming-wyrm')) resumeDragon()
-  document.documentElement.style.setProperty('--accent', a.accent || '#6951df')
-  document.documentElement.style.setProperty('--ui-scale', a.scale || '1')
-  document.documentElement.style.setProperty('--content-width', (parseInt(a.contentWidth) || 860) + 'px')
-  document.documentElement.style.setProperty('--code-size', a.codeSize || '12px')
+  // 用户没有显式偏好时不写内联变量，让 style.css / 主题默认值生效。
+  const setVar = (name, value) => {
+    if (value === undefined || value === null || value === '') root.style.removeProperty(name)
+    else root.style.setProperty(name, value)
+  }
+  const accent = typeof a.accent === 'string' ? a.accent.trim() : ''
+  const scale = a.scale !== undefined && a.scale !== null && a.scale !== '' ? String(a.scale) : ''
+  const contentWidth = Number.parseInt(a.contentWidth, 10)
+  const codeSize = typeof a.codeSize === 'string' ? a.codeSize.trim() : ''
+  setVar('--accent', accent)
+  setVar('--ui-scale', scale)
+  setVar('--content-width', Number.isFinite(contentWidth) ? contentWidth + 'px' : '')
+  setVar('--code-size', codeSize)
+}
+function appearanceDefaults() {
+  const root = document.documentElement
+  const cs = getComputedStyle(root)
+  const accent = cs.getPropertyValue('--accent').trim()
+  const width = Number.parseInt(cs.getPropertyValue('--content-width'), 10)
+  const codeSize = cs.getPropertyValue('--code-size').trim()
+  const scale = Number.parseFloat(cs.getPropertyValue('--ui-scale'))
+  return {
+    accent: /^#[0-9a-f]{3,8}$/i.test(accent) ? accent : (root.dataset.theme === 'dark' ? '#B6A6FF' : '#6046C9'),
+    contentWidth: Number.isFinite(width) ? width : 800,
+    codeSize: codeSize || '13px',
+    scale: Number.isFinite(scale) ? scale : 1,
+  }
 }
 function openSettingsPanel(category = 'general') {
+  if (category === 'rules' || category === 'project-rules') category = 'project'
   settingsCategory = category
   settingsEditingProvider = null
   providerEditingModel = null
   providerModelEditorDirty = false
   envEditing = null
+  resumeProviderKey = ''
+  resumeEnvKey = ''
+  settingsSaveState = { page: category, state: 'idle', message: '' }
+  if (modal && !modal.dataset.settingsScrub) {
+    modal.dataset.settingsScrub = '1'
+    modal.addEventListener('close', scrubSensitiveDrafts)
+  }
   if (category === 'environments' && typeof refreshEnvironments === 'function')
     void refreshEnvironments().then(() => {
       if (modal.open && settingsCategory === 'environments' && !envEditing) renderSettingsPanel()
@@ -100,7 +264,41 @@ function openSettingsPanel(category = 'general') {
 }
 function renderSettingsPanel() {
   providerFetchSeq++
-  const nav = settingsCategories.map(([key, label, ic]) => btn('settingsnav', icon(ic) + '<span>' + esc(label) + (settingsDraft[key] ? ' ·' : '') + '</span>', key === settingsCategory ? 'active' : '', key)).join('')
+  if (projectMemoryController) {
+    projectMemorySnapshot = projectMemoryController.state()
+    projectMemoryController.destroy()
+    projectMemoryController = null
+  }
+  const previousShell = modal.querySelector('.settings-shell')
+  if (previousShell && settingsRenderedCategory) {
+    const body = previousShell.querySelector('.settings-body')
+    if (body) settingsScrollPositions[settingsRenderedCategory] = body.scrollTop
+  }
+  // 保存成功后清理已落库的编辑草稿；保存失败时编辑态仍在，不会误清。
+  if (pendingProviderSaveKey && !settingsEditingProvider) {
+    providerDraftCache.delete(pendingProviderSaveKey)
+    if (providerDraftContextKey === pendingProviderSaveKey) providerDraftContextKey = ''
+    pendingProviderSaveKey = ''
+  }
+  if (pendingEnvSaveKey && !envEditing) {
+    envDraftCache.delete(pendingEnvSaveKey)
+    pendingEnvSaveKey = ''
+  }
+  // 切页后回到模型/运行环境页时恢复正在编辑的子表单，而不是退回列表丢失现场。
+  if (settingsCategory === 'models' && settingsEditingProvider === null && resumeProviderKey && providerDraftCache.has(resumeProviderKey)) {
+    settingsEditingProvider = resumeProviderKey
+    providerDraftContextKey = ''
+  }
+  if (settingsCategory === 'environments' && envEditing === null && resumeEnvKey && envDraftCache.has(resumeEnvKey)) {
+    envEditing = structuredClone(envDraftCache.get(resumeEnvKey).data)
+  }
+  // 运行环境编辑草稿在切页后重新进入时恢复；取消/保存成功由对应动作清理。
+  if (settingsCategory === 'environments' && envEditing) {
+    const envKey = envEditing.id || '__new__'
+    const cached = envDraftCache.get(envKey)
+    if (cached) envEditing = structuredClone(cached.data)
+  }
+  const nav = settingsCategories.map(([key, label, ic]) => btn('settingsnav', icon(ic) + '<span>' + esc(label) + (hasSettingsDraft(key) ? '<span class="settings-draft-dot" aria-label="有未保存草稿"></span>' : '') + '</span>', key === settingsCategory ? 'active' : '', key)).join('')
   modal.style.width = ''
   modal.classList.add('settings-modal')
   modal.dataset.section = settingsCategory
@@ -113,9 +311,10 @@ function renderSettingsPanel() {
     '</header><div class="settings-body">' + settingsCategoryContent() + '</div>' +
       '<div class="settings-feedback" id="problem" role="status"></div>' +
       (['general', 'appearance', 'agent', 'permissions', 'notifications', 'workspace', 'hooks'].includes(settingsCategory)
-        ? '<footer class="settings-footer"><button class="primary" data-a="savesettings">保存本页</button></footer>'
+        ? '<footer class="settings-footer"><span class="settings-save-hint" id="settingsSaveHint" role="status"></span><button class="primary" data-a="savesettings">保存本页</button></footer>'
         : '') +
     '</section></form>'
+  settingsRenderedCategory = settingsCategory
   const title = modal.querySelector('.settings-content h2').textContent
   const heading = modal.querySelector('.settings-body > h3:first-child')
   if (heading?.textContent === title) heading.remove()
@@ -131,7 +330,34 @@ function renderSettingsPanel() {
   const actions = modal.querySelector('.provider-actions')
   if (actions) modal.querySelector('.settings-content').append(actions)
   settingsInitial = JSON.stringify(settingsFields())
-  if (!settingsEditingProvider && !envEditing) restoreSettingsForm()
+  if (settingsEditingProvider) {
+    restoreProviderFormDraft()
+    restoreProviderEditorDraft()
+  } else if (!envEditing) restoreSettingsForm()
+  updateSettingsSaveHint()
+  observeSettingsFeedback()
+  if (settingsCategory === 'project') {
+    const owner = projectPolicyOwner()
+    const key = owner.key
+    if (!projectPolicyRequest(owner)) {
+      if (projectPolicyState.key !== key) projectPolicyState = { key, data: null, loading: false, error: '', seq: projectPolicyState.seq + 1, busy: false }
+    } else if (projectPolicyState.key !== key) {
+      queueMicrotask(() => {
+        if (isProjectPolicyPage() && projectPolicyOwner().key === key) void loadProjectPolicy()
+      })
+    }
+    if (projectPolicyFocus) {
+      const selector = projectPolicyFocus === 'refresh' ? '[data-a="projectpolicyrefresh"]' : '[data-a="projectpolicytoggle"]'
+      const target = modal.querySelector(selector)
+      if (target && !target.disabled) {
+        projectPolicyFocus = ''
+        target.focus({ preventScroll: true })
+      }
+    }
+    mountProjectMemorySection()
+  }
+  const body = modal.querySelector('.settings-body')
+  if (body) body.scrollTop = settingsScrollPositions[settingsCategory] || 0
   const modeControl = modal.querySelector('select[name="mode"]')
   if (modeControl && settingsCategory === 'permissions') {
     modeControl.onchange = () => { modal.querySelector('.approval-options').hidden = modeControl.value === 'full' }
@@ -141,9 +367,17 @@ function renderSettingsPanel() {
     for (const kind of ['search', 'fetch']) {
       const sel = modal.querySelector('[name="' + kind + 'Provider"]')
       if (sel) sel.onchange = () => {
+        const previous = searchSel[kind]
+        if (previous && previous !== sel.value) captureSearchFields(kind, previous)
         searchSel[kind] = sel.value
         const box = modal.querySelector('#' + kind + 'Fields')
-        if (box) { box.innerHTML = searchFieldsHtml(kind); localIcons(box) }
+        if (box) {
+          box.innerHTML = searchFieldsHtml(kind)
+          const saved = searchProviderDrafts[kind]?.[sel.value]
+          if (saved) applySearchFields(kind, saved)
+          localIcons(box)
+        }
+        captureSettingsForm()
       }
     }
   }
@@ -152,7 +386,8 @@ function renderSettingsPanel() {
     const typeControl = modal.querySelector('select[name="envType"]')
     if (typeControl) typeControl.onchange = () => {
       // 切换类型前保留已填字段，避免重绘丢草稿。
-      Object.assign(envEditing, { type: typeControl.value, name: modal.querySelector('[name=envName]')?.value || envEditing.name, defaultCwd: modal.querySelector('[name=envCwd]')?.value || envEditing.defaultCwd })
+      captureEnvDraft()
+      envEditing.type = typeControl.value
       renderSettingsPanel()
     }
   }
@@ -167,6 +402,351 @@ function defaultThinkingOptions() {
   const opts = order.filter((l) => avail.has(l)).map((l) => [l, effortNames[l] || l])
   return opts.length ? opts : [['medium', effortNames.medium || 'Medium']]
 }
+function projectPolicyOwner() {
+  const isDraft = typeof draft !== 'undefined' && !!draft
+  if (isDraft) {
+    const cwd = typeof draft.cwd === 'string' ? draft.cwd : ''
+    const environmentId = draft.environment || 'local'
+    return { id: '', draft: true, cwd, environmentId, key: cwd ? 'draft:' + environmentId + ':' + cwd : 'no-session' }
+  }
+  const sessionId = typeof id !== 'undefined' && id && id !== 'draft' ? String(id) : ''
+  return { id: sessionId, draft: false, cwd: '', environmentId: '', key: sessionId || 'no-session' }
+}
+function projectPolicyRequest(owner) {
+  if (owner.id) return { params: { id: owner.id }, sessionId: owner.id }
+  if (owner.cwd) return { params: { cwd: owner.cwd, environmentId: owner.environmentId }, sessionId: null }
+  return null
+}
+function publishProjectPolicy(policy, owner) {
+  if (!policy || !owner?.id || typeof window === 'undefined' || typeof CustomEvent !== 'function') return
+  try {
+    window.dispatchEvent(new CustomEvent('wyrm:project-policy', { detail: {
+      sessionId: owner.id,
+      root: policy.root || '',
+      environmentId: policy.environmentId || '',
+      enabled: policy.enabled === true,
+      supported: policy.supported !== false,
+      reason: policy.reason || '',
+    } }))
+  } catch {}
+}
+function isProjectPolicyPage() {
+  return !!(typeof modal !== 'undefined' && modal.open && modal.classList.contains('settings-modal') && settingsCategory === 'project')
+}
+function projectPolicySourcesMap(sources) {
+  if (!sources) return {}
+  if (Array.isArray(sources)) {
+    const map = {}
+    for (const item of sources) {
+      if (item && typeof item === 'object') {
+        const key = item.field || item.key || item.name
+        if (key) map[key] = item
+      }
+    }
+    return map
+  }
+  return typeof sources === 'object' ? sources : {}
+}
+function projectPolicySourceText(source) {
+  if (!source) return ''
+  const labels = { project: '项目设置', 'project-local': '项目本地设置', session: '会话偏好', global: '全局设置（所有项目）', default: '默认值', unknown: '项目设置' }
+  if (typeof source === 'string') return labels[source] || source
+  if (typeof source === 'object') {
+    const parts = []
+    if (source.kind) parts.push(labels[source.kind] || String(source.kind))
+    if (source.path) parts.push(String(source.path))
+    if (!source.path && source.source) parts.push(labels[source.source] || String(source.source))
+    if (!parts.length && source.field) parts.push(String(source.field))
+    return parts.join(' · ')
+  }
+  return String(source)
+}
+function projectPolicyFileKind(kind) {
+  const key = String(kind || '').toLowerCase()
+  return ({ settings: '配置', rule: '规则', plugin: '插件指令', 'global-rule': '用户级规则' })[key] || (kind ? String(kind) : '规则')
+}
+function projectPolicyFileStatus(status) {
+  const key = String(status || '').toLowerCase()
+  if (['loaded', 'ok', 'read', 'used', 'included'].includes(key)) return { text: '已加载', tone: 'ok' }
+  if (['duplicate'].includes(key)) return { text: '已去重', tone: 'gray' }
+  if (['empty', 'skipped', 'ignored', 'missing', 'not-found', 'absent'].includes(key)) return { text: key === 'empty' ? '空文件' : key === 'missing' || key === 'not-found' || key === 'absent' ? '未找到' : '已跳过', tone: 'gray' }
+  if (key === 'truncated') return { text: '已截断', tone: 'gray' }
+  if (['blocked', 'rejected', 'error', 'failed', 'too-large', 'invalid'].includes(key)) return { text: key === 'too-large' ? '超出预算' : key === 'blocked' || key === 'rejected' ? '未读取' : key === 'invalid' ? '无效' : '失败', tone: 'error' }
+  return { text: status ? String(status) : '未读取', tone: 'gray' }
+}
+function projectPolicyValueRows(policy) {
+  const values = policy?.values && typeof policy.values === 'object' ? policy.values : {}
+  const context = values.context && typeof values.context === 'object' ? values.context : {}
+  const sources = projectPolicySourcesMap(policy?.sources)
+  const sourceFor = (...keys) => {
+    for (const key of keys) if (sources[key]) return projectPolicySourceText(sources[key])
+    return ''
+  }
+  const outputStyle = values.outputStyle !== undefined ? values.outputStyle : values['outputStyle']
+  const defaultThinking = values.defaultThinking !== undefined ? values.defaultThinking : values['defaultThinking']
+  const maxChars = values.maxInstructionChars !== undefined
+    ? values.maxInstructionChars
+    : context.maxInstructionChars !== undefined
+      ? context.maxInstructionChars
+      : values['context.maxInstructionChars']
+  return [
+    { label: '输出风格', value: outputStyle == null || outputStyle === '' ? '默认（未设置）' : String(outputStyle), source: sourceFor('outputStyle') || '默认/全局设置' },
+    { label: '默认推理力度', value: defaultThinking == null || defaultThinking === '' ? '跟随模型' : String(defaultThinking), source: sourceFor('defaultThinking') || '默认/全局设置' },
+    { label: '规则预算上限', value: maxChars == null || maxChars === '' ? '16384 字符（默认）' : String(maxChars) + ' 字符', source: sourceFor('context.maxInstructionChars', 'maxInstructionChars') || '默认预算' },
+  ]
+}
+function projectPolicyNotice(kind, title, text) {
+  const glyph = kind === 'ok' ? 'circle-check' : kind === 'error' ? 'triangle-alert' : 'shield-check'
+  return '<div class="project-policy-notice is-' + esc(kind) + '">' + icon(glyph) + '<div><b>' + esc(title) + '</b><p>' + esc(text) + '</p></div></div>'
+}
+function projectPolicyScopeHtml() {
+  return '<div class="project-policy-scope"><b>授权范围与边界</b><ul>' +
+    '<li>仅对当前会话所属环境与真实项目根生效；切换项目、环境或工作树后分别授权，不回落宿主机，不跨项目读取。</li>' +
+    '<li>仅读取项目规则文件与白名单配置（输出风格、默认推理力度、规则预算）；规则会作为项目指令随下一轮模型请求发送，不提升系统或工具权限。</li>' +
+    '<li>修改在下一轮生效，不改变正在运行的快照；停用后下一轮不再发送项目指令，既有历史不修改。</li>' +
+    '<li>项目记忆同为人工审阅数据，仅当前环境与项目根生效；未授权、停用或删除后不注入，不自动提取、不写项目仓库。</li>' +
+    '<li>规则与记忆原文不回显在上下文用量快照；仅显示文件路径、状态、字符数与预算。</li>' +
+    '</ul></div>'
+}
+function projectMemoryActions(owner) {
+  const request = projectPolicyRequest(owner)
+  if (!request) return null
+  const base = request.params
+  const sessionId = request.sessionId
+  return {
+    list: async () => {
+      const result = await api('project_memory_list', base, sessionId)
+      const budget = result?.budget && typeof result.budget === 'object' ? result.budget : {}
+      const memoryUsed = Math.max(0, Number(budget.memoryUsed) || 0)
+      const remaining = Math.max(0, Number(budget.remaining) || 0)
+      return { ...result, budget: { used: memoryUsed, max: memoryUsed + remaining } }
+    },
+    save: async (payload) => {
+      const { memoryId, title, content, enabled } = payload || {}
+      return api('project_memory_save', {
+        ...base,
+        ...(memoryId ? { memoryId } : {}),
+        title,
+        content,
+        enabled: enabled === true,
+      }, sessionId)
+    },
+    setEnabled: async (payload) => api('project_memory_set_enabled', {
+      ...base, memoryId: payload?.memoryId, enabled: payload?.enabled === true,
+    }, sessionId),
+    remove: async (payload) => api('project_memory_delete', {
+      ...base, memoryId: payload?.memoryId,
+    }, sessionId),
+  }
+}
+function mountProjectMemorySection() {
+  const mount = modal.querySelector('#projectMemoryMount')
+  if (!mount) return
+  if (projectMemoryController) {
+    projectMemorySnapshot = projectMemoryController.state()
+    projectMemoryController.destroy()
+    projectMemoryController = null
+  }
+  if (!window.ContextUI || typeof window.ContextUI.mountMemory !== 'function') {
+    mount.innerHTML = '<p class="hint">项目记忆组件未加载。</p>'
+    return
+  }
+  const owner = projectPolicyOwner()
+  const policy = projectPolicyState.data || {}
+  const supported = policy.supported !== false && !!projectPolicyRequest(owner)
+  const reason = policy.reason || (supported ? '' : '当前环境或项目根暂不支持项目记忆。')
+  const actions = supported ? projectMemoryActions(owner) : null
+  const ownerKey = owner.key
+  const initial = projectMemorySnapshot && projectMemorySnapshot.ownerKey === ownerKey
+    ? { ...projectMemorySnapshot, supported, projectEnabled: policy.enabled === true, root: policy.root || '', reason }
+    : null
+  const controller = window.ContextUI.mountMemory(mount, {
+    owner: { sessionId: owner.id || '', cwd: owner.cwd || '', environmentId: owner.environmentId || '' },
+    actions: actions || {
+      list: async () => ({ supported: false, reason, items: [], budget: { used: 0, max: 0 }, diagnostics: [] }),
+      save: async () => { throw Error(reason || '项目记忆暂不可用') },
+      setEnabled: async () => { throw Error(reason || '项目记忆暂不可用') },
+      remove: async () => { throw Error(reason || '项目记忆暂不可用') },
+    },
+    ownerKey,
+    supported,
+    projectEnabled: policy.enabled === true,
+    root: policy.root || '',
+    reason,
+    initialState: initial,
+    onChange: (message) => {
+      if (message) toast(message)
+      try {
+        window.dispatchEvent(new CustomEvent('wyrm:project-memory', { detail: {
+          sessionId: owner.id || null,
+          root: policy.root || '',
+          environmentId: policy.environmentId || '',
+        } }))
+      } catch {}
+    },
+  })
+  projectMemoryController = controller
+  if (supported && !(initial && initial.loaded)) void controller.refresh()
+  else if (!supported) controller.refresh()
+}
+function projectRulesHtml() {
+  const owner = projectPolicyOwner()
+  if (!owner.id && !owner.cwd) {
+    return '<div class="project-policy">' +
+      projectPolicyNotice('blocked', '项目规则暂不可用', '请先选择会话后再查看和授权项目规则。草稿或未选会话不会读取、修改或授权任何项目。') +
+      projectPolicyScopeHtml() + '</div>'
+  }
+  const key = owner.key
+  if (projectPolicyState.key !== key || (projectPolicyState.loading && !projectPolicyState.data)) {
+    return '<div class="project-policy"><div class="project-policy-loading">' + icon('loader-circle', 'spinning') +
+      '<span>' + (projectPolicyState.loading ? '正在读取项目规则与有效配置…' : '准备读取项目规则…') + '</span></div></div>'
+  }
+  if (projectPolicyState.error && !projectPolicyState.data) {
+    const refresh = '<button type="button" class="btn outline tiny" data-a="projectpolicyrefresh" title="重试读取项目规则" aria-label="重试读取项目规则">' + icon('refresh-cw') + '重试</button>'
+    return '<div class="project-policy">' +
+      projectPolicyNotice('error', '读取项目规则失败', projectPolicyState.error) +
+      '<div class="project-policy-actions">' + refresh + '</div>' + projectPolicyScopeHtml() + '</div>'
+  }
+  const policy = projectPolicyState.data
+  if (!policy) {
+    return '<div class="project-policy"><div class="project-policy-loading">' + icon('loader-circle', 'spinning') + '<span>正在读取项目规则与有效配置…</span></div></div>'
+  }
+  const supported = policy.supported !== false
+  const enabled = policy.enabled === true
+  const loading = projectPolicyState.loading || projectPolicyState.busy
+  const envId = policy.environmentId || ''
+  const envLabel = envId ? (typeof envName === 'function' ? envName(envId) : envId) : '当前环境'
+  const root = policy.root ? String(policy.root) : ''
+  const reason = policy.reason ? String(policy.reason) : ''
+  const refresh = '<button type="button" class="btn outline tiny" data-a="projectpolicyrefresh" title="刷新项目规则" aria-label="刷新项目规则"' +
+    (loading ? ' disabled' : '') + '>' + icon('refresh-cw') + (projectPolicyState.loading ? '刷新中…' : '刷新') + '</button>'
+  const toggle = supported
+    ? '<button type="button" class="btn ' + (enabled ? 'outline' : 'primary') + '" data-a="projectpolicytoggle" title="' +
+      (enabled ? '停用项目规则' : '启用项目规则') + '" aria-label="' + (enabled ? '停用项目规则' : '启用项目规则') + '"' +
+      (loading ? ' disabled' : '') + '>' + icon(enabled ? 'shield-off' : 'shield-check') +
+      (projectPolicyState.busy ? '处理中…' : enabled ? '停用项目规则' : '启用项目规则') + '</button>'
+    : ''
+  const status = !supported
+    ? '<span class="tag gray">暂不可用</span>'
+    : enabled ? '<span class="tag ok">已启用</span>' : '<span class="tag gray">未启用</span>'
+  const statusNote = !supported ? '' : enabled ? '下一轮模型请求生效' : '未授权，不读取规则文件'
+  const memoryMount = '<div id="projectMemoryMount" data-project-memory-mount></div>'
+  const head = '<div class="project-policy-head"><div class="grow"><div class="project-policy-title"><b>当前项目</b>' + status +
+    (statusNote ? '<span class="project-policy-inline-note">' + esc(statusNote) + '</span>' : '') + '</div>' +
+    '<small class="project-policy-meta">' + (root ? '<code>' + esc(root) + '</code>' : '未检测到项目根') +
+    ' · ' + esc(envLabel) + '</small></div><div class="project-policy-head-actions">' + toggle + refresh + '</div></div>'
+  const errorBanner = projectPolicyState.error ? projectPolicyNotice('error', '刷新失败', projectPolicyState.error) : ''
+  if (!supported) {
+    return '<div class="project-policy">' + head + errorBanner +
+      projectPolicyNotice('blocked', '项目规则暂不可用', reason || '当前环境或项目根暂不支持项目规则。') +
+      memoryMount + projectPolicyScopeHtml() + '</div>'
+  }
+  if (!enabled) {
+    return '<div class="project-policy">' + head + errorBanner +
+      projectPolicyNotice('blocked', '尚未授权读取项目规则', reason || '启用前不会读取规则文件或向模型发送项目指令；可先管理项目记忆。') +
+      memoryMount + projectPolicyScopeHtml() + '</div>'
+  }
+  const valueRows = projectPolicyValueRows(policy)
+  const configTable = '<section class="project-policy-section"><h4>生效配置</h4><div class="project-policy-table">' +
+    valueRows.map((row) => '<div class="project-policy-row"><span class="project-policy-key">' + esc(row.label) + '</span>' +
+      '<span class="project-policy-val">' + esc(row.value) + '</span><small class="project-policy-src" title="' + esc(row.source) + '">' + esc(row.source) + '</small></div>').join('') +
+    '</div></section>'
+  const files = Array.isArray(policy.files) ? policy.files : []
+  const fileRows = files.map((file) => {
+    const statusInfo = projectPolicyFileStatus(file?.status)
+    const path = String(file?.path || '')
+    const kind = String(file?.kind || '')
+    const chars = Number(file?.chars) || 0
+    return '<div class="project-policy-file"><span class="tag gray">' + esc(projectPolicyFileKind(kind)) + '</span>' +
+      '<code class="grow" title="' + esc(path) + '">' + esc(path) + '</code>' +
+      '<span class="tag ' + statusInfo.tone + '">' + esc(statusInfo.text) + '</span>' +
+      '<small>' + chars + ' 字符</small></div>'
+  }).join('')
+  const filesSection = '<section class="project-policy-section"><h4>读取文件与来源</h4>' +
+    (files.length ? '<div class="project-policy-files">' + fileRows + '</div>' : '<p class="hint">未发现可读取的项目规则文件。</p>') + '</section>'
+  const budget = policy.budget && typeof policy.budget === 'object' ? policy.budget : {}
+  const used = Math.max(0, Number(budget.used) || 0)
+  const max = Math.max(0, Number(budget.max) || 0)
+  const budgetSection = '<section class="project-policy-section"><h4>规则预算</h4>' +
+    (max > 0
+      ? '<div class="project-policy-budget"><progress class="project-policy-budget-bar" max="' + max + '" value="' + Math.min(used, max) + '" aria-label="项目规则预算"></progress>' +
+        '<span>' + used + ' / ' + max + ' 字符</span></div>' +
+        (used > max ? '<p class="hint">规则内容超出预算，超出部分不会被发送；可减少规则文件或提高预算上限。</p>' : '')
+      : '<p class="hint">未提供预算信息。</p>') + '</section>'
+  const diagnostics = Array.isArray(policy.diagnostics) ? policy.diagnostics : []
+  const diagSection = '<section class="project-policy-section"><h4>诊断</h4>' +
+    (diagnostics.length
+      ? '<ul class="project-policy-diagnostics">' + diagnostics.map((item) => {
+          const message = typeof item === 'string' ? item : String(item?.message || '')
+          const path = typeof item === 'object' && item?.path ? String(item.path) : ''
+          return '<li>' + (path ? '<code>' + esc(path) + '</code> ' : '') + esc(message) + '</li>'
+        }).join('') + '</ul>'
+      : '<p class="hint">无诊断。</p>') + '</section>'
+  return '<div class="project-policy">' + head + errorBanner +
+    configTable + filesSection + budgetSection + diagSection + memoryMount + projectPolicyScopeHtml() + '</div>'
+}
+async function loadProjectPolicy({ force = false } = {}) {
+  const owner = projectPolicyOwner()
+  const request = projectPolicyRequest(owner)
+  const key = owner.key
+  if (!request) {
+    projectPolicyState = { key, data: null, loading: false, error: '', seq: projectPolicyState.seq + 1, busy: false }
+    if (isProjectPolicyPage()) renderSettingsPanel()
+    return
+  }
+  if (!force && projectPolicyState.key === key && (projectPolicyState.loading || projectPolicyState.data)) return
+  const seq = projectPolicyState.seq + 1
+  const sameKey = projectPolicyState.key === key
+  projectPolicyState = { key, data: sameKey ? projectPolicyState.data : null, loading: true, error: '', seq, busy: false }
+  if (isProjectPolicyPage()) renderSettingsPanel()
+  try {
+    const result = await api('project_policy_get', request.params, request.sessionId)
+    if (seq !== projectPolicyState.seq) return
+    projectPolicyState = { key, data: result || null, loading: false, error: '', seq, busy: false }
+    publishProjectPolicy(result, owner)
+    if (isProjectPolicyPage() && projectPolicyOwner().key === key) renderSettingsPanel()
+  } catch (error) {
+    if (seq !== projectPolicyState.seq) return
+    const message = error?.message || String(error)
+    projectPolicyState = { key, data: projectPolicyState.key === key ? projectPolicyState.data || null : null, loading: false, error: message, seq, busy: false }
+    if (isProjectPolicyPage() && projectPolicyOwner().key === key) renderSettingsPanel()
+  }
+}
+async function toggleProjectPolicy() {
+  const owner = projectPolicyOwner()
+  const request = projectPolicyRequest(owner)
+  const policy = projectPolicyState.data
+  if (!request || !policy || policy.supported === false || projectPolicyState.busy || projectPolicyState.loading) return
+  const enabling = policy.enabled !== true
+  const message = enabling
+    ? '启用项目规则？\n\n启用后，Wyrm 仅读取当前项目根下的规则文件与白名单配置，并将其作为项目指令随下一轮模型请求发送。规则不会提升系统或工具权限；仅对当前环境与项目根生效；修改在下一轮生效；停用后下一轮不再发送。\n\n确认启用？'
+    : '停用项目规则？\n\n停用后下一轮不再发送该项目规则；既有历史不会被修改。确认停用？'
+  if (!confirm(message)) return
+  const key = owner.key
+  const seq = projectPolicyState.seq + 1
+  projectPolicyState = { ...projectPolicyState, loading: false, error: '', seq, busy: true }
+  projectPolicyFocus = 'toggle'
+  if (isProjectPolicyPage()) renderSettingsPanel()
+  try {
+    const result = await api('project_policy_set', { ...request.params, root: policy.root || '', enabled: enabling }, request.sessionId)
+    if (seq !== projectPolicyState.seq || !isProjectPolicyPage() || projectPolicyOwner().key !== key) return
+    if (result && typeof result === 'object' && (Object.hasOwn(result, 'enabled') || Object.hasOwn(result, 'supported'))) {
+      projectPolicyState = { key, data: result, loading: false, error: '', seq, busy: false }
+      publishProjectPolicy(result, owner)
+      if (isProjectPolicyPage()) renderSettingsPanel()
+    } else {
+      projectPolicyState = { ...projectPolicyState, busy: false }
+      await loadProjectPolicy({ force: true })
+    }
+    toast(enabling ? '已启用项目规则' : '已停用项目规则')
+  } catch (error) {
+    if (seq !== projectPolicyState.seq || !isProjectPolicyPage() || projectPolicyOwner().key !== key) return
+    projectPolicyState = { ...projectPolicyState, busy: false, error: error?.message || String(error) }
+    if (isProjectPolicyPage()) renderSettingsPanel()
+    toast('项目规则操作失败：' + (error?.message || String(error)))
+  }
+}
+
 function settingsCategoryContent() {
   const cfg = data.config, st = data.settings || {}
   if (settingsCategory === 'general') return '<h3>常规</h3>' +
@@ -178,13 +758,15 @@ function settingsCategoryContent() {
     '<p class="hint">保存后应用于本机。</p>'
   if (settingsCategory === 'appearance') {
     const a = JSON.parse(localStorage.wyrmAppearance || '{}')
+    const d = appearanceDefaults()
     return '<h3>外观</h3>' +
       settingsRow('主题', settingsSelect('theme', a.theme || 'system', [['system', '跟随系统'], ['light', '浅色'], ['dark', '深色']])) +
-      settingsRow('强调色', '<input type="color" name="accent" value="' + (a.accent || '#6951df') + '">') +
-      settingsRow('界面缩放', '<input type="range" name="scale" min="0.85" max="1.2" step="0.05" value="' + (a.scale || 1) + '">') +
-      settingsRow('对话内容宽度', '<input type="range" name="contentWidth" min="640" max="1100" step="20" value="' + parseInt(a.contentWidth || 860) + '">') +
-      settingsRow('代码字号', settingsSelect('codeSize', a.codeSize || '12px', [['11px', '小'], ['12px', '标准'], ['13px', '大'], ['14px', '更大']])) +
-      settingsRow('动画效果', '<input type="checkbox" name="animations" ' + (a.animations !== false ? 'checked' : '') + '>')
+      settingsRow('强调色', '<input type="color" name="accent" value="' + (a.accent || d.accent) + '">') +
+      settingsRow('界面缩放', '<input type="range" name="scale" min="0.85" max="1.2" step="0.05" value="' + (a.scale || d.scale) + '">') +
+      settingsRow('对话内容宽度', '<input type="range" name="contentWidth" min="640" max="1100" step="20" value="' + (Number.parseInt(a.contentWidth, 10) || d.contentWidth) + '">') +
+      settingsRow('代码字号', settingsSelect('codeSize', a.codeSize || d.codeSize, [['11px', '更小'], ['12px', '小'], ['13px', '标准'], ['14px', '大']])) +
+      settingsRow('动画效果', '<input type="checkbox" name="animations" ' + (a.animations !== false ? 'checked' : '') + '>') +
+      '<p class="hint">主题、强调色、缩放和代码字号在点击“保存本页”后立即应用；未保存前仅保留草稿。</p>'
   }
   if (settingsCategory === 'models') {
     if (settingsEditingProvider) return providerEditForm(settingsEditingProvider)
@@ -221,6 +803,7 @@ function settingsCategoryContent() {
     settingsRow('禁止列表', '<input name="deny" value="' + esc((cfg.deny || []).join(', ')) + '" placeholder="工具名，逗号分隔">') +
     '</div><p class="hint">完全访问使用本机账户权限，可访问工作区外的文件，执行命令和联网时不再询问。审批和工具名单设置会保留，切换回其他模式后重新生效。</p>'
   if (settingsCategory === 'search') return searchSettingsHtml()
+  if (settingsCategory === 'project') return projectRulesHtml()
   if (settingsCategory === 'environments') return environmentsSettingsHtml()
   if (settingsCategory === 'workspace') return '<h3>工作区与 Git</h3>' +
     settingsRow('默认使用 Worktree', '<input type="checkbox" name="defaultWorktree" ' + (st.defaultWorktree ? 'checked' : '') + '>') +
@@ -249,7 +832,8 @@ function settingsCategoryContent() {
       '<h3>已归档</h3>' + (archived.map((s) => '<div class="provider-row"><div class="grow">' + esc(s.title) + '</div>' + btn('restoresession', '恢复', 'outline tiny', s.id) + '</div>').join('') || '<p class="hint">无</p>') +
       '<h3>回收站</h3>' + (trashed.map((s) => '<div class="provider-row"><div class="grow">' + esc(s.title) + '</div>' +
         btn('restoretrash', '恢复', 'outline tiny', s.id) + '</div>').join('') || '<p class="hint">无</p>') +
-      (trashed.length ? btn('emptytrash', '清空回收站', 'outline tiny danger') : '') +
+      (trashed.length ? '<div class="settings-danger-zone"><span class="hint">清空回收站会永久删除其中的会话及独占附件，无法撤销。</span>' +
+        btn('emptytrash', icon('trash-2') + '清空回收站', 'outline tiny danger') + '</div>' : '') +
       '<h3>导出</h3>' + btn('backupconfig', '导出会话与设置（workspace.json）', 'outline') +
       '<p class="hint">仅导出 workspace.json（会话文本、工具输出与设置）；不含模型密钥、技能、工作流模板与底层会话文件，不是完整数据目录备份。</p>'
   }
@@ -270,9 +854,7 @@ function agentPresetsHtml(st) {
     <div class="agent-preset-ops">
       ${p.enabled ? btn('agentpresetuse', icon('play') + '使用', 'outline tiny', p.id) : ''}
       ${ib('agentpresetedit', 'pencil', '编辑预设', p.id, 'tiny')}
-      ${ib('agentpresetduplicate', 'copy', '复制预设', p.id, 'tiny')}
-      ${ib('agentpresetdelete', 'trash-2', '删除预设', p.id, 'tiny')}
-      ${btn('agentpresettoggle', p.enabled ? '停用' : '启用', 'outline tiny', p.id)}
+      ${managementMoreButton('agentpreset', p.id, '更多预设操作')}
     </div>
   </div>`).join('')
   return `<details class="provider-block agent-defaults"><summary><span class="grow"><b>默认行为</b><small>沿用现有设置</small></span></summary>
@@ -282,8 +864,8 @@ function agentPresetsHtml(st) {
       ${settingsRow('工作流重试', '<input type="number" name="retry" min="0" max="5" value="' + (st.retry ?? 2) + '">')}
     </details>
     <div class="agent-preset-head"><h3>预设库 <span class="tag gray">${presets.length}</span></h3><div class="row">
-      ${btn('agentpresetrestore', icon('history') + '恢复内置', 'outline tiny')}
-      ${btn('agentpresetnew', icon('plus') + '添加预设', 'primary tiny')}
+      ${btn('agentpresetrestore', icon('history') + '恢复内置', 'outline tiny', '', '覆盖已修改的内置预设，保留自定义预设')}
+      ${btn('agentpresetnew', icon('plus') + '添加预设', 'outline tiny settings-accent-action')}
     </div></div>
     <div class="agent-preset-list">${rows || '<div class="empty-state"><p>还没有 Agent 预设</p><small>添加预设，或恢复内置模板。</small></div>'}</div>`
 }
@@ -300,32 +882,88 @@ function mediaPresetsHtml() {
       const missing = [!p.baseUrl && '服务地址', !effectiveModel && '模型', !p.credentialRef && '凭据'].filter(Boolean)
       return '<div class="provider-row"><div class="grow"><b>' + esc(p.id) + '</b> <small>' + esc(p.kind) + ' · ' + (missing.length ? '待完善' : '已配置') + '</small>' +
         '<small>' + esc([p.provider, p.model].filter(Boolean).join(' · ') || '未指定供应商') + '</small></div>' +
-        btn('presettest', '测试', 'outline tiny', p.id) + btn('presetedit', '编辑', 'outline tiny', p.id) + btn('presetdelete', '删除', 'outline tiny danger', p.id) + '</div>'
+        btn('presettest', '测试', 'outline tiny', p.id) + btn('presetedit', '编辑', 'outline tiny', p.id) + managementMoreButton('preset', p.id, '更多预设操作') + '</div>'
     }).join('') : '<div class="empty-state"><p>尚未配置媒体服务</p></div>')
+}
+function captureMediaPresetDraft() {
+  if (!mediaPresetDraft) return
+  const form = modal.querySelector('.settings-shell')
+  if (!form) return
+  const fields = {}
+  for (const el of form.querySelectorAll('[name]')) {
+    if (!el.name) continue
+    fields[el.name] = el.type === 'checkbox' ? el.checked : el.value
+  }
+  mediaPresetDraft.__fields = fields
 }
 function mediaPresetForm() {
   const p = mediaPresetDraft
   const json = (value) => JSON.stringify(value || {}, null, 2)
+  const fv = (name, fallback) => p.__fields && Object.hasOwn(p.__fields, name) ? p.__fields[name] : fallback
   return '<div class="row"><h3 class="grow">' + (p.__new ? '添加媒体预设' : '编辑媒体预设') + '</h3>' + btn('presetcancel', '返回', 'outline tiny') + '</div>' +
-    '<div class="grid2"><label>预设 ID<input name="presetId" value="' + esc(p.id || '') + '"' + (p.__new ? '' : ' readonly') + ' placeholder="例如 openai-image"></label>' +
-    '<label>类型' + settingsSelect('presetKind', p.kind || 'image', [['image', '图片'], ['video', '视频'], ['tts', '语音合成'], ['asr', '语音识别']]) + '</label></div>' +
-    '<div class="grid2"><label>Provider<input name="presetProvider" value="' + esc(p.provider || '') + '" placeholder="openai / custom"></label>' +
-    '<label>协议' + settingsSelect('presetProtocol', p.protocol || 'openai', [['openai', 'OpenAI 兼容'], ['http-json', 'HTTP JSON']]) + '</label></div>' +
-    '<label>Base URL</label><input name="presetBaseUrl" value="' + esc(p.baseUrl || '') + '" placeholder="https://api.example.com/v1">' +
-    '<div class="grid2"><label>模型<input name="presetModel" value="' + esc(p.model || '') + '" placeholder="留空使用用途默认模型"></label>' +
-    '<label>凭据引用<input name="presetCredentialRef" value="' + esc(p.credentialRef || '') + '" placeholder="provider:wyrm 或 env:MEDIA_API_KEY"></label></div>' +
+    '<div class="grid2"><label>预设 ID<input name="presetId" value="' + esc(fv('presetId', p.id || '')) + '"' + (p.__new ? '' : ' readonly') + ' placeholder="例如 openai-image"></label>' +
+    '<label>类型' + settingsSelect('presetKind', fv('presetKind', p.kind || 'image'), [['image', '图片'], ['video', '视频'], ['tts', '语音合成'], ['asr', '语音识别']]) + '</label></div>' +
+    '<div class="grid2"><label>Provider<input name="presetProvider" value="' + esc(fv('presetProvider', p.provider || '')) + '" placeholder="openai / custom"></label>' +
+    '<label>协议' + settingsSelect('presetProtocol', fv('presetProtocol', p.protocol || 'openai'), [['openai', 'OpenAI 兼容'], ['http-json', 'HTTP JSON']]) + '</label></div>' +
+    '<label>Base URL</label><input name="presetBaseUrl" value="' + esc(fv('presetBaseUrl', p.baseUrl || '')) + '" placeholder="https://api.example.com/v1">' +
+    '<div class="grid2"><label>模型<input name="presetModel" value="' + esc(fv('presetModel', p.model || '')) + '" placeholder="留空使用用途默认模型"></label>' +
+    '<label>凭据引用<input name="presetCredentialRef" value="' + esc(fv('presetCredentialRef', p.credentialRef || '')) + '" placeholder="provider:wyrm 或 env:MEDIA_API_KEY"></label></div>' +
     '<details class="advanced-settings"><summary>高级设置</summary>' +
-    '<label>默认参数（JSON）</label><textarea name="presetDefaults" rows="3">' + esc(json(p.defaults)) + '</textarea>' +
-    '<label>参数 Schema（JSON，可含 required/properties/default）</label><textarea name="presetParamSchema" rows="4">' + esc(json(p.paramSchema)) + '</textarea>' +
-    '<label>路径（JSON）</label><textarea name="presetPaths" rows="3" placeholder="{&quot;generate&quot;:&quot;/v1/images/generations&quot;}">' + esc(json(p.paths)) + '</textarea>' +
-    '<div class="grid2"><label>超时（ms）<input type="number" name="presetTimeout" min="1" max="600000" value="' + esc(p.timeoutMs || 30000) + '"></label>' +
-    '<label>费用上限<input type="number" name="presetCostLimit" min="0" step="0.01" value="' + esc(p.costLimit ?? '') + '" placeholder="未知"></label></div>' +
+    '<label>默认参数（JSON）</label><textarea name="presetDefaults" rows="3">' + esc(fv('presetDefaults', json(p.defaults))) + '</textarea>' +
+    '<label>参数 Schema（JSON，可含 required/properties/default）</label><textarea name="presetParamSchema" rows="4">' + esc(fv('presetParamSchema', json(p.paramSchema))) + '</textarea>' +
+    '<label>路径（JSON）</label><textarea name="presetPaths" rows="3" placeholder="{&quot;generate&quot;:&quot;/v1/images/generations&quot;}">' + esc(fv('presetPaths', json(p.paths))) + '</textarea>' +
+    '<div class="grid2"><label>超时（ms）<input type="number" name="presetTimeout" min="1" max="600000" value="' + esc(fv('presetTimeout', p.timeoutMs || 30000)) + '"></label>' +
+    '<label>费用上限<input type="number" name="presetCostLimit" min="0" step="0.01" value="' + esc(fv('presetCostLimit', p.costLimit ?? '')) + '" placeholder="未知"></label></div>' +
     '<p class="hint">正式模式缺少配置时会明确失败，不会自动模拟。仅开发调试可使用 WYRM_MEDIA_MOCK=1，或在单次节点 config 中显式设置 mode: "mock"。</p></details>' +
     '<div class="row" style="justify-content:flex-end;margin-top:14px">' + btn('presetsave', '保存预设', 'primary') + '</div>'
 }
 // ── 运行环境设置页 ────────────────────────────────────────────────────────
 // 列表 / 添加 / 编辑 / 删除（会话保留）/ 检测连接 / 重连 / 更新 Bridge / 清理缓存。
 // SSH 不存密码：认证复用系统 ~/.ssh/config 与密钥文件，界面不出现凭据明文。
+function envFieldsFromData(e) {
+  const c = e?.config || {}
+  const type = e?.type || 'ssh'
+  const fields = { envName: e?.name || '', envCwd: e?.defaultCwd || '' }
+  if (e && !e.id) fields.envType = type
+  if (type === 'ssh') {
+    fields.envHost = c.host || ''
+    fields.envPort = String(c.port || 22)
+    fields.envUser = c.user || ''
+    fields.envIdentity = c.identityFile || ''
+  } else {
+    fields.envDistro = c.distro || ''
+  }
+  return fields
+}
+function captureEnvDraft() {
+  if (!envEditing) return
+  const form = modal.querySelector('.settings-shell')
+  if (!form) return
+  const fields = {}
+  for (const name of ['envName', 'envType', 'envHost', 'envPort', 'envUser', 'envIdentity', 'envDistro', 'envCwd']) {
+    const el = form.querySelector('[name="' + name + '"]')
+    if (el) fields[name] = el.value
+  }
+  if (!Object.keys(fields).length) return
+  if (fields.envName != null) envEditing.name = fields.envName
+  if (fields.envCwd != null) envEditing.defaultCwd = fields.envCwd
+  if (fields.envType) envEditing.type = fields.envType
+  const config = envEditing.config ||= {}
+  if (fields.envHost != null) config.host = fields.envHost
+  if (fields.envPort != null) config.port = Number(fields.envPort) || fields.envPort
+  if (fields.envUser != null) config.user = fields.envUser
+  if (fields.envIdentity != null) config.identityFile = fields.envIdentity
+  if (fields.envDistro != null) config.distro = fields.envDistro
+  const key = envEditing.id || '__new__'
+  const existing = envDraftCache.get(key)
+  const baselineFields = existing?.baselineFields ?? envFieldsFromData(envEditing)
+  envDraftCache.set(key, {
+    data: structuredClone(envEditing),
+    fields,
+    baselineFields,
+    dirty: JSON.stringify(fields) !== JSON.stringify(baselineFields),
+  })
+}
 function environmentsSettingsHtml() {
   if (envEditing) return environmentEditForm()
   const envs = data.environments || []
@@ -359,6 +997,19 @@ function environmentEditForm() {
   const e = envEditing
   const type = e.type || 'ssh'
   const c = e.config || {}
+  const envKey = e.id || '__new__'
+  const cached = envDraftCache.get(envKey)
+  if (!cached) {
+    envDraftCache.set(envKey, { data: structuredClone(e), fields: null, baselineFields: envFieldsFromData(e), dirty: false })
+  } else if (isNew && e.name && (data.environments || []).some((env) => {
+    const ec = env.config || {}
+    const dc = cached.data.config || {}
+    return env.name === cached.data.name && (ec.host || '') === (dc.host || '') && (ec.distro || '') === (dc.distro || '')
+  })) {
+    // 新建环境已成功落库：清掉旧草稿，避免再次“添加”时回填上一次内容。
+    envDraftCache.delete(envKey)
+    envDraftCache.set(envKey, { data: structuredClone(e), fields: null, baselineFields: envFieldsFromData(e), dirty: false })
+  }
   const distroOptions = [['', '选择发行版'], ...(envDistros || []).map((d) => [d, d])]
   return '<div class="row"><h3 class="grow">' + (isNew ? '添加运行环境' : '编辑运行环境') + '</h3>' + btn('envcancel', '返回', 'outline tiny') + '</div>' +
     settingsRow('名称', '<input name="envName" required value="' + esc(e.name || '') + '" placeholder="例如：实验室服务器">') +
@@ -381,9 +1032,10 @@ let searchSel = { search: null, fetch: null }
 let searchKeyClear = { search: false, fetch: false }
 function searchSettingsHtml() {
   const sc = data.search || {}
-  searchSel.search = sc.search?.provider || 'deepseek'
-  searchSel.fetch = sc.fetch?.provider || 'direct'
-  searchKeyClear = { search: false, fetch: false }
+  const draft = settingsDraft.search
+  searchSel.search = draft?.searchProvider || sc.search?.provider || 'deepseek'
+  searchSel.fetch = draft?.fetchProvider || sc.fetch?.provider || 'direct'
+  searchKeyClear = { ...searchClearDraft }
   return '<h3>联网搜索</h3><p class="hint">为对话和深度研究配置联网搜索与网页内容获取服务。</p>' +
     searchModuleHtml('search') + searchModuleHtml('fetch') +
     '<div class="row" style="justify-content:flex-end;margin-top:14px">' + btn('savesearch', '保存设置', 'primary') + '</div>'
@@ -436,6 +1088,47 @@ function searchFieldsHtml(kind) {
   }
   return rows.join('')
 }
+function captureSearchFields(kind, provider) {
+  if (!provider) return
+  const box = modal.querySelector('#' + kind + 'Fields')
+  if (!box) return
+  const values = {}
+  for (const el of box.querySelectorAll('[name]')) {
+    if (!el.name) continue
+    values[el.name] = el.type === 'checkbox' ? el.checked : el.value
+  }
+  searchProviderDrafts[kind][provider] = values
+}
+function applySearchFields(kind, values) {
+  const box = modal.querySelector('#' + kind + 'Fields')
+  if (!box || !values) return
+  for (const el of box.querySelectorAll('[name]')) {
+    if (!(el.name in values)) continue
+    if (el.type === 'checkbox') el.checked = !!values[el.name]
+    else el.value = values[el.name]
+  }
+}
+function restoreSearchDraft() {
+  const draft = settingsDraft.search
+  const form = modal.querySelector('.settings-shell')
+  if (!form) return
+  if (draft) {
+    for (const el of form.querySelectorAll('[name]')) {
+      if (!(el.name in draft)) continue
+      if (el.type === 'checkbox') el.checked = !!draft[el.name]
+      else el.value = draft[el.name]
+    }
+  }
+  const sp = form.querySelector('[name="searchProvider"]')?.value
+  const fp = form.querySelector('[name="fetchProvider"]')?.value
+  if (sp) searchSel.search = sp
+  if (fp) searchSel.fetch = fp
+  for (const kind of ['search', 'fetch']) {
+    const prov = searchSel[kind]
+    const saved = searchProviderDrafts[kind]?.[prov]
+    if (saved) applySearchFields(kind, saved)
+  }
+}
 function searchFormDraft() {
   const form = Object.fromEntries(new FormData(modal.querySelector('form')))
   const build = (kind) => {
@@ -475,7 +1168,7 @@ function providerModelList() {
     return '<div class="model-picker-row"><span class="grow"><b>' + esc(m.id) + '</b>' + (m.name && m.name !== m.id ? '<small>' + esc(m.name) + '</small>' : '') +
       (identified ? '<span class="tag ok-tag">✓ 已识别</span>' : '<span class="tag">未确认</span>') +
       '<small>' + esc([srcs.join('/') || (identified ? '自动' : ''), m.contextWindow ? Math.round(m.contextWindow / 1000) + 'K ctx' : '', m.maxTokens ? Math.round(m.maxTokens / 1000) + 'K out' : '', manual ? '含手动覆盖' : ''].filter(Boolean).join(' · ')) + '</small></span>' +
-      btn('editmodel', '详情', 'outline tiny', m.id) + btn('removemodel', '移除', 'outline tiny danger', m.id) + '</div>'
+      btn('editmodel', '详情', 'outline tiny', m.id) + managementMoreButton('model', m.id, '更多模型操作') + '</div>'
   }).join('')
   return rows || '<p class="hint">没有匹配的模型</p>'
 }
@@ -600,14 +1293,120 @@ function providerModelEditor() {
     '<details class="advanced-settings"><summary>高级设置</summary><label>采样参数（JSON，仅 OpenAI 兼容接口）</label><textarea name="modelSampling" rows="3" placeholder="{}">' + (m.hasSamplingParams ? '' : '') + '</textarea>' + (m.hasSamplingParams ? '<p class="hint">已配置采样参数；留空保留，输入 {} 可清除。</p>' : '') + '</details>' +
     '<div class="row"><button class="primary" data-a="savemodel">保存模型详情</button>' + btn('cancelmodel', '取消', 'outline tiny') + '</div></div>'
 }
+function providerDraftKey() {
+  return settingsEditingProvider === '__new__' ? '__new__' : (settingsEditingProvider || '')
+}
+function captureProviderDraft() {
+  const key = providerDraftKey()
+  if (!key) return
+  const form = modal.querySelector('.settings-shell')
+  if (!form) return
+  const fields = {}
+  for (const name of ['providerName', 'providerApi', 'providerUrl', 'providerKey', 'providerId', 'providerHeaders']) {
+    const el = form.querySelector('[name="' + name + '"]')
+    if (el) fields[name] = el.value
+  }
+  const editor = modal.querySelector('#providerModelEditor')
+  const editorFields = {}
+  if (editor) {
+    for (const el of editor.querySelectorAll('input[name],select[name],textarea[name]')) {
+      if (!el.name) continue
+      editorFields[el.name] = el.type === 'checkbox' ? el.checked : el.value
+    }
+  }
+  const entry = providerDraftCache.get(key) || {}
+  const baselineComparable = entry.baselineComparable || JSON.stringify({ fields, models: providerDraftModels, editorFields: null })
+  const currentComparable = JSON.stringify({
+    fields,
+    models: providerDraftModels,
+    editorFields: providerModelEditorDirty ? editorFields : null,
+  })
+  providerDraftCache.set(key, {
+    ...entry,
+    fields,
+    models: structuredClone(providerDraftModels),
+    query: providerModelQuery,
+    editingModel: providerEditingModel,
+    editorFields,
+    editorDirty: providerModelEditorDirty,
+    editorBaseline: providerModelEditorBaseline ? structuredClone(providerModelEditorBaseline) : null,
+    clearKey: providerClearKey,
+    draftId: providerDraftId,
+    serverSnapshot: entry.serverSnapshot || '',
+    baselineComparable,
+    dirty: currentComparable !== baselineComparable,
+  })
+}
+function restoreProviderFormDraft() {
+  const key = providerDraftKey()
+  const entry = key ? providerDraftCache.get(key) : null
+  const form = modal.querySelector('.settings-shell')
+  if (!entry?.fields || !form) return
+  for (const [name, value] of Object.entries(entry.fields)) {
+    const el = form.querySelector('[name="' + name + '"]')
+    if (el) el.value = value
+  }
+}
+function restoreProviderEditorDraft() {
+  if (!providerEditingModel) return
+  const key = providerDraftKey()
+  const entry = key ? providerDraftCache.get(key) : null
+  const editor = modal.querySelector('#providerModelEditor')
+  if (!entry?.editorFields || !editor) return
+  for (const [name, value] of Object.entries(entry.editorFields)) {
+    const el = editor.querySelector('[name="' + name + '"]')
+    if (!el) continue
+    if (el.type === 'checkbox') el.checked = !!value
+    else el.value = value
+  }
+}
 function providerEditForm(id) {
   const isNew = !id || id === '__new__'
+  const key = isNew ? '__new__' : id
   const p = (data.providers || []).find((x) => x.id === id) || { id: isNew ? '' : id, name: '', baseUrl: '', api: 'openai-completions', models: [] }
   if (isNew && !providerDraftId) providerDraftId = 'wyrm-' + Date.now().toString(36)
-  providerDraftModels = (p.models || []).map((m) => ({ ...m }))
-  providerModelQuery = ''
-  providerEditingModel = null
-  providerClearKey = false
+  const cached = providerDraftCache.get(key)
+  if (providerDraftContextKey !== key || !cached) {
+    if (cached) {
+      providerDraftModels = structuredClone(cached.models || [])
+      providerModelQuery = cached.query || ''
+      providerEditingModel = cached.editingModel || null
+      providerModelEditorDirty = !!cached.editorDirty
+      providerModelEditorBaseline = cached.editorBaseline ? structuredClone(cached.editorBaseline) : null
+      providerClearKey = !!cached.clearKey
+      if (cached.draftId) providerDraftId = cached.draftId
+    } else {
+      providerDraftModels = (p.models || []).map((m) => ({ ...m }))
+      providerModelQuery = ''
+      providerEditingModel = null
+      providerModelEditorDirty = false
+      providerModelEditorBaseline = null
+      providerClearKey = false
+      const fields = {
+        providerName: p.name || '',
+        providerApi: p.api || 'openai-completions',
+        providerUrl: p.baseUrl || '',
+        providerKey: '',
+        providerId: isNew ? providerDraftId : (p.id || ''),
+        providerHeaders: '',
+      }
+      providerDraftCache.set(key, {
+        fields,
+        models: structuredClone(providerDraftModels),
+        query: '',
+        editingModel: null,
+        editorFields: null,
+        editorDirty: false,
+        editorBaseline: null,
+        clearKey: false,
+        draftId: providerDraftId,
+        serverSnapshot: JSON.stringify(p),
+        baselineComparable: JSON.stringify({ fields, models: providerDraftModels, editorFields: null }),
+        dirty: false,
+      })
+    }
+    providerDraftContextKey = key
+  }
   const protocols = data.providerProtocols || [{ id: 'openai-completions', name: 'OpenAI · Chat Completions' }]
   return '<div class="row"><h3 class="grow">' + (isNew ? '添加供应商' : '编辑供应商') + '</h3>' + btn('settingsback', '返回', 'outline tiny') + '</div>' +
     '<div class="grid2"><label>显示名称<input name="providerName" value="' + esc(p.name) + '"></label>' +
@@ -671,6 +1470,100 @@ document.addEventListener('change', (event) => {
   modelDefaultQueue.set(purpose, current)
   current.finally(() => { if (modelDefaultQueue.get(purpose) === current) modelDefaultQueue.delete(purpose) })
 }, true)
+const autosaveQueues = new WeakMap()
+document.addEventListener('change', (event) => {
+  const sel = event.target.closest('select[data-autosave]')
+  if (!sel || !modal.open || settingsCategory !== 'models') return
+  const next = sel.value
+  const run = async () => {
+    const rollback = sel.dataset.prev ?? ''
+    try {
+      const saved = await api('settings_update', { [sel.name]: next })
+      sel.dataset.prev = next
+      if (saved && typeof saved === 'object') data.settings = { ...(data.settings || {}), ...saved }
+      if (modal.querySelector('select[name="' + CSS.escape(sel.name) + '"]') === sel) {
+        settingsInitial = JSON.stringify(settingsFields())
+        delete settingsDraft.models
+        updateSettingsSaveHint()
+      }
+    } catch (error) {
+      if (sel.value === next) {
+        sel.value = rollback
+        if (modal.querySelector('select[name="' + CSS.escape(sel.name) + '"]') === sel) captureSettingsForm()
+      }
+      toast('自动保存失败：' + error.message)
+    }
+  }
+  const previous = autosaveQueues.get(sel) || Promise.resolve()
+  const current = previous.catch(() => {}).then(run)
+  autosaveQueues.set(sel, current)
+  current.finally(() => { if (autosaveQueues.get(sel) === current) autosaveQueues.delete(sel) })
+}, true)
+document.addEventListener('input', (event) => {
+  if (!modal.open || !modal.classList.contains('settings-modal')) return
+  if (!event.target.closest('.settings-shell')) return
+  captureSettingsForm()
+}, true)
+document.addEventListener('change', (event) => {
+  if (!modal.open || !modal.classList.contains('settings-modal')) return
+  if (!event.target.closest('.settings-shell')) return
+  const searchProvider = event.target.closest('select[name="searchProvider"],select[name="fetchProvider"]')
+  if (searchProvider) {
+    const kind = searchProvider.name === 'searchProvider' ? 'search' : 'fetch'
+    captureSearchFields(kind, searchSel[kind])
+    return
+  }
+  captureSettingsForm()
+}, true)
+document.addEventListener('click', (event) => {
+  if (!modal.open || !modal.classList.contains('settings-modal')) return
+  const button = event.target.closest('[data-a]')
+  if (!button) return
+  const action = button.dataset.a
+  if (action === 'savesettings' || action === 'savesearch') {
+    captureSettingsForm()
+  } else if (action === 'settingsnav') {
+    captureSettingsForm()
+    if (settingsEditingProvider) resumeProviderKey = providerDraftKey()
+    if (envEditing) resumeEnvKey = envEditing.id || '__new__'
+  } else if (action === 'agentpresetrestore') {
+    const modified = (data.settings?.agentPresets || []).filter((p) => p.builtin && (Number(p.version) > 1 || Number(p.updatedAt) > 0))
+    if (modified.length) {
+      const names = modified.map((p) => p.name || p.id).join('、')
+      if (!confirm('恢复内置预设将覆盖以下已修改的内置预设：' + names + '。自定义预设不会被删除，是否继续？')) {
+        event.preventDefault()
+        event.stopImmediatePropagation()
+      }
+    }
+  } else if (action === 'settingsback') {
+    resumeProviderKey = ''
+    if (settingsEditingProvider) {
+      const key = providerDraftKey()
+      providerDraftCache.delete(key)
+      if (providerDraftContextKey === key) providerDraftContextKey = ''
+    }
+  } else if (action === 'envcancel') {
+    resumeEnvKey = ''
+    if (envEditing) envDraftCache.delete(envEditing.id || '__new__')
+  } else if (action === 'closesettings') {
+    resumeProviderKey = ''
+    resumeEnvKey = ''
+  } else if (action === 'deleteprovider') {
+    if (button.dataset.v) providerDraftCache.delete(button.dataset.v)
+  } else if (action === 'clearsearchkey') {
+    if (button.dataset.v) searchClearDraft[button.dataset.v] = true
+  } else if (action === 'saveprovider') {
+    captureSettingsForm()
+    resumeProviderKey = ''
+    pendingProviderSaveKey = providerDraftKey()
+  } else if (action === 'envsave') {
+    captureSettingsForm()
+    resumeEnvKey = ''
+    pendingEnvSaveKey = envEditing?.id || '__new__'
+  } else if (action === 'presetsave') {
+    captureSettingsForm()
+  }
+}, true)
 document.addEventListener('click', async (event) => {
   const button = event.target.closest('[data-a^="preset"]')
   if (!button || !modal.open || settingsCategory !== 'media') return
@@ -715,5 +1608,109 @@ document.addEventListener('click', async (event) => {
     renderSettingsPanel()
   } catch (error) { toast(error.message || String(error)) }
 }, true)
+document.addEventListener('click', async (event) => {
+  const button = event.target.closest('[data-a="projectpolicyrefresh"],[data-a="projectpolicytoggle"]')
+  if (!button || !modal.open || settingsCategory !== 'project') return
+  event.preventDefault()
+  event.stopImmediatePropagation()
+  if (button.dataset.a === 'projectpolicyrefresh') {
+    if (projectPolicyState.loading || projectPolicyState.busy) return
+    projectPolicyFocus = 'refresh'
+    await loadProjectPolicy({ force: true })
+  } else {
+    await toggleProjectPolicy()
+  }
+}, true)
+function clearSearchDraftState() {
+  delete settingsDraft.search
+  searchProviderDrafts.search = {}
+  searchProviderDrafts.fetch = {}
+  searchClearDraft = { search: false, fetch: false }
+  searchKeyClear = { search: false, fetch: false }
+}
+function snapshotSettings() {
+  const page = settingsRenderedCategory || settingsCategory
+  const fields = settingsFields()
+  if (page === 'search') fields.__searchClear = { ...searchClearDraft }
+  return { page, fields }
+}
+function isSettingsPage(page) {
+  return !!(modal.open && modal.classList.contains('settings-modal') && settingsCategory === page && settingsRenderedCategory === page)
+}
+function saveFieldsWithoutMeta(fields) {
+  const { __searchClear, ...rest } = fields || {}
+  return rest
+}
+function finishSettingsSave(savedPage, savedFields) {
+  const savedClear = savedFields && Object.hasOwn(savedFields, '__searchClear')
+    ? JSON.stringify(savedFields.__searchClear)
+    : null
+  const savedSnapshot = JSON.stringify(saveFieldsWithoutMeta(savedFields))
+  const clearChanged = savedPage === 'search' && savedClear !== null && JSON.stringify(searchClearDraft) !== savedClear
+  const shell = modal.querySelector('.settings-shell')
+  const onSavedPage = settingsRenderedCategory === savedPage && !!shell
+  if (onSavedPage) {
+    const current = settingsFields(shell)
+    if (JSON.stringify(current) !== savedSnapshot || clearChanged) {
+      // 保存期间同一页又有新编辑：保留草稿，不让保存响应触发重绘覆盖。
+      settingsDraft[savedPage] = current
+      if (savedPage === 'search') {
+        captureSearchFields('search', searchSel.search)
+        captureSearchFields('fetch', searchSel.fetch)
+      }
+      settingsSaveState = { page: savedPage, state: 'saved', message: '' }
+      updateSettingsSaveHint()
+      return false
+    }
+    if (savedPage === 'search') clearSearchDraftState()
+    else delete settingsDraft[savedPage]
+    settingsSaveState = { page: savedPage, state: 'saved', message: '' }
+    updateSettingsSaveHint()
+    return true
+  }
+  // 已切页/关闭：只清除与提交快照相同的目标页草稿。保存期间目标页若有更新
+  // （包括编辑后切走，或 A→B→A 后重新编辑），草稿与快照不同，必须保留。
+  const draft = settingsDraft[savedPage]
+  const draftSame = !draft || JSON.stringify(draft) === savedSnapshot
+  if (draftSame && !clearChanged) {
+    if (savedPage === 'search') clearSearchDraftState()
+    else delete settingsDraft[savedPage]
+  } else if (savedPage === 'search' && clearChanged && !draft) {
+    settingsDraft.search = saveFieldsWithoutMeta(savedFields)
+  }
+  settingsSaveState = { page: savedPage, state: 'saved', message: '' }
+  updateSettingsSaveHint()
+  return false
+}
+function openProjectRules(context = {}) {
+  const targetId = context && context.sessionId ? String(context.sessionId) : ''
+  const currentId = typeof id !== 'undefined' && id && id !== 'draft' ? String(id) : ''
+  if (typeof draft !== 'undefined' && draft) {
+    toast('请先选择会话后再设置项目规则')
+    return
+  }
+  if (targetId && currentId && targetId !== currentId) {
+    toast('会话已切换，未打开项目规则')
+    return
+  }
+  openSettingsPanel('project')
+}
+window.SettingsUI = {
+  snapshot: snapshotSettings,
+  fields: () => settingsFields(),
+  finishSave: finishSettingsSave,
+  isPage: isSettingsPage,
+  hasDraft: hasSettingsDraft,
+  setSaveState: setSettingsSaveState,
+  clearFeedback: clearSettingsFeedback,
+  openProjectRules,
+}
+window.ProjectRulesUI = {
+  refresh: () => loadProjectPolicy({ force: true }),
+  reload: () => loadProjectPolicy({ force: true }),
+  toggle: toggleProjectPolicy,
+  state: () => projectPolicyState,
+  open: openProjectRules,
+}
 applyAppearance()
 matchMedia('(prefers-color-scheme: dark)').addEventListener('change', applyAppearance)

@@ -1,0 +1,178 @@
+/* Image Viewer — 右栏预览工作区的图片模式（统一图片查看器）
+   由 index.html 统一加载（位于 style.css / 模块 CSS 之后）；仅使用现有设计 token 与主题变量。
+   作用域：.pv-image-mode / .pv-image-content / .iv-* / .iv-inline。 */
+
+/* 预览正文在图片模式下不滚动：由查看器视口负责平移/缩放 */
+#inspector .pv-content.pv-image-content {
+  padding: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+#inspector .pv-content.pv-image-content:focus-visible { box-shadow: none; }
+
+.iv-shell { display: flex; flex-direction: column; height: 100%; min-height: 0; flex: 1; background: var(--surface); }
+.iv-viewport {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--ink) 5%, var(--bg));
+  cursor: grab;
+  touch-action: none;
+  outline: none;
+  user-select: none;
+}
+.iv-viewport:focus-visible { box-shadow: inset var(--focus-ring); }
+.iv-viewport.iv-panning { cursor: grabbing; }
+.iv-image {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform-origin: center center;
+  transform: translate(-50%, -50%);
+  max-width: none;
+  max-height: none;
+  user-select: none;
+  -webkit-user-drag: none;
+  background: var(--surface);
+  box-shadow: 0 2px 10px color-mix(in srgb, var(--ink) 18%, transparent);
+  border-radius: 2px;
+}
+.iv-state {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 16px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.iv-state > svg { width: 22px; height: 22px; color: var(--muted); }
+.iv-state b { color: var(--ink); font-size: 13px; font-weight: 600; }
+.iv-state p { margin: 0; max-width: 32em; overflow-wrap: anywhere; }
+.iv-state small { color: var(--sub); font-size: 11px; max-width: 32em; overflow-wrap: anywhere; }
+.iv-state .iv-path { font-family: ui-monospace, Consolas, monospace; }
+.iv-state .btn { margin-top: 6px; }
+.iv-state.iv-error > svg { color: var(--ins-warn, #b07a1d); }
+:root[data-theme="dark"] .iv-state.iv-error > svg { color: var(--ins-warn, #e5b566); }
+
+.iv-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px;
+  padding: 5px 8px;
+  border-top: 1px solid var(--rule);
+  background: var(--surface);
+  font-size: 12px;
+  min-width: 0;
+}
+.iv-bar .icon { width: 28px; height: 28px; min-width: 28px; min-height: 28px; padding: 0; color: var(--muted); }
+.iv-bar .icon:hover { color: var(--ink); background: var(--ui-hover-bg, var(--soft)); }
+.iv-bar .btn.tiny { min-height: 26px; padding: 2px 7px; font-size: 11.5px; gap: 4px; }
+.iv-bar .btn.tiny svg { width: 12px; height: 12px; }
+.iv-bar .btn[aria-pressed="true"] { color: var(--ui-mark, var(--accent)); border-color: var(--ui-selected-border, color-mix(in srgb, var(--accent) 55%, var(--rule))); background: var(--ui-selected-bg, color-mix(in srgb, var(--ink) 6%, transparent)); }
+.iv-bar > .grow { flex: 1 1 0; min-width: 0; }
+.iv-zoom { min-width: 42px; text-align: center; font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.iv-count { font-size: 11.5px; color: var(--muted); white-space: nowrap; padding: 0 2px; font-variant-numeric: tabular-nums; }
+
+.iv-strip {
+  flex: none;
+  display: flex;
+  gap: 6px;
+  padding: 6px 8px;
+  overflow-x: auto;
+  border-top: 1px solid var(--rule);
+  background: var(--surface);
+  scrollbar-width: thin;
+}
+.iv-thumb {
+  flex: none;
+  width: 56px;
+  height: 42px;
+  padding: 0;
+  border: 1px solid var(--rule);
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--muted);
+  font-size: 11px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.iv-thumb:hover { border-color: var(--ui-hover-border, color-mix(in srgb, var(--accent) 55%, var(--rule))); }
+.iv-thumb.active { border-color: var(--ui-selected-border, var(--accent)); box-shadow: 0 0 0 1px var(--ui-selected-border, var(--accent)); background: var(--ui-selected-bg, var(--bg)); }
+.iv-thumb img { display: block; width: 100%; height: 100%; object-fit: cover; }
+
+/* 图片模式下隐藏不适用于图片的 Preview/Code 模式切换 */
+.pv-image-mode .pv-modes { display: none; }
+.pv-image-mode .pv-title small { max-width: 46vw; }
+
+/* 侧栏：图片信息 + 同目录文件（复用既有 pv-side 样式） */
+.iv-side-meta { display: flex; flex-direction: column; gap: 3px; padding: 2px 4px 6px; font-size: 11.5px; color: var(--muted); }
+.iv-side-meta b { color: var(--ink); font-weight: 550; font-size: 12px; overflow-wrap: anywhere; }
+.iv-side-meta code { font-size: 11px; overflow-wrap: anywhere; }
+
+/* 内联图片（产物卡片/消息内统一渲染；点击在右栏打开同一查看器） */
+.iv-inline { margin: 6px 0 2px; max-width: 100%; }
+.iv-inline-open {
+  position: relative;
+  display: block;
+  max-width: 100%;
+  padding: 0;
+  border: 1px solid var(--rule);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--bg);
+  cursor: zoom-in;
+  line-height: 0;
+}
+.iv-inline-open:hover { border-color: var(--ui-hover-border, color-mix(in srgb, var(--accent) 55%, var(--rule))); }
+.iv-inline-open:focus-visible { box-shadow: var(--focus-ring); }
+.iv-inline-img { display: block; max-width: 100%; height: auto; }
+.iv-inline-badge {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--ui-tag-bg, color-mix(in srgb, var(--surface) 90%, transparent));
+  color: var(--ui-tag-fg, var(--ink));
+  font-size: 11px;
+  line-height: 1.5;
+  box-shadow: 0 1px 4px color-mix(in srgb, var(--ink) 18%, transparent);
+  opacity: 0;
+  transition: opacity var(--dur-1, 120ms) var(--ease-out, ease);
+}
+.iv-inline-badge svg { width: 12px; height: 12px; }
+.iv-inline-open:hover .iv-inline-badge,
+.iv-inline-open:focus-visible .iv-inline-badge { opacity: 1; }
+@media (hover: none) { .iv-inline-badge { opacity: 1; } }
+.iv-inline figcaption {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--muted);
+  min-width: 0;
+}
+.iv-inline figcaption .ellipsis { min-width: 0; }
+.iv-inline figcaption small { flex: none; color: var(--sub); font-size: 10.5px; }
+
+/* 窄右栏（含 120% 倍率有效宽度收紧时）：工具栏按钮保持可点，不横向溢出 */
+/* 有效宽度断点沿用 A 的 :root[data-ui-le*]（120% 倍率下按 innerWidth/scale 判定） */
+:root[data-ui-le1120] .iv-bar { padding: 4px 6px; gap: 1px; }
+:root[data-ui-le1120] .iv-bar .btn.tiny { padding-inline: 5px; }

@@ -140,6 +140,8 @@ export async function createAgentSession(options = {}) {
             agentDir,
             settingsManager,
             noExtensions: true,
+            ...(options.noContextFiles === true ? { noContextFiles: true } : {}),
+            ...(typeof options.agentsFilesOverride === "function" ? { agentsFilesOverride: options.agentsFilesOverride } : {}),
             extensionFactories: business ? await businessFactories(business, !options.readOnly) : [],
         });
         await resourceLoader.reload();
@@ -351,6 +353,9 @@ export async function createAgentSession(options = {}) {
                     : writable ? [...readTools, "write", "edit", "bash"] : readTools,
                 business: info.web ? registry(agentDir) : false,
                 sessionManager: SessionManager.inMemory(cwd),
+                // 子 Agent 继承父会话的受控上下文（项目规则经 agentsFilesOverride 快照，不读取 SDK 默认上下文文件）。
+                ...(options.noContextFiles === true ? { noContextFiles: true } : {}),
+                ...(typeof options.agentsFilesOverride === "function" ? { agentsFilesOverride: options.agentsFilesOverride } : {}),
                 // 子 Agent 继承父会话的运行环境（operations 与环境上下文），不回落本机。
                 toolsOptions: options.toolsOptions,
                 environmentContext: options.environmentContext,

@@ -6,6 +6,7 @@ import { Type } from 'typebox'
 import { createJiti } from 'jiti'
 import { check, load, save } from '@wyrm/agent-core/runtime'
 import { getMcpToolExposure, loadMcpConfig } from '../../extensions/mcp/config.js'
+import { validateDeclarativeManifest } from '../flow/plugin.mjs'
 import { registerBuiltinWeb } from './websearch.mjs'
 const jitiOptions = { moduleCache: false, fsCache: false }
 let jiti = createJiti(import.meta.url, jitiOptions)
@@ -167,6 +168,13 @@ export function registry(home) {
         if (['web-search', 'web-fetch'].includes(m.id) || ['web_search', 'web_fetch'].includes(m.key)) continue
         check(typeof m.id === 'string' && /^[\w.-]+$/.test(m.id) && m.kind, '扩展清单无效')
         check(ids.get(m.id) === 1, '扩展 ID 重复：' + m.id)
+        // 声明式指令插件：纯数据（只读校验，不加载入口/不注册节点、工具、hook）；禁用时仍列出以便管理。
+        if (m.kind === 'instructions') {
+          const v = validateDeclarativeManifest(m)
+          check(v.ok, v.diagnostics[0]?.message || '声明式插件清单无效')
+          entries.push({ id: m.id, kind: 'instructions', key: m.key || m.id, enabled: m.enabled !== false, scope: 'user' })
+          continue
+        }
         // Disabled extensions stay listed (so they can be re-enabled) but register
         // no nodes/tools/hooks.
         if (m.enabled === false) { entries.push({ id: m.id, kind: m.kind, key: m.key || m.id, enabled: false }); continue }

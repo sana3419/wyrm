@@ -3,6 +3,17 @@
 // history, completion and control keys. No DOM input row is used.
 (function () {
   const instances = new Map()
+  // 终端最近输出的尾部缓存：xterm 实例销毁后仍保留最后一屏，供检查器在终端退出/断线时展示。
+  const retained = new Map()
+  const TAIL_CAP = 64000
+  const remember = (terminalId, text, replace = false) => {
+    if (!terminalId) return
+    const prev = replace ? '' : (retained.get(terminalId) || '')
+    const next = (prev + String(text || '')).slice(-TAIL_CAP)
+    if (next) retained.set(terminalId, next)
+    else retained.delete(terminalId)
+    if (retained.size > 30) retained.delete(retained.keys().next().value)
+  }
 
   class TerminalInstance {
     constructor(terminalId, element, ownerSessionId, initialText) {
@@ -56,6 +67,7 @@
         this.fitFrame = requestAnimationFrame(() => this.fit())
       })
       this.resizeObserver.observe(element)
+      remember(terminalId, initialText, true)
       if (initialText) this.term.write(initialText)
       requestAnimationFrame(() => {
         this.fit()
@@ -68,17 +80,20 @@
     }
 
     write(data) {
+      remember(this.terminalId, data)
       this.term.write(data || '')
     }
 
     reset(text) {
       this.term.reset()
+      remember(this.terminalId, text || '', true)
       if (text) this.term.write(text)
       this.fit()
     }
 
     clear() {
       this.term.clear()
+      remember(this.terminalId, '', true)
       this.fit()
     }
 
@@ -134,6 +149,13 @@
     disposeAll() {
       for (const instance of instances.values()) instance.dispose()
       instances.clear()
+    },
+    // 最后一屏输出（xterm 销毁后仍可用）；显式关闭/清除记录时调用 forget。
+    tail(terminalId) {
+      return retained.get(terminalId) || ''
+    },
+    forget(terminalId) {
+      retained.delete(terminalId)
     },
   }
 })()

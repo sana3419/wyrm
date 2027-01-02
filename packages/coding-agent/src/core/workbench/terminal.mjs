@@ -4,10 +4,12 @@
 import { uid } from '@wyrm/agent-core/runtime'
 
 const CAP = 200000
+const lastLines = (buffer, lines) => buffer.split('\n').slice(-Math.min(Math.max(Number(lines) || 100, 1), 1000)).join('\n')
 
 export class TerminalManager {
   constructor(onState) {
     this.terminals = new Map()
+    this.ended = new Map()
     this.onState = onState
   }
   open(sessionId, cwd, onOutput, provider) {
@@ -20,29 +22,42 @@ export class TerminalManager {
     const push = (text) => {
       if (terminal.closed || !text) return
       terminal.buffer = (terminal.buffer + text).slice(-CAP)
-      onOutput?.(id, text, terminal.sequence = (terminal.sequence || 0) + 1)
+      terminal.sequence++
+      onOutput?.(id, text, terminal.sequence)
     }
-    const finish = (note) => {
+    const finish = (kind, note, code = null, reason = '') => {
       if (terminal.closed) return
       terminal.closed = true
       this.terminals.delete(id)
-      if (note) {
-        terminal.buffer = (terminal.buffer + note).slice(-CAP)
-        onOutput?.(id, note, terminal.sequence = (terminal.sequence || 0) + 1)
+      const end = { kind, exitCode: Number.isInteger(code) ? code : null, reason }
+      terminal.end = end
+      terminal.buffer = (terminal.buffer + note).slice(-CAP)
+      const sequence = ++terminal.sequence
+      // Store only bounded output and owner metadata, never a live provider or handle.
+      if (kind !== 'closed') {
+        this.ended.set(id, { sessionId, buffer: terminal.buffer.slice(-64000), sequence, end })
+        if (this.ended.size > 30) this.ended.delete(this.ended.keys().next().value)
       }
+      onOutput?.(id, note, sequence, end)
       this.onState?.(sessionId)
     }
+    terminal.finish = finish
     let handle
     try {
       handle = provider.pty.open({
         cwd, cols: terminal.cols, rows: terminal.rows, owner: sessionId,
         onData: push,
-        onExit: ({ code, lost } = {}) => finish(lost ? '\r\n[连接已断开，远端终端状态未知]\r\n' : '\r\n[终端已退出]\r\n'),
+        onExit: ({ code, lost, error } = {}) => {
+          if (lost) finish('lost', '\r\n[连接已断开，远端终端状态未知]\r\n', null, '远端终端状态未知')
+          else if (error) finish('failed', '\r\n[终端启动失败]\r\n', null, String(error.message || error))
+          else finish('exited', '\r\n[终端已退出]\r\n', code)
+        },
       })
     } catch (e) {
-      finish('\r\n[终端启动失败：' + (e.message || e) + ']\r\n')
-      return { terminalId: id, cwd, cols: terminal.cols, rows: terminal.rows, failed: true }
+      finish('failed', '\r\n[终端启动失败：' + (e.message || e) + ']\r\n', null, String(e.message || e))
+      return { terminalId: id, cwd, cols: terminal.cols, rows: terminal.rows, failed: true, sequence: terminal.sequence, end: terminal.end }
     }
+    if (terminal.closed) return { terminalId: id, cwd, sequence: terminal.sequence, end: terminal.end }
     terminal.handle = handle
     this.terminals.set(id, terminal)
     return { terminalId: id, cwd, cols: terminal.cols, rows: terminal.rows, environmentId: provider.environmentId }
@@ -88,18 +103,25 @@ export class TerminalManager {
     terminal.applied = false
     try { terminal.handle.resize(width, height); terminal.applied = true } catch {}
   }
+  async snapshot(id, sessionId, lines = 100) {
+    const terminal = this.terminals.get(id) || this.ended.get(id)
+    if (!terminal || terminal.sessionId !== sessionId) throw Error('终端不存在或不属于当前会话')
+    const cwd = terminal.end ? null : await this.currentDirectory(id, sessionId)
+    // Sample buffer and sequence together after the asynchronous cwd lookup.
+    const output = lastLines(terminal.buffer, lines)
+    return { output, currentCwd: terminal.end ? null : cwd, sequence: terminal.sequence, end: terminal.end || null }
+  }
   read(id, sessionId, lines = 100) {
     const terminal = this.get(id, sessionId)
-    return terminal.buffer.split('\n').slice(-Math.min(Math.max(Number(lines) || 100, 1), 1000)).join('\n')
+    return lastLines(terminal.buffer, lines)
   }
   close(id, sessionId) {
     const terminal = this.get(id, sessionId)
-    terminal.closed = true
+    terminal.finish('closed', '')
     try { terminal.handle.close() } catch {}
-    this.terminals.delete(id)
-    this.onState?.(sessionId)
   }
   closeSession(sessionId) {
+    for (const [id, rec] of this.ended) if (rec.sessionId === sessionId) this.ended.delete(id)
     let any = false
     for (const terminal of [...this.terminals.values()]) {
       if (terminal.sessionId !== sessionId) continue
@@ -111,6 +133,7 @@ export class TerminalManager {
     if (any) this.onState?.(sessionId)
   }
   closeAll() {
+    this.ended.clear()
     for (const sessionId of new Set([...this.terminals.values()].map((t) => t.sessionId))) this.closeSession(sessionId)
   }
 }

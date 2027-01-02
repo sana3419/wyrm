@@ -17,46 +17,64 @@ function closeMenu(restoreFocus = false) {
   animateOut(previous.root)
   animateOut(previous.sub)
   previous.trigger?.removeAttribute('aria-expanded')
-  if (restoreFocus && previous.trigger?.isConnected) previous.trigger.focus({ preventScroll: true })
+  if (!restoreFocus) return
+  // 触发器可能已被面板重绘替换（如侧栏/目录）：先按 data-a/data-v 找回同实体按钮，再退回 title/aria-label。
+  let target = previous.trigger?.isConnected ? previous.trigger : null
+  if (!target && previous.triggerKey) {
+    const k = previous.triggerKey
+    const candidates = [...document.querySelectorAll('button, [role="button"], a')]
+    if (k.a) target = candidates.find((el) => el.dataset?.a === k.a && (el.dataset?.v || '') === (k.v || '')) || null
+    if (!target && k.title) target = candidates.find((el) => (el.getAttribute('title') || el.getAttribute('aria-label')) === k.title) || null
+  }
+  target?.focus({ preventScroll: true })
 }
 function placeMenu(panel, anchor, side = false) {
   const rect = anchor.getBoundingClientRect ? anchor.getBoundingClientRect() : anchor
-  const margin = 8, gap = 6
+  // 菜单位于缩放层（body 顶层或 #modal 内，共用 --ui-scale）：offset* 是本地像素，
+  // 几何计算统一换算成视口像素，写回 style.left/top/maxHeight/width 时再除回本地像素。
+  const z = (typeof window.wyrmUiScale === 'function' ? window.wyrmUiScale() : 1) || 1
+  const vw = innerWidth, vh = innerHeight
+  const margin = 8 * z, gap = 6 * z
   const clamp = (x, max) => Math.max(margin, Math.min(x, max - margin))
-  const above = rect.top - margin - gap, below = innerHeight - rect.bottom - margin - gap
+  const ph0 = panel.offsetHeight * z
+  const above = rect.top - margin - gap, below = vh - rect.bottom - margin - gap
   const alignEnd = panel.matches('.model-menu, .permission-menu')
-  const rise = !side && (anchor.closest?.('#compose') ? above >= Math.min(220, panel.offsetHeight) || above > below : below < panel.offsetHeight && above > below)
-  const available = side ? innerHeight - 2 * margin : rise ? above : below
-  panel.style.maxHeight = Math.min(innerHeight - 2 * margin, Math.max(100, available), panel.matches('.model-menu') ? 354 : 470) + 'px'
-  const w = panel.offsetWidth, h = panel.offsetHeight
-  let left = alignEnd || rect.left + w + margin > innerWidth ? rect.right - w : rect.left
+  const rise = !side && (anchor.closest?.('#compose') ? above >= Math.min(220 * z, ph0) || above > below : below < ph0 && above > below)
+  const available = side ? vh - 2 * margin : rise ? above : below
+  const maxH = Math.min(vh - 2 * margin, Math.max(100 * z, available), (panel.matches('.model-menu') ? 354 : 470) * z)
+  panel.style.maxHeight = maxH / z + 'px'
+  const w = panel.offsetWidth * z, h = panel.offsetHeight * z
+  let left = alignEnd || rect.left + w + margin > vw ? rect.right - w : rect.left
   let top = rise ? rect.top - gap - h : rect.bottom + gap
   if (side) {
     const parent = anchor.closest('.ctx-menu')
     const box = parent.getBoundingClientRect()
-    const gutter = 4
-    const right = box.right + gutter + w + margin <= innerWidth
+    const gutter = 4 * z
+    const right = box.right + gutter + w + margin <= vw
     const stacked = !right && box.left < w + margin + gutter
     left = stacked ? box.left : right ? box.right + gutter : box.left - gutter - w
-    top = parent.dataset.rise === 'true' ? rect.bottom + 5 - h : rect.top - 5
+    top = parent.dataset.rise === 'true' ? rect.bottom + 5 * z - h : rect.top - 5 * z
     anchor.classList.toggle('opens-left', !right && !stacked)
     if (stacked) top = parent.dataset.rise === 'true' ? box.bottom - h : box.top
     parent.classList.toggle('sub-open', stacked)
     panel.classList.toggle('stacked', stacked)
-    if (stacked) panel.style.width = box.width + 'px'
+    if (stacked) panel.style.width = box.width / z + 'px'
   }
   panel.dataset.rise = String(rise)
-  panel.style.left = clamp(left, innerWidth - w) + 'px'
-  panel.style.top = clamp(top, innerHeight - h) + 'px'
+  panel.style.left = clamp(left, vw - w) / z + 'px'
+  panel.style.top = clamp(top, vh - h) / z + 'px'
   panel.style.transformOrigin = rise ? 'bottom left' : 'top left'
 }
 function openMenu(items, anchor, kind = '') {
   if (typeof closeContextPopover === 'function') closeContextPopover()
   const trigger = anchor.nodeType ? anchor : null
+  const triggerKey = trigger
+    ? { a: trigger.dataset?.a || '', v: trigger.dataset?.v || '', title: trigger.getAttribute?.('title') || trigger.getAttribute?.('aria-label') || '' }
+    : null
   const toggle = trigger && activeMenu?.trigger === trigger
   closeMenu()
   if (toggle) return
-  const menu = activeMenu = { trigger }
+  const menu = activeMenu = { trigger, triggerKey }
   trigger?.setAttribute('aria-expanded', 'true')
   function clearSub() {
     menu.parent?.setAttribute('aria-expanded', 'false')
@@ -170,8 +188,10 @@ function openMenu(items, anchor, kind = '') {
         }
       } else {
         if (!nested) row.onmouseenter = clearSub
-        if (item.action === 'noop' || !item.action) row.disabled = true
-        else {
+        if (item.action === 'noop' || !item.action || item.disabled) {
+          row.disabled = true
+          if (item.disabled) row.setAttribute('aria-disabled', 'true')
+        } else {
           row.dataset.a = item.action
           row.dataset.v = item.value ?? ''
         }
@@ -257,6 +277,9 @@ function branchChoices(sessionId) {
 function sessionMenu(sessionId, anchor) {
   const item = data.sessions.find((s) => s.id === sessionId && !s.deletedAt)
   if (!item) return
+  // 运行中的会话：归档/清空/回收站/删除后端必拒 → 保持可见但禁用并说明原因；分支/重命名等正常可用。
+  const running = data.busy.includes(sessionId)
+  const blocked = running ? { disabled: true, detail: '会话运行中，暂不可操作' } : {}
   const sections = (data.sections || []).filter((section) => !section.hidden).map((section) =>
     ({ label: section.name, icon: 'folder', action: 'movetosection', sessionId, value: section.id, checked: item.sectionId === section.id }))
   openMenu([
@@ -268,10 +291,11 @@ function sessionMenu(sessionId, anchor) {
     { label: '复制会话 ID', icon: 'copy', action: 'copysessionid', value: sessionId },
     { label: '导出会话', icon: 'download', action: 'exportsession', value: sessionId },
     { divider: true },
-    { label: item.archivedAt ? '恢复归档' : '归档', icon: 'archive', action: 'archivesession', value: sessionId },
-    { label: '清空对话', icon: 'eraser', action: 'clearsession', value: sessionId },
-    { label: '移入回收站', icon: 'trash-2', action: 'trashsession', value: sessionId },
-    { label: '永久删除…', icon: 'trash-2', action: 'deletesession', value: sessionId, danger: true },
+    { label: item.archivedAt ? '恢复归档' : '归档', icon: 'archive', action: 'archivesession', sessionId, value: sessionId, ...blocked },
+    { divider: true },
+    { label: '清空对话…', icon: 'eraser', action: 'clearsession', sessionId, value: sessionId, ...blocked },
+    { label: '移入回收站', icon: 'trash-2', action: 'trashsession', sessionId, value: sessionId, ...blocked },
+    { label: '永久删除…', icon: 'trash-2', action: 'deletesession', sessionId, value: sessionId, danger: true, ...blocked },
   ], anchor)
 }
 function targetSession(sessionId) {

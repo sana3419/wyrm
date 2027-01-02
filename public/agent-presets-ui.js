@@ -4,6 +4,7 @@
   const dlg = document.getElementById('agentPresetDialog')
   if (!dlg) return
   let draft = null
+  let saving = false
 
   const modelOptions = () => {
     const items = (data.providers || []).flatMap((p) => (p.models || []).map((m) => [p.id + '/' + m.id, p.id + '/' + m.id]))
@@ -61,6 +62,7 @@
 
   async function save(event) {
     event.preventDefault()
+    if (saving) return
     const form = dlg.querySelector('form')
     const payload = {
       id: draft.id || undefined,
@@ -73,6 +75,9 @@
       outputFormat: form.elements.outputFormat.value,
       enabled: form.elements.enabled.checked,
     }
+    const submit = form.querySelector('[type="submit"]')
+    saving = true
+    if (submit) submit.disabled = true
     try {
       await api('agent_preset_save', { preset: payload })
       await reloadSettingsData()
@@ -80,6 +85,10 @@
       if (modal.open && modal.classList.contains('settings-modal')) renderSettingsPanel()
       toast('预设已保存')
     } catch (error) { toast('保存失败：' + error.message) }
+    finally {
+      saving = false
+      if (submit) submit.disabled = false
+    }
   }
 
   function close() { if (dlg.open) dlg.close() }

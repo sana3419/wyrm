@@ -9,15 +9,23 @@ let overviewSummaryState = 'idle', overviewSummaryError = ''
 let terminalMax = false
 const inspectorPanelKey = () => id + '::' + panelMode
 
+let renderedPanelKey = ''
 // 切页/重绘保持滚动位置：重绘前 capture，重绘后 restore。
+// 捕获必须记在「当前 DOM 所属的页面」名下：inspector() 重绘时 panelMode 已经切到新页，
+// 若用 inspectorPanelKey() 会把旧页滚动写进新页并覆盖其记忆。
+// 预览面板的滚动由 PreviewWorkspace 按文件独立记忆，这里不采集也不覆盖文件页位置。
 function capturePanelScroll() {
   if (mode !== 'chat') return
+  if ($('#inspector .panel-content.preview-panel')) return
   const box = $('#inspector .panel-content') || $('#inspector .overview-scroll')
-  if (box) panelScrollMemory.set(inspectorPanelKey(), box.scrollTop)
+  if (box) panelScrollMemory.set(renderedPanelKey || inspectorPanelKey(), box.scrollTop)
 }
 function restorePanelScroll() {
+  const key = inspectorPanelKey()
+  renderedPanelKey = key
+  if ($('#inspector .panel-content.preview-panel')) return
   const box = $('#inspector .panel-content') || $('#inspector .overview-scroll')
-  const top = panelScrollMemory.get(inspectorPanelKey())
+  const top = panelScrollMemory.get(key)
   if (box && top) box.scrollTop = top
 }
 // 文件页浏览位置随会话保存（panelMemory 同款语义）；scope 变化即失效。
@@ -38,27 +46,170 @@ function restoreFileView(owner) {
   fileItems = usable ? view.fileItems : null
 }
 
-// ── 导航行：五页 + 收起按钮同排，当前页轻量下划线 ─────────────────────────
+// ── 导航行：常驻紧凑执行上下文 + 五页 + 收起按钮 ───────────────────────────
+// 执行上下文条在所有页面都可见（状态 / 计划进度 / Agent / 耗时 / 停止），
+// 运行状态只有这一份逻辑（insRunState），概览不再重复渲染「运行状态」分区。
+function insRunState() {
+  const busy = data.busy.includes(s.id)
+  const pending = (data.pending || []).find((x) => x.session === s.id)
+  const planAwaiting = s.planApproval?.state === 'awaiting'
+  const hasPlan = !!(s.plan || []).length
+  let state
+  if (pending) state = { key: 'approval', label: '等待工具审批', glyph: 'shield-alert' }
+  else if (planAwaiting) state = { key: 'plan', label: '等待计划批准', glyph: 'shield-alert' }
+  else if (busy) state = { key: 'running', label: '运行中', glyph: 'loader-circle' }
+  else if (s.failed) state = { key: 'failed', label: '上次运行失败', glyph: 'circle-alert' }
+  else if (s.stopped) state = { key: 'cancelled', label: '上次运行已停止', glyph: 'circle-slash' }
+  else if (!(s.messages || []).length && !hasPlan) state = { key: 'idle', label: '尚未开始', glyph: 'circle' }
+  else state = { key: 'idle', label: '空闲', glyph: 'circle-check' }
+  const dot = { running: 'connecting', approval: 'error', plan: 'error', failed: 'error', cancelled: 'idle', idle: 'idle' }[state.key] || 'idle'
+  return { busy, pending, planAwaiting, state, dot }
+}
+// 计划进度：与 insPlanGroup 同源（s.plan / s.planApproval），只保留一行摘要。
+function insExecPlanChip() {
+  const plan = s.plan || []
+  if (!plan.length) return null
+  const done = plan.filter((p) => p.status === 'completed').length
+  const failed = plan.some((p) => p.status === 'failed')
+  const awaiting = s.planApproval?.state === 'awaiting'
+  const current = plan.find((p) => p.status === 'in_progress' || p.status === 'retrying')
+  if (!awaiting && !failed && done === plan.length)
+    return { text: '计划 ' + plan.length + '/' + plan.length, title: '执行计划已完成（点击查看）', cls: 'done' }
+  const live = insRunState().state.key === 'running'
+  const index = plan.indexOf(current) + 1
+  const text = awaiting ? '计划待批准'
+    : current ? (live ? '第 ' : '上次：第 ') + index + '/' + plan.length + ' 步 · ' + current.title
+    : done + '/' + plan.length + ' 步' + (failed ? ' · 有失败步骤' : '')
+  return { text, title: text + '（点击查看执行计划）', cls: awaiting || failed ? 'warn' : live ? 'active' : '' }
+}
+function insAgentCounts() {
+  const children = s.children || []
+  const root = s.parent ? rootOf(s) : s.id
+  const branches = data.sessions.filter((x) => x.parent && !x.deletedAt && !x.archivedAt && x.id !== s.id && rootOf(x) === root)
+  return {
+    total: children.length + branches.length,
+    running: children.filter((c) => c.status === 'in_progress').length + branches.filter((x) => data.busy.includes(x.id)).length,
+  }
+}
+// 计时只用后端真实开始时间（s.task.startedAt）：缺失时显示「耗时未知」，
+// 不在前端凭空计数；运行中只按真实 startedAt 每秒刷新显示。
+function insExecClock() {
+  const busy = !!data?.busy?.includes(s?.id)
+  if (s.task?.startedAt) return s.task
+  return busy ? { unknown: true } : null
+}
+function insExecBar() {
+  const { busy, pending, state, dot } = insRunState()
+  const plan = insExecPlanChip()
+  const agents = insAgentCounts()
+  const clock = insExecClock()
+  const dur = clock ? (clock.unknown ? '耗时未知' : insDuration(clock)) : ''
+  const durTitle = clock?.unknown ? '后端未提供任务开始时间，无法计算耗时' : (clock ? '本次运行耗时（后端开始时间）' : '')
+  const warn = ['approval', 'plan', 'failed'].includes(state.key)
+  const label = state.key === 'approval' && pending?.name ? '等待审批 · ' + pending.name : state.label
+  const title = state.key === 'approval'
+    ? '等待工具审批：' + (pending?.name || '工具调用') + '。请在消息输入区选择“仅允许一次”或“拒绝”。'
+    : state.key === 'plan' ? '等待计划批准：在「执行计划」区批准或拒绝。'
+    : state.key === 'failed' ? '上次运行失败：点击定位错误消息。'
+    : state.label + '（点击回到执行概览）'
+  let html = '<div class="ins-exec ins-run-state ' + state.key + (warn ? ' warn' : '') + '" data-ins-exec>' +
+    '<button type="button" class="ins-exec-main" data-ins-jump="' + (state.key === 'failed' ? 'error' : 'overview') +
+    '" title="' + esc(title) + '" aria-label="' + esc(title) + '">' +
+    '<span class="env-dot ' + dot + '" aria-hidden="true"></span><b class="ellipsis">' + esc(label) + '</b></button>'
+  if (plan) html += '<button type="button" class="ins-exec-chip ins-exec-plan ' + plan.cls + '" data-ins-jump="plan" title="' +
+    esc(plan.title) + '">' + icon('list-checks') + '<span class="ellipsis">' + esc(state.key === 'plan' ? '查看计划' : plan.text) + '</span></button>'
+  if (agents.total) html += '<button type="button" class="ins-exec-chip ins-exec-agents' + (agents.running ? ' active' : '') +
+    '" data-ins-jump="agent" title="' + (agents.running ? agents.running + ' 个 Agent 运行中' : '查看 Agent') + '">' +
+    icon('bot') + '<span>' + (agents.running ? agents.running + ' 运行中' : agents.total + ' Agents') + '</span></button>'
+  html += '<span class="grow"></span>' +
+    (dur ? '<small class="ins-exec-dur' + (clock?.unknown ? ' unknown' : '') + '" data-ins-dur title="' + esc(durTitle) + '">' + esc(dur) + '</small>' : '') +
+    (busy ? ib('stop', 'square', '停止当前运行', '', 'tiny ins-exec-stop') : '') +
+    '</div>'
+  syncExecTicker()
+  return html
+}
+// 运行中且后端给出了 startedAt 时，每秒刷新耗时文本（只改文本节点，不重绘整栏）。
+let execTicker = 0
+function syncExecTicker() {
+  const tick = !!data?.busy?.includes(s?.id) && !!s?.task?.startedAt
+  if (tick && !execTicker) execTicker = setInterval(tickExecDuration, 1000)
+  else if (!tick && execTicker) { clearInterval(execTicker); execTicker = 0 }
+}
+function tickExecDuration() {
+  if (!data?.busy?.includes(s?.id) || !s?.task?.startedAt) { clearInterval(execTicker); execTicker = 0; return }
+  const el = document.querySelector('#inspector [data-ins-dur]')
+  if (!el) return
+  el.textContent = insDuration(s.task)
+}
+// 变更计数：只在摘要已加载且范围已知时显示；未知不写 0，并注明范围（本次运行 / 工作区未提交）。
+function insChangesBadge() {
+  if (overviewSummaryOwner !== id || overviewSummaryState !== 'ready' || !overviewSummary) return null
+  if (overviewSummaryKey !== insChangesSummaryKey()) return null
+  const count = overviewSummary.files || 0
+  if (!count) return null
+  const scope = overviewSummary.scope === 'session' ? 'Worktree 成果（相对会话起点）' : '工作区未提交（含非本次运行改动）'
+  return { count, title: scope + '：' + count + ' 个文件' }
+}
+// 标签上的计数徽标：变更（摘要已加载时）与产物（同源 overviewArtifacts）。
+function updateNavBadges() {
+  const root = $('#inspector')
+  if (!root) return
+  const set = (key, count, title = '') => {
+    const tab = root.querySelector('.inspector-tab[data-v="' + key + '"]')
+    if (!tab) return
+    let badge = tab.querySelector('.ins-tab-count')
+    if (!count) { badge?.remove(); tab.removeAttribute('title'); return }
+    if (!badge) { badge = document.createElement('span'); badge.className = 'ins-tab-count'; tab.appendChild(badge) }
+    badge.textContent = count > 99 ? '99+' : String(count)
+    if (title) { badge.title = title; tab.title = title }
+  }
+  const changes = insChangesBadge()
+  set('changes', changes?.count || 0, changes?.title || '')
+  set('artifacts', overviewArtifacts().length)
+}
 function inspectorNav() {
-  const tabs = [['overview', '概览'], ['files', '文件'], ['changes', '变更'], ['artifacts', '产物'], ['terminal', '终端']]
-  return '<nav class="inspector-nav" role="tablist" aria-label="会话检查器">' +
+  const tabs = [['overview', '执行'], ['files', '文件'], ['changes', '变更'], ['artifacts', '产物'], ['terminal', '终端']]
+  const changes = insChangesBadge()
+  const counts = { changes: changes?.count || 0, artifacts: overviewArtifacts().length }
+  const titles = { changes: changes?.title || '' }
+  return '<div class="ins-top">' + insExecBar() +
+    '<nav class="inspector-nav" role="tablist" aria-label="会话检查器">' +
     tabs.map(([key, title]) =>
       '<button type="button" role="tab" aria-selected="' + (panelMode === key) + '" class="inspector-tab' +
-      (panelMode === key ? ' active' : '') + '" data-a="panel" data-v="' + key + '">' + title + '</button>').join('') +
+      (panelMode === key ? ' active' : '') + '" data-a="panel" data-v="' + key + '"' +
+      (titles[key] ? ' title="' + esc(titles[key]) + '"' : '') + '>' + title +
+      (counts[key] ? '<span class="ins-tab-count"' + (titles[key] ? ' title="' + esc(titles[key]) + '"' : '') + '>' + (counts[key] > 99 ? '99+' : counts[key]) + '</span>' : '') + '</button>').join('') +
     ib('right', 'panel-right', '收起检查器', '', 'inspector-collapse') +
-    '</nav>'
+    '</nav></div>'
 }
 
-// ── 概览 ──────────────────────────────────────────────────────────────────
-// 分区顺序固定：运行状态（含权限选择）→ 环境与连接器 → 计划 → Agent → 产物 → 变更。
-// 空状态尽量隐藏说明段落：无产物/无子代理/非 Git 仓库不再占据右栏滚动空间。
+// ── 概览（执行）────────────────────────────────────────────────────────────
+// 分区按开发者关注优先级：分支任务（仅分支）→ 执行计划 → Agent → 变更 → 产物 → 环境与权限。
+// 运行状态由常驻执行条承载；空分区直接隐藏，不再用说明段落占位。
 function overviewPanel() {
-  return insRunGroup() + insEnvironmentGroup() + insPlanGroup() +
-    insAgentGroup() + insArtifactGroup() + insChangesGroup()
+  return insBranchTaskGroup() + insPlanGroup() + insAgentGroup() + insChangesGroup() +
+    insArtifactGroup() + insEnvironmentGroup()
 }
 
-function insGroup(title, glyph, body, actions = '') {
-  return '<section class="ins-group"><header class="ins-head">' + icon(glyph) +
+// 分支会话的暂存/运行任务（branch_task_*）：此前只有 API 没有入口。
+function insBranchTaskGroup() {
+  const task = s.task
+  if (!s.parent || !task?.task) return ''
+  const busy = data.busy.includes(s.id)
+  const status = busy ? 'running' : (task.status || 'created')
+  const names = { created: '待启动', running: '运行中', completed: '已完成', failed: '失败', cancelled: '已停止', interrupted: '已中断' }
+  const started = task.startedAt ? '<span>' + esc(insDuration({ ...task, status })) + '</span>' : ''
+  const actions = busy ? '' :
+    '<button type="button" class="btn outline tiny" data-ins-branch-task="run" data-v="' + esc(s.id) + '" title="开始执行分支任务">' + icon('play') + '开始</button>' +
+    '<button type="button" class="btn outline tiny" data-ins-branch-task="clear" data-v="' + esc(s.id) + '" title="清除暂存任务">' + icon('x') + '清除</button>'
+  return insGroup('分支任务', 'list-checks',
+    '<p class="ins-branch-task">' + esc(task.task) + '</p>' +
+    '<p class="ins-meta"><span>状态：' + esc(names[status] || status) + '</span><span class="grow"></span>' + started + '</p>',
+    actions, 'branchtask')
+}
+
+function insGroup(title, glyph, body, actions = '', section = '') {
+  return '<section class="ins-group"' + (section ? ' data-ins-section="' + section + '"' : '') + '><header class="ins-head">' + icon(glyph) +
     '<h3>' + esc(title) + '</h3><span class="grow"></span>' + actions + '</header>' + body + '</section>'
 }
 
@@ -88,63 +239,23 @@ function insPermissionGroup() {
     '</header></section>'
 }
 
-// 运行状态：置顶显示实时阶段。工具审批在消息输入区（allow/deny），计划审批在检查器计划区（approveplan/rejectplan）。
-function insRunGroup() {
-  const busy = data.busy.includes(s.id)
-  const pending = (data.pending || []).find((x) => x.session === s.id)
-  const planAwaiting = s.planApproval?.state === 'awaiting'
-  const hasPlan = !!(s.plan || []).length
-  let state
-  if (pending) state = { key: 'approval', label: '等待工具审批', glyph: 'shield-alert' }
-  else if (planAwaiting) state = { key: 'plan', label: '等待计划批准', glyph: 'shield-alert' }
-  else if (busy) state = { key: 'running', label: '运行中', glyph: 'loader-circle' }
-  else if (s.failed) state = { key: 'failed', label: '上次运行失败', glyph: 'circle-alert' }
-  else if (s.stopped) state = { key: 'cancelled', label: '上次运行已停止', glyph: 'circle-slash' }
-  else if (!(s.messages || []).length && !hasPlan) state = { key: 'idle', label: '尚未开始', glyph: 'circle' }
-  else state = { key: 'idle', label: '空闲', glyph: 'circle-check' }
-  const dot = { running: 'connecting', approval: 'error', plan: 'error', failed: 'error', cancelled: 'idle', idle: 'idle' }[state.key] || 'idle'
-  const dur = s.task ? insDuration(s.task) : ''
-  const actions = busy ? btn('stop', icon('square') + '停止', 'outline tiny', '', '停止当前运行') : ''
-  let extra = ''
-  if (state.key === 'approval')
-    extra = '<div class="ins-notice warn">' + icon('shield-alert') +
-      '<div class="grow"><b>等待工具审批</b><p>' + esc(pending.name || '工具调用') + ' · 请在消息输入区选择“仅允许一次”或“拒绝”。</p></div></div>'
-  else if (state.key === 'plan')
-    extra = '<div class="ins-notice warn">' + icon('shield-alert') +
-      '<div class="grow"><b>等待计划批准</b><p>请在下方「执行计划」区批准或拒绝；工具级审批仍在消息输入区确认。</p></div></div>'
-  // 空闲不再附加说明段落；失败合并为单个可展开状态行，避免重复展示。
-  const permission = insPermissionState()
-  const rowInner = '<span class="env-dot ' + dot + '" aria-hidden="true"></span>' +
-    '<b class="grow ellipsis">' + esc(state.label) + '</b>' +
-    (dur ? '<small>' + esc(dur) + '</small>' : '') + insPermissionPicker(permission.effective, permission.scope)
-  const row = state.key === 'failed'
-    ? '<details class="ins-run-details"><summary class="ins-row ins-run-state failed">' + rowInner + '</summary>' +
-      '<p class="ins-note">可在对话中查看错误信息后重新发送。</p></details>'
-    : '<div class="ins-row ins-run-state ' + state.key + '">' + rowInner + '</div>'
-  return insGroup('运行状态', 'activity', row + extra, actions)
-}
-
-// 环境与连接器：运行环境行 + 离线/失败通知 + 当前会话可用连接器（MCP 状态、内置 WebSearch/Fetch）。
+// 环境与权限：正常时收敛为一行上下文（环境 + 状态 + 权限），连接器收进可展开详情；
+// 环境断开 / MCP 失败等异常提升为通知条并默认展开详情。普通「未配置」不抢注意力。
 const mcpStateNames = { registered: '已注册', available: '可用', failed: '失败', connecting: '连接中' }
 function insEnvironmentGroup() {
   const envId = envIdOf(s)
   const env = envOf(envId)
   const state = envStateOf(envId)
   const busyConn = envBusy(envId)
-  const envRow = '<div class="ins-row ins-connector">' + icon(envIcon(env?.type || (envId === 'local' ? 'local' : undefined))) +
+  const permission = insPermissionState()
+  const envRow = '<div class="ins-row ins-connector ins-ctx-row">' + icon(envIcon(env?.type || (envId === 'local' ? 'local' : undefined))) +
     '<span class="grow ellipsis" title="' + esc(envName(envId)) + '">' + esc(envName(envId)) + '</span>' +
     '<span class="ins-env-status">' +
     '<small>' + esc(envConnectionNames[state] || state) + '</small>' +
-    envDot(envId) + '</span></div>'
-  const envNotice = envId === 'local' || state === 'connected' ? '' :
-    '<div class="ins-notice' + (state === 'error' || state === 'disconnected' ? ' warn' : '') + '">' +
-    icon(busyConn ? 'loader-circle' : 'wifi-off') +
-    '<div class="grow"><b>' + esc(env?.name || '已移除的环境') + '</b>' +
-    '<p>' + esc(envConnectionNames[state] || state) + (env?.error ? ' · ' + esc(env.error) : '') + '</p></div>' +
-    (env && !busyConn ? ib('envreconnect', 'rotate-cw', '重连该环境', envId, 'tiny') : '') +
-    '</div>'
+    envDot(envId) + '</span>' +
+    insPermissionPicker(permission.effective, permission.scope) + '</div>'
   const loaded = !!(data.catalog || data.search)
-  let connectors
+  let connectors, mcpFailed = [], connectorSummary = ''
   if (!loaded) {
     connectors = '<p class="ins-empty">' + icon('loader-circle') + '正在读取连接器…</p>'
   } else {
@@ -167,6 +278,7 @@ function insEnvironmentGroup() {
     }
     const mcpRows = servers.map((item) => {
       const mcpState = item.status || 'registered'
+      if (mcpState === 'failed') mcpFailed.push(item.name)
       const mcpDot = mcpState === 'available' ? 'connected' : mcpState === 'failed' ? 'error' : mcpState === 'connecting' ? 'connecting' : 'idle'
       return '<div class="ins-row ins-connector">' + icon('plug-zap') +
         '<span class="grow ellipsis" title="' + esc(item.name) + '">' + esc(item.name) + '</span>' +
@@ -176,14 +288,27 @@ function insEnvironmentGroup() {
         ib('mcpdetail', 'arrow-up-right', '查看详情', item.name, 'tiny ins-hover') +
         '</div>'
     }).join('')
-    connectors = (servers.length
-      ? '<p class="ins-subhead">MCP 服务器 · ' + servers.length + '</p>' + mcpRows
-      : '') +
+    connectorSummary = (servers.length ? 'MCP ' + servers.length + ' · ' : '') + '内置工具'
+    connectors = '<details class="ins-ctx-details"' + (mcpFailed.length ? ' open' : '') + '>' +
+      '<summary class="ins-row ins-line ins-ctx-summary">' + icon('plug-zap') +
+      '<span class="grow ellipsis">连接器</span><small>' + esc(connectorSummary) + '</small>' + icon('chevron-right', 'arrow') + '</summary>' +
+      '<div class="ins-ctx-body">' +
+      (servers.length ? '<p class="ins-subhead">MCP 服务器</p>' + mcpRows : '') +
       '<p class="ins-subhead">内置工具</p>' +
       builtin('联网搜索', 'globe', 'search', search) +
-      builtin('网页抓取', 'link-2', 'fetch', fetch)
+      builtin('网页抓取', 'link-2', 'fetch', fetch) +
+      '</div></details>'
   }
-  return insGroup('环境与连接器', 'server', envRow + envNotice + connectors, ib('envmanage', 'settings-2', '管理环境', '', 'tiny'))
+  const envNotice = (envId === 'local' || state === 'connected' ? '' :
+    '<div class="ins-notice warn">' +
+    icon(busyConn ? 'loader-circle' : 'wifi-off') +
+    '<div class="grow"><b>' + esc(env?.name || '已移除的环境') + '</b>' +
+    '<p>' + esc(envConnectionNames[state] || state) + (env?.error ? ' · ' + esc(env.error) : '') + '</p></div>' +
+    (env && !busyConn ? ib('envreconnect', 'rotate-cw', '重连该环境', envId, 'tiny') : '') +
+    '</div>') +
+    (mcpFailed.length ? '<div class="ins-notice warn ins-ctx-alert">' + icon('plug-zap') +
+      '<div class="grow"><b>' + mcpFailed.length + ' 个 MCP 连接失败</b><p>' + esc(mcpFailed.join('、')) + '</p></div></div>' : '')
+  return insGroup('环境与权限', 'server', envRow + envNotice + connectors, ib('envmanage', 'settings-2', '管理环境', '', 'tiny'), 'context')
 }
 
 // 已完成计划默认折叠，用户手动展开的选择按会话+计划版本记忆。
@@ -194,10 +319,14 @@ document.addEventListener('toggle', (e) => {
     planFoldMemory.set(el.dataset.planKey, el.open)
 }, true)
 
-function insPlanSteps(plan) {
-  return plan.map((p, i) =>
-    btn('step', icon(symbol[p.status]) + '<span class="grow ellipsis">' + esc(p.title) + '</span>', 'step ' + p.status, i,
-      label[p.status] + ' · 点击切换状态')).join('')
+function insPlanSteps(plan, currentId = '') {
+  const live = insRunState().state.key === 'running'
+  return plan.map((p, i) => {
+    const historical = !live && (p.status === 'in_progress' || p.status === 'retrying')
+    const html = btn('step', icon(historical ? 'history' : symbol[p.status]) + '<span class="grow ellipsis">' + esc(p.title) + '</span>', 'step ' + (historical ? 'historical' : p.status) + (p.id === currentId ? ' ins-step-current' : ''), i,
+      (historical ? '上次记录：' : '') + label[p.status] + ' · 点击切换状态')
+    return p.id === currentId ? html.replace(' data-v=', ' data-ins-step-current="1" data-v=') : html
+  }).join('')
 }
 
 function insPlanEditor(draft) {
@@ -212,7 +341,7 @@ function insPlanEditor(draft) {
     '<div id="plan-inline-editor"><div class="plan-edit-rows">' + rows + '</div>' +
     '<div class="row plan-inline-actions"><button type="button" class="outline tiny" data-plan-action="add">' + icon('plus') + '添加步骤</button>' +
     '<span class="grow"></span>' + btn('plancancelinline', '取消', 'outline tiny') + btn('plansaveinline', '保存计划', 'primary tiny') + '</div>' +
-    '<p class="ins-note">直接在这里编辑；Enter 新增下一步。</p></div>')
+    '<p class="ins-note">直接在这里编辑；Enter 新增下一步。</p></div>', '', 'plan')
 }
 
 function bindInlinePlanEditor() {
@@ -283,14 +412,17 @@ function insPlanGroup() {
   const currentStep = plan.find((p) => p.status === 'in_progress' || p.status === 'retrying')
   const awaiting = s.planApproval?.state === 'awaiting'
   const approval = awaiting
-    ? '<div class="approval ins-approval"><b>计划待批准</b><p>检查器审批：批准后按原权限执行计划；单个工具调用仍需在消息输入区确认。</p><div class="row">' +
+    ? '<div class="approval ins-approval"><b>计划待批准</b>' +
+      (s.planApproval.request ? '<p class="ins-approval-req" title="' + esc(s.planApproval.request) + '">' + icon('message-square') + '<span>' + esc(s.planApproval.request) + '</span></p>' : '') +
+      '<p>目标目录：<span class="ins-approval-cwd" title="' + esc(s.planApproval.cwd || s.cwd) + '">' + esc(s.planApproval.cwd || s.cwd) + '</span></p>' +
+      '<p>批准后按当前权限执行 ' + plan.length + ' 个步骤；单个工具调用仍需在消息输入区确认。</p><div class="row">' +
       btn('rejectplan', '拒绝', 'outline tiny', s.planApproval.approvalId) +
       btn('approveplan', '批准并执行', 'primary tiny', s.planApproval.approvalId) +
       '</div></div>'
     : ''
   if (!plan.length)
     return insGroup('执行计划', 'list-checks',
-      approval + '<p class="ins-empty">' + icon('list-checks') + '暂无计划' + btn('plan', icon('plus') + '创建', 'ins-link') + '</p>')
+      approval + '<p class="ins-empty">' + icon('list-checks') + '暂无计划' + btn('plan', icon('plus') + '创建', 'ins-link') + '</p>', '', 'plan')
   const edit = ib('plan', 'pencil', '编辑计划')
   const failed = plan.some((p) => p.status === 'failed')
   const complete = !awaiting && !failed && done === plan.length
@@ -301,15 +433,74 @@ function insPlanGroup() {
       '<details class="ins-plan-details" data-plan-key="' + esc(planKey) + '"' + (open ? ' open' : '') + '>' +
       '<summary class="ins-row ins-line">' + icon('circle-check') +
       '<span class="grow ellipsis">已完成 · ' + plan.length + ' 项</span>' + icon('chevron-right', 'arrow') +
-      '</summary><div class="ins-plan-body">' + insPlanSteps(plan) + '</div></details>', edit)
+      '</summary><div class="ins-plan-body">' + insPlanSteps(plan) + '</div></details>', edit, 'plan')
   }
-  const status = awaiting ? '待批准' : failed ? '有失败步骤' : currentStep ? '执行中' : done ? '进行中' : '未开始'
+  const run = insRunState().state.key
+  const live = run === 'running'
+  const status = awaiting ? '待批准' : failed ? '有失败步骤' : run === 'approval' ? '等待工具审批'
+    : !live && (currentStep || done) ? '未在执行' : currentStep ? '执行中' : done ? '进行中' : '未开始'
+  const stepLabel = live ? '当前步骤' : '上次步骤'
+  const locate = currentStep
+    ? '<button type="button" class="btn ins-link ins-plan-locate" data-ins-plan-locate title="滚动到' + stepLabel + '" aria-label="回到' + stepLabel + '">' + icon('locate-fixed') + stepLabel + '</button>'
+    : ''
+  if (currentStep) schedulePlanLocate(currentStep)
   return insGroup('执行计划', 'list-checks',
     approval +
-    '<div class="ins-meta"><span>' + done + ' / ' + plan.length + ' 已完成</span><span class="grow"></span><span>' + esc(status) + '</span></div>' +
+    '<div class="ins-meta" data-plan-run="' + run + '"><span>' + done + ' / ' + plan.length + ' 已完成</span><span class="grow"></span><span>' + esc(status) + '</span></div>' +
     '<div class="track ins-track" role="progressbar" aria-valuemin="0" aria-valuemax="' + plan.length + '" aria-valuenow="' + done + '"><span style="width:' + (done / plan.length) * 100 + '%"></span></div>' +
-    (currentStep ? '<p class="ins-current">' + icon('loader-circle') + '<span class="ellipsis">' + esc(currentStep.title) + '</span></p>' : '') +
-    insPlanSteps(plan), edit)
+    (currentStep ? (live ? '<p class="ins-current">' + icon('loader-circle') : '<p class="ins-meta">上次步骤：') + '<span class="ellipsis">' + esc(currentStep.title) + '</span></p>' : '') +
+    insPlanSteps(plan, currentStep?.id), locate + edit, 'plan')
+}
+
+// ── 长计划定位：默认定位到当前步骤；用户手动滚动后停止自动跟随，可点「当前步骤」回去 ──
+const planFollowMemory = new Map() // sessionId::planRevision::stepId → false（用户手动滚动后）
+let planLocatedKey = ''
+function currentPlanStep() {
+  return (s?.plan || []).find((p) => p.status === 'in_progress' || p.status === 'retrying') || null
+}
+// 跟随开关按「会话+计划版本」记忆（用户手动滚动后整个计划视图都不再自动滚动）；
+// 定位去重按步骤记忆（每推进到新步骤定位一次）。
+function planFollowKey() {
+  return id + '::' + (s.planRevision || '')
+}
+function scrollToPlanStep(stepEl, box, center = true) {
+  if (!stepEl || !box) return
+  const top = stepEl.getBoundingClientRect().top - box.getBoundingClientRect().top + box.scrollTop
+  box.scrollTop = Math.max(0, center ? top - Math.max(0, (box.clientHeight - stepEl.offsetHeight) / 2) : top)
+  panelScrollMemory.set(id + '::overview', box.scrollTop)
+}
+function schedulePlanLocate(step) {
+  // 旧计划版本的跟随状态清理掉，避免 Map 增长。
+  const follow = planFollowKey()
+  for (const key of [...planFollowMemory.keys()]) if (key.startsWith(id + '::') && key !== follow) planFollowMemory.delete(key)
+  requestAnimationFrame(() => {
+    if (draft || mode !== 'chat' || panelMode !== 'overview') return
+    const live = currentPlanStep()
+    if (!live || live.id !== step.id) return
+    const key = planFollowKey()
+    const located = key + '::' + live.id
+    if (!key || planFollowMemory.get(key) === false || planLocatedKey === located) return
+    const box = $('#inspector .overview-scroll')
+    const el = box?.querySelector('[data-ins-step-current="1"]')
+    if (!box || !el) return
+    planLocatedKey = located
+    scrollToPlanStep(el, box, true)
+  })
+}
+function markPlanManualScroll() {
+  const key = planFollowKey()
+  if (key) planFollowMemory.set(key, false)
+}
+function locateCurrentPlanStep({ focus = true } = {}) {
+  const live = currentPlanStep()
+  const box = $('#inspector .overview-scroll')
+  const el = box?.querySelector('[data-ins-step-current="1"]')
+  if (!live || !box || !el) return
+  const key = planFollowKey()
+  planFollowMemory.delete(key)
+  planLocatedKey = key + '::' + live.id
+  scrollToPlanStep(el, box, true)
+  if (focus) el.focus({ preventScroll: true })
 }
 
 // 运行时长：优先 startedAt/finishedAt；老记录无时间戳则不显示。
@@ -330,17 +521,17 @@ function insAgentGroup() {
   const root = s.parent ? rootOf(s) : s.id
   const branches = data.sessions.filter((x) => x.parent && !x.deletedAt && !x.archivedAt && x.id !== s.id && rootOf(x) === root)
   const running = children.filter((c) => c.status === 'in_progress').length + branches.filter((x) => data.busy.includes(x.id)).length
+  // 空态收敛：没有 Agent 时整组隐藏（委派入口仍在输入区）；不再留一个只有标题的空分区。
+  if (!children.length && !branches.length) return ''
   const head = (running ? '<span class="ins-count">' + running + ' 运行中</span>' : '') +
     (s.parent ? '' : ib('review', 'plus', '启动子代理'))
-  if (!children.length && !branches.length)
-    return insGroup('Agent', 'bot', '', s.parent ? '' : ib('review', 'plus', '启动子代理'))
   const branchRows = branches.map((x) => {
     const status = data.busy.includes(x.id) ? 'running' : (x.task?.status && x.task.status !== 'running' ? x.task.status : x.failed ? 'failed' : x.stopped ? 'cancelled' : (x.messages?.length ? (x.parent ? 'created' : 'completed') : 'created'))
     const dur = insDuration(x)
     const meta = [branchStatusNames[status], envName(envIdOf(x)), x.worktree ? 'Worktree · ' + x.worktree.branch : '共享目录', dur].filter(Boolean).join(' · ')
     return '<div class="ins-row ins-agent">' +
       btn('switch', icon('git-branch') + '<span class="grow ellipsis">' + esc(x.title) + '</span>' +
-        '<small class="ellipsis">' + esc(meta) + '</small>', 'ins-agent-main ' + status, x.id, '打开分支会话') +
+        '<small>' + esc(meta) + '</small>', 'ins-agent-main ' + status, x.id, '打开分支会话：' + x.title) +
       (x.worktree ? ib('branchoutcome', 'package', '查看/整合成果', x.id, 'tiny ins-hover') : '') +
       (data.busy.includes(x.id) ? ib('stopbranch', 'square', '停止分支任务', x.id, 'tiny ins-hover') : '') +
       '</div>'
@@ -348,7 +539,7 @@ function insAgentGroup() {
   return insGroup('Agent', 'bot',
     (branches.length ? '<p class="ins-subhead">持久分支 · 点击进详情</p>' + branchRows : '') +
     (children.length ? '<p class="ins-subhead">临时子代理</p>' + childTree() : ''),
-    head)
+    head, 'agent')
 }
 
 // 概览产物：与产物页同源的 key，摘要行点击直达产物页对应详情。
@@ -382,7 +573,7 @@ function insArtifactGroup() {
         '<small>' + esc(artifactMime(a).split('/').pop()) + '</small>', 'ins-row ins-line', key, '在产物页查看该产物')
     }).join('') +
     (arts.length > 3 ? btn('artifacts', '查看全部 ' + arts.length + ' 个产物' + icon('chevron-right'), 'ins-link') : ''),
-    ib('artifacts', 'arrow-up-right', '打开产物页'))
+    ib('artifacts', 'arrow-up-right', '打开产物页'), 'artifacts')
 }
 
 // ── 变更摘要：按范围（Worktree 成果 / 工作区）深链到变更页及具体文件 ────────
@@ -403,19 +594,17 @@ function insChangesGroup() {
   }
   const head = '<header class="ins-head">' + icon('git-compare-arrows') + '<h3>变更摘要</h3><span class="grow"></span></header>'
   if (overviewSummaryState === 'loading' || overviewSummaryState === 'idle')
-    return '<div class="ins-changes-slot"><section class="ins-group">' + head +
+    return '<div class="ins-changes-slot"><section class="ins-group" data-ins-section="changes">' + head +
       '<p class="ins-empty">' + icon('loader-circle') + '正在读取变更摘要…</p></section></div>'
   if (overviewSummaryState === 'error')
-    return '<div class="ins-changes-slot"><section class="ins-group">' + head +
+    return '<div class="ins-changes-slot"><section class="ins-group" data-ins-section="changes">' + head +
       '<div class="ins-notice warn">' + icon('circle-alert') + '<div class="grow"><b>无法读取变更摘要</b><p>' +
       esc(overviewSummaryError || '读取失败') + '</p></div>' + ib('overviewretry', 'rotate-cw', '重新读取变更摘要', '', 'tiny') + '</div>' +
       btn('changes', '打开变更页' + icon('chevron-right'), 'ins-link', '', '查看变更详情') + '</section></div>'
   const sum = overviewSummary
   if (!sum) return '<div class="ins-changes-slot"></div>'
-  if (!sum.files)
-    return '<div class="ins-changes-slot"><section class="ins-group">' + head +
-      '<p class="ins-empty">' + icon('check-circle') + '当前范围没有文件变更。</p>' +
-      btn('changes', '打开变更页' + icon('chevron-right'), 'ins-link', '', '查看变更详情') + '</section></div>'
+  // 空态收敛：没有文件变更（含非 Git 仓库）时不占分区，变更页仍可从标签进入。
+  if (!sum.files) return '<div class="ins-changes-slot"></div>'
   const scope = sum.scope || 'uncommitted'
   const deep = (file) => JSON.stringify(file ? { scope, file } : { scope })
   const label = sum.branch || project(s.cwd).name
@@ -429,8 +618,9 @@ function insChangesGroup() {
       (dir ? '<small class="ellipsis" title="' + esc(dir) + '">' + esc(dir) + '</small>' : ''),
       'ins-row ins-line', deep(item.path), '在变更页查看该文件')
   }).join('')
-  const scopeNote = scope === 'session' ? 'Worktree 成果' : '工作区未提交'
-  return '<section class="ins-group ins-changes-slot">' + head +
+  // 范围写清：工作区未提交包含非本次运行改动，不能全部归给 Agent。
+  const scopeNote = scope === 'session' ? 'Worktree 成果 · 相对会话起点' : '工作区未提交 · 含非本次改动'
+  return '<section class="ins-group ins-changes-slot" data-ins-section="changes">' + head +
     btn('changedeep', icon('git-branch') + '<span class="grow ellipsis" title="' + esc(label) + '">' + esc(label) + '</span>' +
       (sum.added ? '<em class="ins-plus">+' + sum.added + '</em>' : '') +
       (sum.removed ? '<em class="ins-minus">−' + sum.removed + '</em>' : '') +
@@ -482,7 +672,7 @@ async function loadOverviewSummary(key) {
 }
 function refreshChangesSlot() {
   const box = $('#inspector .ins-changes-slot')
-  if (box) { box.outerHTML = insChangesGroup(); localIcons($('#inspector')) }
+  if (box) { box.outerHTML = insChangesGroup(); localIcons($('#inspector')); updateNavBadges() }
   else if (mode === 'chat' && !draft && panelMode === 'overview') inspector()
 }
 function retryOverviewSummary() {
@@ -505,7 +695,7 @@ function openInspectorChange(scope, file) {
   changeSelections.set(id, {
     cwd: s.cwd, env: s.environmentId || 'local', base,
     scope: scope === 'session' && base ? 'session' : 'uncommitted',
-    commit: '', offset: 0, open: new Set(file ? [file] : []),
+    commit: '', offset: 0, open: new Set(file ? [file] : []), focusFile: file || '',
   })
   panelMemory.set(id, 'changes')
   panelMode = 'changes'
@@ -589,7 +779,7 @@ function renderArtifactsPanel(box, items) {
   const focus = inspectorArtifactFocus
   inspectorArtifactFocus = ''
   if (!items.length) {
-    box.innerHTML = '<p class="ins-empty">' + icon('package-open') + '当前会话没有产物。Agent 生成的报告、图片与文件会出现在这里。</p>'
+    box.innerHTML = '<p class="ins-empty">' + icon('package-open') + '当前会话没有产物</p>'
     return
   }
   const groups = groupBy(items.map((a, i) => ({ a, i })), ({ a }) => artifactCategory(a))
@@ -597,13 +787,24 @@ function renderArtifactsPanel(box, items) {
     '<section class="ins-group ins-artifacts"><header class="ins-head">' + icon('package-open') +
     '<h3>' + esc(cat) + '</h3><span class="grow"></span><span class="ins-count">' + list.length + '</span></header>' +
     list.map(({ a, i }) => {
+      const name = a.meta?.name || a.type || artifactName(a)
+      const mime = artifactMime(a)
       const source = a.runId
         ? '工作流运行 ' + a.runId.slice(0, 8) + (a.nodeId ? ' · ' + a.nodeId : '')
         : '对话产物'
+      const key = 'art:' + i
+      // 窄栏紧凑行：图标—名称—来源/类型（第二行）—主操作（预览）+ 更多菜单（下载/附件/定位来源）。
       return '<div class="ins-artifact" data-art-key="' + esc(a.key || '') + '" data-art-id="' + esc(a.id || '') + '">' +
-        artifactCard(a, 'art:' + i) +
-        '<div class="ins-artifact-src"><small>' + esc(source) + '</small>' +
-        btn('artsource', '定位来源' + icon('locate-fixed'), 'ins-link tiny', 'art:' + i) + '</div></div>'
+        '<div class="ins-art-row">' +
+        '<span class="ins-art-icon" aria-hidden="true">' + icon(fileIcon(name)) + '</span>' +
+        '<span class="ins-art-main"><b class="ellipsis" title="' + esc(name) + '">' + esc(name) + '</b>' +
+        '<small class="ellipsis" title="' + esc(source + ' · ' + mime) + '">' + esc(source) + ' · ' + esc(mime) + '</small></span>' +
+        ib('artifactpreview', 'maximize-2', '打开预览', key, 'tiny ins-art-open') +
+        '<button type="button" class="icon ins-art-more" data-ins-art-more="' + esc(key) + '" title="更多操作" aria-label="更多操作" aria-haspopup="menu">' + icon('ellipsis') + '</button>' +
+        '</div>' +
+        '<details class="ins-art-inline"><summary>' + icon('chevron-right', 'arrow') + '<span>内联预览</span></summary>' +
+        '<div class="ins-art-body">' + artifactPreview(a) + '</div></details>' +
+        '</div>'
     }).join('') + '</section>').join('')
   if (!focus) return
   // 深链进入：仅展开目标产物，其余折叠，避免长列表滚动丢失位置。
@@ -618,37 +819,358 @@ function renderArtifactsPanel(box, items) {
       const detail = el.querySelector('details')
       if (detail) detail.open = false
     })
+    // 深链落点：把焦点交给目标产物主按钮（不改变滚动），再高亮提示。
+    const primary = target.querySelector('.ins-art-open') || target.querySelector('.ins-art-row')
+    if (primary) { primary.tabIndex = -1; primary.focus({ preventScroll: true }) }
     flash(target)
   })
 }
 
-// ── 终端页：多标签 + 环境/目录标识 + 断线重连 + 最大化 ─────────────────────
+// ── 终端页：多标签 + 环境/目录标识 + 断线重连 + 最大化 + 退出/失败保留 ──────
+// 会话级 UI 记忆：known=上次看到的终端；exited=已结束/失败终端的最后一屏与原因。
+const insTerminalMemo = new Map() // sessionId → { known: Set, exited: Map<terminalId, { text, kind, exitCode, reason, sequence }> }
+const insTerminalNotes = new Map() // terminalId → 尚未建立缓冲时收到的末屏文本
+function insTerminalState(owner) {
+  let memo = insTerminalMemo.get(owner)
+  if (!memo) { memo = { known: new Set(), exited: new Map() }; insTerminalMemo.set(owner, memo) }
+  return memo
+}
+function insTerminalText(tid, output) {
+  const tail = output ?? (terminalBuffers.get(tid)?.text || insTerminalNotes.get(tid) || window.TerminalModule?.tail?.(tid) || '')
+  return tail.replace(/\x1b\][^\x07]*\x07/g, '')
+    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+    .replace(/\r\n?/g, '\n').trimEnd().slice(-8000)
+}
+// Only the lifecycle event determines status. PTY output is untrusted display text.
+window.wyrmTerminalEnd = (owner, p) => {
+  const tid = p?.terminalId
+  if (!owner || !tid || !p.end) return
+  const memo = insTerminalState(owner)
+  const { kind, exitCode, reason } = p.end
+  if (memo.exited.get(tid)?.sequence >= p.sequence || terminalBuffers.get(tid)?.sequence > p.sequence) return
+  memo.known.delete(tid)
+  if (kind === 'closed') {
+    memo.exited.delete(tid)
+    window.TerminalModule?.forget?.(tid)
+  } else {
+    memo.exited.set(tid, { kind, exitCode, reason, sequence: p.sequence, text: insTerminalText(tid, p.output) })
+    while (memo.exited.size > 5) memo.exited.delete(memo.exited.keys().next().value)
+  }
+  insTerminalNotes.delete(tid)
+}
+function insTerminalEndCard(rec, tid, { compact = false } = {}) {
+  const titles = { exited: '终端已退出', lost: '连接已断开', failed: '终端启动失败' }
+  const icons = { exited: 'terminal', lost: 'wifi-off', failed: 'circle-alert' }
+  const title = titles[rec.kind] || '终端已结束'
+  const code = Number.isInteger(rec.exitCode) ? rec.exitCode : null
+  const reason = '退出码：' + (code ?? '未知') + (rec.reason ? ' · ' + rec.reason : '')
+  return '<div class="terminal-end' + (rec.kind === 'failed' || (code !== null && code !== 0) ? ' failed' : '') + '">' +
+    '<div class="terminal-end-head">' + icon(icons[rec.kind] || 'terminal') +
+    '<b class="grow ellipsis">' + esc(title) + '</b>' +
+    '<button type="button" class="btn outline tiny" data-ins-term-retry="' + esc(tid) + '" title="新建终端">' + icon('rotate-cw') + '重试</button>' +
+    (compact ? '' : '<button type="button" class="btn outline tiny" data-ins-term-dismiss="' + esc(tid) + '" title="清除这条记录">' + icon('x') + '清除</button>') +
+    '</div>' +
+    '<p class="terminal-end-reason">' + esc(reason) + '</p>' +
+    (rec.text ? '<pre class="terminal-retained" tabindex="0" aria-label="终端最后输出">' + esc(rec.text.slice(-8000)) + '</pre>' : '') +
+    '</div>'
+}
 function terminalPanelHtml(tabs, active) {
   const envId = envIdOf(s)
   const offline = !envReady(envId) && !envBusy(envId)
+  const memo = insTerminalState(id)
+  const live = new Set(tabs.map((t) => t.terminalId))
+  // 1) 已知但已不在服务器终端列表中的终端：保留最后一屏与退出/断开原因。
+  for (const tid of [...memo.known]) {
+    if (live.has(tid)) continue
+    memo.known.delete(tid)
+    // Older servers remove the tab without a structured end event.
+    if (!memo.exited.has(tid)) {
+      const fallback = { kind: 'unknown', text: insTerminalText(tid) }
+      memo.exited.set(tid, fallback)
+      const owner = id
+      // Reconnect may have missed the final event. Never revive dismissed records.
+      api('terminal_read', { terminalId: tid, lines: 500 }, owner).then((snapshot) => {
+        if (!snapshot.end || memo.exited.get(tid) !== fallback) return
+        window.wyrmTerminalEnd(owner, { terminalId: tid, ...snapshot })
+        if (id === owner && !draft && mode === 'chat' && panelMode === 'terminal' && !terminalId) void loadInspectorPanel()
+      }).catch(() => {}) // Old servers have no post-exit snapshot.
+    }
+    insTerminalNotes.delete(tid)
+    while (memo.exited.size > 5) memo.exited.delete(memo.exited.keys().next().value)
+  }
+  for (const t of tabs) {
+    if (t.failed && !memo.exited.has(t.terminalId)) {
+      memo.exited.set(t.terminalId, { text: insTerminalText(t.terminalId), kind: 'failed', reason: t.end?.reason })
+    }
+    memo.known.add(t.terminalId)
+  }
   const tabButtons = tabs.map((t, i) => {
     const on = terminalId === t.terminalId
     return '<span class="terminal-tab' + (on ? ' active' : '') + '">' +
       btn('terminalselect', '终端 ' + (i + 1), '', t.terminalId, t.cwd) +
-      ib('terminalclose', 'x', '关闭终端', t.terminalId, 'tiny') + '</span>'
+      ib('terminalclose', 'x', '关闭终端 ' + (i + 1), t.terminalId, 'tiny') + '</span>'
   }).join('')
-  return '<div class="terminal-bar">' + tabButtons +
+  const activeFailed = active?.failed ? memo.exited.get(active.terminalId) || { text: '', kind: 'failed' } : null
+  const exitedList = [...memo.exited.entries()].filter(([tid]) => !tabs.some((t) => t.terminalId === tid))
+  const latestExited = exitedList.length ? exitedList[exitedList.length - 1] : null
+  let body = ''
+  if (activeFailed) body = insTerminalEndCard(activeFailed, active.terminalId)
+  else if (terminalId && active) body = '<div class="terminal-output terminal-xterm" data-terminal="' + esc(terminalId) + '" role="terminal" aria-label="交互终端"></div>'
+  else if (!tabs.length) {
+    body = latestExited
+      ? insTerminalEndCard(latestExited[1], latestExited[0])
+      : '<p class="ins-empty">' + icon('terminal') + '暂无终端' + btn('terminalnew', icon('plus') + '新建终端', 'ins-link') + '</p>'
+  }
+  const past = tabs.length && exitedList.length
+    ? '<details class="terminal-past"><summary>' + icon('history') + '已结束的终端 · ' + exitedList.length + '</summary>' +
+      exitedList.map(([tid, rec]) => insTerminalEndCard(rec, tid)).join('') + '</details>'
+    : ''
+  return '<div class="terminal-bar">' +
+    '<div class="terminal-tabs">' + tabButtons + '</div>' +
     ib('terminalnew', 'plus', '新终端', '', 'tiny') +
-    '<span class="grow"></span>' +
-    ib('terminalclear', 'eraser', '清屏', '', 'tiny') +
+    (active && !active.failed ? ib('terminalclear', 'eraser', '清屏', '', 'tiny') : '') +
     ib('terminalmax', terminalMax ? 'minimize-2' : 'maximize-2', terminalMax ? '还原' : '最大化终端', '', 'tiny') +
     '</div>' +
     '<div class="terminal-meta"><span>' + icon(envIcon(envOf(envId)?.type)) + esc(envName(envId)) + envDot(envId) + '</span>' +
-    '<span class="ellipsis" title="' + esc(active?.cwd || s.cwd) + '">' + icon('folder') + esc(active?.cwd || s.cwd) + '</span></div>' +
-    (active && active.cwd !== s.cwd ? '<p class="hint">终端仍在旧目录：' + esc(active.cwd) + '。可新建终端进入当前目录。</p>' : '') +
+    '<span title="' + esc(active?.cwd || s.cwd) + '">' + icon('folder') + '<span class="terminal-path">' + esc(active?.cwd || s.cwd) + '</span></span></div>' +
+    (active && !active.failed && active.cwd !== s.cwd ? '<p class="hint">终端仍在旧目录：' + esc(active.cwd) + '。可新建终端进入当前目录。</p>' : '') +
     (offline ? '<div class="ins-notice warn">' + icon('wifi-off') +
       '<div class="grow"><b>环境未连接</b><p>终端不可用，历史输出仍可查看。</p></div>' +
       ib('envreconnect', 'rotate-cw', '重连环境', envId, 'tiny') + '</div>' : '') +
-    (terminalId
-      ? '<div class="terminal-output terminal-xterm" data-terminal="' + esc(terminalId) + '" role="terminal" aria-label="交互终端"></div>'
-      : '<p class="ins-empty">打开一个交互终端。终端由你直接控制，模型不会自动读取输出。</p>')
+    body + past
+}
+// 供 app.js terminalPatch 在缓冲尚未建立时转交提示（启动失败/退出说明）。
+window.wyrmTerminalNotice = (p) => {
+  if (!p?.terminalId || p.end || typeof p.data !== 'string') return
+  insTerminalNotes.set(p.terminalId, ((insTerminalNotes.get(p.terminalId) || '') + p.data).slice(-8000))
+  if (insTerminalNotes.size > 40) insTerminalNotes.delete(insTerminalNotes.keys().next().value)
 }
 function applyTerminalMax() {
   layout.classList.toggle('terminal-max', terminalMax)
   if (terminalMax) layout.classList.remove('rightOff')
+}
+
+// ── 执行条深链：概览分区跳转 / 失败定位错误消息 ────────────────────────────
+// 元素用 data-ins-jump 而不是 data-a，避免与 app.js 的动作分发重复。
+document.addEventListener('click', (e) => {
+  const jump = e.target.closest?.('[data-ins-jump]')
+  if (!jump || draft || mode !== 'chat' || !s) return
+  const kind = jump.dataset.insJump
+  if (kind === 'error') {
+    const errors = [...document.querySelectorAll('#messages .md.error')]
+    const last = errors[errors.length - 1]
+    if (last) { last.scrollIntoView({ block: 'center', behavior: 'smooth' }); flash(last); return }
+  }
+  if (panelMode !== 'overview') {
+    capturePanelScroll()
+    if (panelMode === 'files') stashFileView(id)
+    panelMemory.set(id, 'overview')
+    panelMode = 'overview'
+    if (terminalMax) { terminalMax = false; applyTerminalMax() }
+    insFocusKey = 'tab:overview'
+    inspector()
+  }
+  if (kind === 'overview') {
+    const box = $('#inspector .overview-scroll')
+    if (box) { box.scrollTop = 0; panelScrollMemory.set(id + '::overview', 0) }
+    return
+  }
+  const section = $('#inspector [data-ins-section="' + CSS.escape(kind) + '"]')
+  const box = $('#inspector .overview-scroll')
+  if (!section || !box) return
+  const top = section.getBoundingClientRect().top - box.getBoundingClientRect().top + box.scrollTop
+  box.scrollTop = Math.max(0, top)
+  panelScrollMemory.set(id + '::overview', box.scrollTop)
+  const head = section.querySelector('.ins-head h3') || section
+  if (!head.hasAttribute('tabindex')) head.tabIndex = -1
+  head.focus?.({ preventScroll: true })
+})
+
+// ── 执行页交互：回到当前步骤 / 手动滚动停止跟随 / 产物更多菜单 / 分支任务 / 终端记录 ──
+document.addEventListener('click', async (e) => {
+  if (draft || !s) return
+  const locate = e.target.closest?.('[data-ins-plan-locate]')
+  if (locate) { e.preventDefault(); locateCurrentPlanStep(); return }
+  const more = e.target.closest?.('[data-ins-art-more]')
+  if (more) {
+    e.preventDefault()
+    const key = more.dataset.insArtMore || ''
+    const art = (typeof panelArtifacts !== 'undefined' ? panelArtifacts : [])[Number(key.slice(4))]
+    if (!art) return
+    const mime = artifactMime(art)
+    const items = [{ label: '打开预览', icon: 'maximize-2', action: 'artifactpreview', value: key }]
+    if (mime === 'application/vnd.wyrm.report+json') items.push({ label: '导出报告与来源', icon: 'file-down', action: 'exportreport', value: key })
+    if (art.content == null && art.uri) items.push({ label: '复制文件引用', icon: 'copy', action: 'copyuri', value: key })
+    else {
+      items.push({ label: '下载产物', icon: 'download', action: 'download', value: key })
+      items.push({ label: '添加到对话', icon: 'paperclip', action: 'attachart', value: key })
+    }
+    items.push({ divider: true }, { label: '定位来源', icon: 'locate-fixed', action: 'artsource', value: key })
+    if (typeof openMenu === 'function') openMenu(items, more, 'artifact-menu')
+    return
+  }
+  const branchTask = e.target.closest?.('[data-ins-branch-task]')
+  if (branchTask) {
+    e.preventDefault()
+    const op = branchTask.dataset.insBranchTask
+    const target = branchTask.dataset.v || s.id
+    try {
+      if (op === 'run') { await api('branch_task_run', { sessionId: target }); toast('分支任务已开始') }
+      else if (op === 'clear') { await api('branch_task_clear', { sessionId: target }); toast('已清除分支任务') }
+      if (typeof render === 'function') render()
+    } catch (error) { toast(error.message) }
+    return
+  }
+  const retry = e.target.closest?.('[data-ins-term-retry]')
+  if (retry) {
+    e.preventDefault()
+    const owner = id
+    try {
+      const t = await api('terminal_open', {})
+      if (id !== owner) return
+      terminalId = t.terminalId
+      // 清掉本地残留的 failed 占位（服务器端不存在）与已确认重试的旧失败记录，再登记新终端。
+      const oldId = retry.dataset.insTermRetry
+      data.terminals = (data.terminals || []).filter((tab) => tab.terminalId !== oldId || !tab.failed)
+      const memo = insTerminalMemo.get(owner)
+      if (memo?.exited.get(oldId)?.kind === 'failed') memo.exited.delete(oldId)
+      memo?.known.delete(oldId)
+      insTerminalNotes.delete(oldId)
+      if (t.end) window.wyrmTerminalEnd(owner, t)
+      else if (!data.terminals.some((tab) => tab.terminalId === terminalId)) data.terminals.push({ ...t, sessionId: owner })
+      if (typeof loadInspectorPanel === 'function') await loadInspectorPanel()
+    } catch (error) { toast(error.message) }
+    return
+  }
+  const dismiss = e.target.closest?.('[data-ins-term-dismiss]')
+  if (dismiss) {
+    e.preventDefault()
+    const tid = dismiss.dataset.insTermDismiss
+    const memo = insTerminalMemo.get(id)
+    memo?.exited.delete(tid)
+    memo?.known.delete(tid)
+    insTerminalNotes.delete(tid)
+    window.TerminalModule?.forget?.(tid)
+    if (typeof loadInspectorPanel === 'function') void loadInspectorPanel()
+  }
+})
+// 用户手动滚动执行页时停止计划自动跟随（程序滚动不触发这些事件）。
+function isManualScrollKey(e) {
+  return ['PageUp', 'PageDown', 'Home', 'End', 'ArrowUp', 'ArrowDown', ' '].includes(e.key)
+}
+document.addEventListener('wheel', (e) => {
+  if (e.target?.closest?.('#inspector .overview-scroll')) markPlanManualScroll()
+}, { capture: true, passive: true })
+document.addEventListener('touchmove', (e) => {
+  if (e.target?.closest?.('#inspector .overview-scroll')) markPlanManualScroll()
+}, { capture: true, passive: true })
+document.addEventListener('pointerdown', (e) => {
+  // 点在滚动容器本身（滚动条/空白）也算用户接管滚动。
+  if (e.target?.matches?.('#inspector .overview-scroll')) markPlanManualScroll()
+}, true)
+document.addEventListener('keydown', (e) => {
+  if (!isManualScrollKey(e)) return
+  const box = document.querySelector('#inspector .overview-scroll')
+  if (box && (e.target === box || e.target?.closest?.('#inspector .overview-scroll'))) markPlanManualScroll()
+}, true)
+
+// ── 焦点保持：检查器重绘后把焦点还给同一控件 / 当前标签页 ──────────────────
+// 仅记录可稳定定位的控件（动作按钮、变更控件、标签页）；预览内临时按钮不覆盖。
+let insFocusKey = '', insFocusTimer = 0
+function insFocusableKey(el) {
+  if (!el?.closest || !el.closest('#inspector')) return ''
+  if (el.matches('.inspector-tab')) return 'tab:' + (el.dataset.v || '')
+  if (el.dataset?.a) return 'a:' + el.dataset.a + ':' + (el.dataset.v || '')
+  if (el.dataset?.change) return 'change:' + el.dataset.change + ':' + (el.dataset.value || '')
+  return ''
+}
+function findInsFocus(key) {
+  const root = $('#inspector')
+  if (!root || !key) return null
+  if (key.startsWith('tab:')) {
+    const v = key.slice(4)
+    return root.querySelector('.inspector-tab[data-v="' + CSS.escape(v) + '"]') || root.querySelector('.inspector-tab.active')
+  }
+  const parts = key.split(':')
+  const kind = parts.shift()
+  const name = parts.shift()
+  const value = parts.join(':')
+  if (kind === 'a') return root.querySelector('[data-a="' + CSS.escape(name) + '"][data-v="' + CSS.escape(value) + '"]')
+  if (kind === 'change') return root.querySelector('[data-change="' + CSS.escape(name) + '"][data-value="' + CSS.escape(value) + '"]')
+  return null
+}
+function scheduleInsFocusFallback() {
+  if (insFocusTimer) return
+  insFocusTimer = setTimeout(() => {
+    insFocusTimer = 0
+    if (!insFocusKey) return
+    const active = document.activeElement
+    if (active && active !== document.body && active !== document.documentElement) return
+    $('#inspector .inspector-tab.active')?.focus({ preventScroll: true })
+    insFocusKey = ''
+  }, 600)
+}
+document.addEventListener('focusin', (e) => {
+  const key = insFocusableKey(e.target)
+  if (key) { insFocusKey = key; clearTimeout(insFocusTimer); insFocusTimer = 0; return }
+  // 预览面板内的工具栏/文件树按钮是临时控件：保留之前记录的面板焦点（关闭预览后回到原文件行/标签）。
+  if (e.target?.closest?.('#inspector .preview-panel')) return
+  if (!e.target?.closest?.('#inspector')) insFocusKey = ''
+}, true)
+document.addEventListener('pointerdown', (e) => {
+  if (!e.target?.closest?.('#inspector')) { insFocusKey = ''; clearTimeout(insFocusTimer); insFocusTimer = 0 }
+}, true)
+document.addEventListener('focusout', (e) => {
+  // 焦点被移除（重绘）时 activeElement 会落回 body；由 MutationObserver 接手恢复。
+  if (e.relatedTarget && !e.relatedTarget.closest?.('#inspector')) { insFocusKey = ''; clearTimeout(insFocusTimer); insFocusTimer = 0 }
+}, true)
+// 注意：本文件先于 app.js 加载，顶层不能调用 app.js 定义的 $；直接用 DOM API。
+const insRoot = document.getElementById('inspector')
+if (insRoot) new MutationObserver(() => {
+  if (!insFocusKey || mode !== 'chat' || !$('#inspector')) return
+  const active = document.activeElement
+  // 焦点仍在页面内（用户正在别处输入，或浏览器/代码已把焦点交给新控件）时不抢。
+  if (active && active !== document.body && active !== document.documentElement) return
+  const target = findInsFocus(insFocusKey)
+  if (target) {
+    clearTimeout(insFocusTimer); insFocusTimer = 0
+    target.focus({ preventScroll: true })
+  } else scheduleInsFocusFallback()
+}).observe(insRoot, { childList: true, subtree: true })
+
+// 键盘操作标签页：←/→/Home/End 切换并保持焦点；切换后由上面的观察器恢复焦点。
+document.addEventListener('keydown', (e) => {
+  const tab = e.target?.closest?.('.inspector-tab')
+  if (!tab || e.altKey || e.ctrlKey || e.metaKey) return
+  const tabs = [...document.querySelectorAll('#inspector .inspector-tab')]
+  const index = tabs.indexOf(tab)
+  if (index < 0) return
+  let next = -1
+  if (e.key === 'ArrowRight') next = (index + 1) % tabs.length
+  else if (e.key === 'ArrowLeft') next = (index - 1 + tabs.length) % tabs.length
+  else if (e.key === 'Home') next = 0
+  else if (e.key === 'End') next = tabs.length - 1
+  if (next < 0) return
+  e.preventDefault()
+  const target = tabs[next]
+  insFocusKey = 'tab:' + (target.dataset.v || '')
+  target.click()
+}, true)
+
+// 供 app.js 在非概览页收到 plan_updated 等事件时原地刷新执行条（不重绘面板、不丢滚动/焦点）。
+window.refreshInspectorExecBar = () => {
+  const el = $('#inspector [data-ins-exec]')
+  if (!el || draft || mode !== 'chat' || !s) return
+  el.outerHTML = insExecBar()
+  const progress = $('#inspector [data-plan-run]')
+  if (progress && progress.dataset.planRun !== insRunState().state.key) {
+    const group = progress.closest('[data-ins-section="plan"]')
+    const focused = group.contains(document.activeElement) ? [...group.querySelectorAll('button')].indexOf(document.activeElement) : -1
+    group.outerHTML = insPlanGroup()
+    const next = $('#inspector [data-ins-section="plan"]')
+    localIcons(next)
+    if (focused >= 0) next.querySelectorAll('button')[focused]?.focus({ preventScroll: true })
+  }
+  localIcons($('#inspector .ins-top'))
+  updateNavBadges()
 }

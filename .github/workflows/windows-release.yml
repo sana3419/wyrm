@@ -1,15 +1,41 @@
-name: Windows release
+name: Dual-platform release (Windows + Android)
 
 on:
   push:
+    branches:
+      - 'release/v*'
     tags:
       - 'v*'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Verify ref matches root package version
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(node -e "console.log(require('./package.json').version)")"
+          REF="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_REF}" = "refs/tags/${REF}" ]; then
+            EXPECTED="v${VERSION}"
+            KIND="tag"
+          else
+            EXPECTED="release/v${VERSION}"
+            KIND="branch"
+          fi
+          if [ "${REF}" != "${EXPECTED}" ]; then
+            echo "::error::${KIND} '${REF}' does not match root package.json version '${VERSION}' (expected '${EXPECTED}'); refusing to build/publish."
+            exit 1
+          fi
+          echo "${KIND} ${REF} matches root package.json version ${VERSION}"
+
+  build-windows:
+    needs: verify
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
@@ -22,15 +48,111 @@ jobs:
           cache-dependency-path: bridge/go.sum
       - run: npm ci
       - run: npm run dist:win:all
-      - name: Publish GitHub Release
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-dist
+          path: |
+            release/*.exe
+            release/*.blockmap
+            release/latest.yml
+          if-no-files-found: error
+
+  build-android:
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - uses: actions/setup-java@v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Android SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [ -z "${SDK}" ] || [ ! -d "${SDK}" ]; then
+            echo "::error::未找到预装 Android SDK（ANDROID_HOME/ANDROID_SDK_ROOT）"
+            exit 1
+          fi
+          echo "Android SDK: ${SDK}"
+          ls -1 "${SDK}/platforms" "${SDK}/build-tools"
+      - name: Build Wyrm Remote APK (ephemeral signing)
+        shell: bash
+        run: bash mobile/android/build.sh --out dist
+      - name: Verify APK signature
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          APKSIGNER="$(ls -1 "$SDK"/build-tools/*/apksigner | sort -V | tail -n 1)"
+          APK="$(ls -1 dist/Wyrm-Remote-*-android.apk | head -n 1)"
+          "$APKSIGNER" verify --verbose --print-certs "$APK"
+          ( cd dist && sha256sum "$(basename "$APK")" > "$(basename "$APK").sha256" )
+      - name: Upload Android artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-dist
+          path: |
+            dist/Wyrm-Remote-*-android.apk
+            dist/Wyrm-Remote-*-android.apk.sha256
+          if-no-files-found: error
+
+  publish:
+    needs: [build-windows, build-android]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-dist
+          path: release-assets
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-dist
+          path: release-assets
+      - name: Assemble SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          rm -f SHA256SUMS
+          for f in *.exe *.blockmap latest.yml *.apk; do [ -f "$f" ] && sha256sum "$f" >> SHA256SUMS; done
+          cat SHA256SUMS
+      - name: Verify release assets (all required files exist, non-empty, version and checksums match)
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(node -e "console.log(require('./package.json').version)")"
+          cd release-assets
+          fail() { echo "::error::$1"; exit 1; }
+          for f in "Wyrm-Setup-${VERSION}-x64.exe" "Wyrm-Portable-${VERSION}-x64.exe" "Wyrm-Setup-${VERSION}-x64.exe.blockmap" "latest.yml" "Wyrm-Remote-${VERSION}-android.apk" "SHA256SUMS"; do
+            [ -f "$f" ] || fail "缺少发布产物：$f"
+            [ -s "$f" ] || fail "发布产物为空：$f"
+          done
+          grep -q "^version: ${VERSION}$" latest.yml || fail "latest.yml 版本与 package.json (${VERSION}) 不一致"
+          sha256sum -c SHA256SUMS >/dev/null || fail "SHA256SUMS 校验失败"
+          echo "发布产物齐全且校验通过：Setup、Portable、Setup blockmap、latest.yml、APK、SHA256SUMS (v${VERSION})"
+      - name: Publish GitHub Release (draft first, never overwrite existing release)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        shell: pwsh
+        shell: bash
         run: |
-          $tag = $env:GITHUB_REF_NAME
-          gh release view $tag 2>$null
-          if ($LASTEXITCODE -ne 0) {
-            gh release create $tag --title "Wyrm $tag" --generate-notes
-          }
-          $files = @(Get-ChildItem release -File | Where-Object { $_.Extension -in '.exe', '.blockmap' -or $_.Name -eq 'latest.yml' } | ForEach-Object { $_.FullName })
-          gh release upload $tag $files --clobber
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          # 禁止覆盖已存在的同名正式版本（含草稿）：已存在即失败，不修改既有发布。
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "::error::Release ${tag} 已存在，拒绝覆盖既有正式版本。"
+            exit 1
+          fi
+          # 先创建草稿并上传全部附件（Windows Setup/Portable、blockmap、latest.yml、APK、SHA256SUMS），全部成功后才公开；任何一步失败都停留在草稿，不发布半个版本。
+          gh release create "$tag" --draft --title "Wyrm $tag" --generate-notes
+          gh release upload "$tag" release-assets/* --clobber
+          gh release edit "$tag" --draft=false --latest

@@ -9,6 +9,43 @@ export { createMailbox, conversationRoot } from './mailbox.mjs';
 export * from "./plan.js";
 export { risk, Scheduler };
 export { loadHooks, runHooks } from './hooks.mjs';
+
+type RuntimeEvent = {
+    id: string;
+    version: number;
+    type: string;
+    timestamp: string;
+    sequence: number;
+    sessionId: string;
+    payload: unknown;
+};
+type ChildPermission = 'inherit' | 'read' | 'ask' | 'full';
+type PresetSnapshot = {
+    id: string;
+    name: string;
+    version: number;
+    model: string;
+    effort: string;
+    permission: ChildPermission;
+    systemPrompt: string;
+    outputFormat: string;
+};
+type ReviewOptions = {
+    name?: string;
+    permission?: ChildPermission;
+    presetId?: string;
+    presetSnapshot?: PresetSnapshot;
+};
+type DispatchOptions = ReviewOptions & {
+    web?: boolean;
+    signal?: AbortSignal;
+    controller?: AbortController;
+    stepId?: string;
+    runId?: string;
+    nodeId?: string;
+    role?: string;
+    model?: string;
+};
 // Shared child execution policy: `permission` is the effective permission already
 // computed by dispatch (read when read-only / plan unapproved / requested read).
 // Both the SDK child path and the workbench offline child path use this so a
@@ -30,12 +67,12 @@ export function composePresetTask(preset, task) {
 }
 export class EventBus {
     sequence = 0;
-    listeners = new Set();
-    subscribe(fn) {
+    listeners = new Set<(event: RuntimeEvent) => void>();
+    subscribe(fn: (event: RuntimeEvent) => void) {
         this.listeners.add(fn);
         return () => this.listeners.delete(fn);
     }
-    envelope(type, sessionId, payload) {
+    envelope(type: string, sessionId: string, payload: unknown): RuntimeEvent {
         return {
             id: uid(),
             version: 1,
@@ -46,7 +83,7 @@ export class EventBus {
             payload,
         };
     }
-    publish(type, sessionId, payload) {
+    publish(type: string, sessionId: string, payload: unknown) {
         const event = this.envelope(type, sessionId, structuredClone(payload));
         for (const listener of this.listeners) {
             try {
@@ -279,7 +316,7 @@ export class AgentRuntime {
     signal(other) {
         return other ? AbortSignal.any([this.lifetime.signal, other]) : this.lifetime.signal;
     }
-    async review(task, stepId, signal, { name, permission = 'inherit', presetId, presetSnapshot } = {}) {
+    async review(task, stepId, signal, { name, permission = 'inherit', presetId, presetSnapshot }: ReviewOptions = {}) {
         check(!name || (typeof name === 'string' && name.trim().length <= 32), '名称最多 32 个字符');
         // UI/斜杠命令会带快照；主 Agent 工具只传 presetId，由运行时统一解析。
         if (presetId && !presetSnapshot && this.options.resolvePresetSnapshot) {
@@ -291,7 +328,7 @@ export class AgentRuntime {
         const child = await this.dispatch(task, stepId, signal, { name, permission, presetId, presetSnapshot });
         return '子代理「' + child.name + '」任务结果（' + child.id + '）\n' + child.log;
     }
-    async dispatch(task, stepId, signal, opts = {}) {
+    async dispatch(task, stepId, signal, opts: DispatchOptions = {}) {
         check(!this.closed && !this.readOnly && task.trim(), '只读、已关闭的会话或空任务');
         // Unified permission computation for every spawn path (model tool, manual
         // start_child, /review, workflow host.spawn): a child never exceeds its

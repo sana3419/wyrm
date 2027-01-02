@@ -1,7 +1,20 @@
 import { Type } from 'typebox';
+
+type NativeToolResult = {
+    content: Array<{ type: string; text: string }>;
+    details: Record<string, unknown>;
+};
+type NativeTool = {
+    name: string;
+    label: string;
+    description: string;
+    executionMode?: 'sequential' | 'parallel';
+    parameters: object;
+    execute: (id: string, params: any, signal?: AbortSignal) => Promise<NativeToolResult>;
+};
 const answer = (text) => ({ content: [{ type: 'text', text }], details: {} });
 export function nativeTools(host) {
-    const tools = [
+    const tools: NativeTool[] = [
         {
             name: 'search_workflows',
             label: '搜索工作流',

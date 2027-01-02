@@ -300,28 +300,39 @@ async function attAddFiles(files, source = 'local') {
   }
 }
 // 工作区文件 → 附件引用（source:'workspace'，读原文件内容入 Host 存储）。
-async function attAddWorkspaceFile(path, filePreviewHint = null) {
-  if (!s || !path) return
+async function attAddWorkspaceFile(path, filePreviewHint = null, options = {}) {
+  if (!s || !path) return { ok: false, error: '附件不可用' }
   const target = attList()
   const fromDraft = !!draft
   const ownerSession = id
   const envId = envIdOf(s)
+  const originKey = options.originKey || ''
+  if (originKey) {
+    const existing = target.find((x) => x && x.originKey === originKey)
+    if (existing) return { ok: true, duplicate: true, id: existing.id || '', status: existing.status || '', entry: existing }
+  }
   const entry = {
     uid: crypto.randomUUID(),
-    name: String(path).split(/[\\/]/).filter(Boolean).pop() || path,
+    name: options.name || String(path).split(/[\\/]/).filter(Boolean).pop() || path,
     mimeType: 'application/octet-stream',
     size: 0,
     source: 'workspace',
     originalPath: path,
     status: 'uploading',
   }
+  if (originKey) entry.originKey = originKey
   target.push(entry)
   attInflight.add(entry.uid)
   attRefresh()
   try {
     const file = await api('download_file', { relativePath: path })
+    if (options.validateMime && !options.validateMime(file.mime)) {
+      const err = Error('仅支持 PNG/JPEG/GIF/WebP/BMP 图片')
+      err.code = 'UNSUPPORTED_IMAGE'
+      throw err
+    }
     const meta = await api('attachment_add', {
-      name: file.name,
+      name: entry.name,
       mimeType: file.mime,
       data: file.data,
       source: 'workspace',
@@ -333,31 +344,79 @@ async function attAddWorkspaceFile(path, filePreviewHint = null) {
       attInflight.delete(entry.uid)
       if (attPatchStoredDraft(entry.uid, patch)) attRefresh()
       else attDropOrphan(meta.id, entry)
-      return
+      return { ok: false, detached: true, id: meta.id }
     }
     Object.assign(entry, patch)
+    if (options.dedupeId) {
+      const duplicate = target.find((x) => x && x !== entry && x.id === entry.id)
+      if (duplicate) {
+        const at = target.indexOf(entry)
+        if (at >= 0) target.splice(at, 1)
+        attInflight.delete(entry.uid)
+        attRefresh()
+        return { ok: true, duplicate: true, id: entry.id, entry: duplicate }
+      }
+    }
     if (attIsImage(entry)) {
       const uri = filePreviewHint?.image || 'data:' + meta.mimeType + ';base64,' + file.data
       attThumbCache.set(meta.id, uri)
     }
+    attInflight.delete(entry.uid)
+    attRefresh()
+    return { ok: true, id: entry.id, entry }
   } catch (error) {
     entry.status = 'error'
     entry.error = error.message || '读取工作区文件失败'
     entry.retry = { kind: 'workspace', path }
     if (attTargetDetached(target, fromDraft, ownerSession) || !target.includes(entry)) { if (attPatchStoredDraft(entry.uid, { status: 'error', error: entry.error, retry: entry.retry })) attRefresh() }
+    attInflight.delete(entry.uid)
+    attRefresh()
+    return { ok: false, error: entry.error, code: error.code || '', entry }
   }
-  attInflight.delete(entry.uid)
+}
+// 历史/已有附件 → 待发送附件（不重复上传，直接复用 Host 附件 id）。
+function attAddExistingAttachment(meta, options = {}) {
+  if (!meta?.id) return { ok: false, error: '附件不可用' }
+  const target = attList()
+  const originKey = options.originKey || ''
+  if (originKey) {
+    const existing = target.find((x) => x && x.originKey === originKey)
+    if (existing) return { ok: true, duplicate: true, id: existing.id || '', status: existing.status || '', entry: existing }
+  }
+  const existingId = target.find((x) => x && x.id === meta.id)
+  if (existingId) return { ok: true, duplicate: true, id: meta.id, status: existingId.status || '', entry: existingId }
+  const entry = {
+    uid: crypto.randomUUID(),
+    id: meta.id,
+    name: options.name || meta.name || '附件',
+    mimeType: meta.mimeType || 'application/octet-stream',
+    size: meta.size || 0,
+    source: 'attachment',
+    status: 'ready',
+  }
+  if (originKey) entry.originKey = originKey
+  target.push(entry)
   attRefresh()
+  return { ok: true, id: entry.id, entry }
 }
 // 产物 → 附件（source:'artifact'）。文本产物直接编码；二进制 base64 产物原样入库。
-async function attAddArtifact(art) {
-  if (!art) return toast('产物不可用')
+async function attAddArtifact(art, options = {}) {
+  if (!art) {
+    if (typeof toast === 'function') toast('产物不可用')
+    return { ok: false, error: '产物不可用' }
+  }
   const target = attList()
   const fromDraft = !!draft
   const ownerSession = id
   const envId = envIdOf(s)
-  const name = art.meta?.name || (typeof artifactName === 'function' ? artifactName(art) : art.type) || '产物'
+  const originKey = options.originKey || ''
+  if (originKey) {
+    const existing = target.find((x) => x && x.originKey === originKey)
+    if (existing) return { ok: true, duplicate: true, id: existing.id || '', status: existing.status || '', entry: existing }
+  }
+  const name = options.name || art.meta?.name || (typeof artifactName === 'function' ? artifactName(art) : art.type) || '产物'
   const entry = { uid: crypto.randomUUID(), name, mimeType: 'application/octet-stream', size: 0, source: 'artifact', status: 'uploading' }
+  if (originKey) entry.originKey = originKey
   target.push(entry)
   attInflight.add(entry.uid)
   attRefresh()
@@ -382,10 +441,23 @@ async function attAddArtifact(art) {
       attInflight.delete(entry.uid)
       if (attPatchStoredDraft(entry.uid, patch)) attRefresh()
       else attDropOrphan(meta.id, entry)
-      return
+      return { ok: false, detached: true, id: meta.id }
     }
     Object.assign(entry, patch)
+    if (options.dedupeId) {
+      const duplicate = target.find((x) => x && x !== entry && x.id === entry.id)
+      if (duplicate) {
+        const at = target.indexOf(entry)
+        if (at >= 0) target.splice(at, 1)
+        attInflight.delete(entry.uid)
+        attRefresh()
+        return { ok: true, duplicate: true, id: entry.id, entry: duplicate }
+      }
+    }
     if (attIsImage(entry)) attThumbCache.set(meta.id, 'data:' + meta.mimeType + ';base64,' + data)
+    attInflight.delete(entry.uid)
+    attRefresh()
+    return { ok: true, id: entry.id, entry }
   } catch (error) {
     entry.status = 'error'
     entry.error = error.message || '添加产物失败'
@@ -401,9 +473,10 @@ async function attAddArtifact(art) {
       const patch = { status: 'error', error: entry.error, ...(entry.retry ? { retry: entry.retry } : {}) }
       if (attPatchStoredDraft(entry.uid, patch)) attRefresh()
     }
+    attInflight.delete(entry.uid)
+    attRefresh()
+    return { ok: false, error: entry.error, entry }
   }
-  attInflight.delete(entry.uid)
-  attRefresh()
 }
 async function attRetry(uid) {
   const target = attList()
@@ -465,7 +538,7 @@ function attChipHtml(a) {
     ? (a.status === 'reading' ? '读取中' + (a.progress ? ' ' + a.progress + '%' : '…') : '准备中…')
     : failed
       ? esc(a.error || '添加失败')
-      : attSize(a.size) + (a.source && a.source !== 'local' && a.source !== 'clipboard' ? ' · ' + (a.source === 'workspace' ? '工作区' : a.source === 'artifact' ? '产物' : esc(a.source)) : '')
+      : attSize(a.size) + (a.source && a.source !== 'local' && a.source !== 'clipboard' ? ' · ' + (a.source === 'workspace' ? '工作区' : a.source === 'artifact' ? '产物' : a.source === 'attachment' ? '历史附件' : esc(a.source)) : '')
   const click = failed ? 'attretry' : a.id ? 'attpreview' : ''
   return (
     '<div class="att-chip' + (failed ? ' failed' : '') + (busy ? ' busy' : '') + '" data-uid="' + esc(a.uid) + '">' +
@@ -636,7 +709,7 @@ async function attPreview(ref) {
   } else {
     body = '<p class="hint">二进制附件，暂不支持在线预览，可下载查看。</p>'
   }
-  const sourceLabel = { local: '本地文件', clipboard: '剪贴板', workspace: '工作区文件', artifact: '产物' }[meta.source] || meta.source
+  const sourceLabel = { local: '本地文件', clipboard: '剪贴板', workspace: '工作区文件', artifact: '产物', attachment: '历史附件' }[meta.source] || meta.source
   show(
     meta.name,
     '<p class="hint att-preview-meta">' + esc(meta.mimeType) + ' · ' + attSize(r.size) + ' · ' + esc(sourceLabel || '') +

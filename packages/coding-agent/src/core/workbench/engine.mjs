@@ -479,6 +479,7 @@ export async function engine(home, workflows, registry) {
     const result = {
       contextWindow, model: s.model, tokens: null, messages: s.messages.length,
       percent: null, compactPercent: s.compactPercent ?? null, threshold: null,
+      usageTokens: null, trailingTokens: null, sections: null, hasSummary: false,
     }
     if (!contextWindow) return result
     const definition = runtime.getModel(s.model.split('/')[0], s.model.slice(s.model.indexOf('/') + 1))
@@ -503,6 +504,10 @@ export async function engine(home, workflows, registry) {
     const estimate = estimateProjectedContextTokens(projection, branch)
     if (!projection.messages.length) return result
     const system = getCurrentSystemMessage(projection.messages)
+    // 仅暴露 system prompt 分段名称与字符长度（不含正文），供上下文解释固定项使用。
+    const sectionInfo = system
+      ? { names: Object.keys(system.sections || {}), chars: Object.fromEntries(Object.entries(system.sections || {}).map(([k, v]) => [k, typeof v === 'string' ? v.length : 0])) }
+      : null
     const groups = { tools: [], mcp: [], skills: [] }
     const weights = new Map()
     const add = (key, n) => { if (n > 0) weights.set(key, (weights.get(key) || 0) + n) }
@@ -539,11 +544,16 @@ export async function engine(home, workflows, registry) {
       if (cumulative > assigned) parts.push({ key, tokens: cumulative - assigned })
       assigned = cumulative
     }
+    const latestCompaction = sdk.getLatestCompactionEntry(branch)
     return { ...result, tokens, percent: 100 * tokens / contextWindow, parts, groups,
       measured: estimate.lastUsageIndex !== null,
-      afterCompaction: estimate.lastUsageIndex === null && !!sdk.getLatestCompactionEntry(branch) }
+      usageTokens: estimate.lastUsageIndex !== null ? estimate.usageTokens : null,
+      trailingTokens: estimate.lastUsageIndex !== null ? estimate.trailingTokens : null,
+      sections: sectionInfo,
+      hasSummary: !!latestCompaction,
+      afterCompaction: estimate.lastUsageIndex === null && !!latestCompaction }
   }
-  async function open(s, { changed, ask, config, scheduler, onEvent, hooks, turnMessage, mailbox, createBranch, environments, management, listBranches, waitBranch, stopBranch, agentPresets, resolvePresetSnapshot, systemPrompt }, readonly = false) {
+  async function open(s, { changed, ask, config, scheduler, onEvent, hooks, turnMessage, mailbox, createBranch, environments, management, listBranches, waitBranch, stopBranch, agentPresets, resolvePresetSnapshot, systemPrompt, projectFiles }, readonly = false) {
     const cwd = s.cwd
     // 'web' keeps the session read-only but adds the open web research contract.
     const web = readonly === 'web'
@@ -587,6 +597,12 @@ export async function engine(home, workflows, registry) {
       : ro
         ? []
         : await businessFactories(registry)
+    // 项目规则注入：仅通过受控 agentsFilesOverride 提供（保持 projectTrusted:false / noContextFiles:true / noExtensions:true）。
+    // 规则只作为项目指令上下文进入 system prompt 的 project_context 段，不改变工具、权限或系统提示来源。
+    const projectContextFiles = Array.isArray(projectFiles)
+      ? projectFiles.filter((f) => f && typeof f.path === 'string' && typeof f.content === 'string').map(({ path: file, content }) => ({ path: file, content }))
+      : null
+    const agentsFilesOverride = projectContextFiles ? () => ({ agentsFiles: projectContextFiles }) : undefined
     const loader = new sdk.DefaultResourceLoader({
       cwd,
       agentDir: home,
@@ -594,6 +610,7 @@ export async function engine(home, workflows, registry) {
       extensionFactories,
       noExtensions: true,
       noContextFiles: true,
+      ...(agentsFilesOverride ? { agentsFilesOverride } : {}),
     })
     await loader.reload()
     // Apply additions to restored tool lists too, including sessions created before messaging.
@@ -648,6 +665,7 @@ export async function engine(home, workflows, registry) {
       sessionManager,
       settingsManager,
       resourceLoader: loader,
+      ...(agentsFilesOverride ? { noContextFiles: true, agentsFilesOverride } : {}),
       toolsOptions,
       environmentContext,
       ...(managementTools.length ? { customTools: managementTools } : {}),

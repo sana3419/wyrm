@@ -2,7 +2,7 @@
 // 任何调度路径都只查询/取消远端，绝不自动重复 POST；费用未知保持 null/unknown。
 import fs from 'node:fs'
 import path from 'node:path'
-import { randomUUID, createHash } from 'node:crypto'
+import { randomUUID, randomBytes, createHash } from 'node:crypto'
 
 export const TASK_STATUSES = Object.freeze([
   'submitting', 'submitted', 'running', 'completed', 'failed', 'unknown',
@@ -30,26 +30,64 @@ function write(home, list) {
   fs.writeFileSync(tmp, JSON.stringify(list, null, 2), { mode: 0o600 })
   fs.renameSync(tmp, file(home))
 }
-// 同步临界区同时覆盖同进程并发与两个 Host 进程竞争；崩溃遗留锁按 mtime 过期回收。
-function withLock(home, fn) {
+// 同步临界区同时覆盖同进程并发与两个 Host 进程竞争。锁文件写入持有者令牌 `<pid>-<nonce>`：
+// - 持有进程已不存在（如 SIGKILL 崩溃遗留的新鲜锁）：立即回收，不再等 10 秒 mtime 过期；
+// - 持有进程存活（含 EPERM 不可探测的他人进程）：永不强拆，即使 mtime 已超 10 秒；
+// - 空/损坏锁（持有者在写入令牌前被杀）：短宽限（1 秒）后回收，mtime 10 秒仅对这类锁兜底；
+// - 回收前比较 ino+mtime 确认仍是刚检查的同一锁，避免误删新持有者的锁；
+// - 释放时仅当锁内仍是本次令牌才删除，旧持有者（锁已被回收后）不会误删新锁。
+const LOCK_UNKNOWN_GRACE_MS = 1000
+function lockHolderState(lock) {
+  try {
+    const text = fs.readFileSync(lock, 'utf8').trim()
+    const match = /^(\d+)(?:-[0-9a-f]+)?$/.exec(text)
+    if (!match) return 'unknown'
+    const pid = Number(match[1])
+    if (!Number.isSafeInteger(pid) || pid <= 0) return 'unknown'
+    if (pid === process.pid) return 'alive'
+    try { process.kill(pid, 0); return 'alive' } catch (e) { return e.code === 'EPERM' ? 'alive' : 'dead' }
+  } catch { return 'unknown' }
+}
+export function withLock(home, fn) {
   fs.mkdirSync(home, { recursive: true, mode: 0o700 })
   const lock = file(home) + '.lock'
-  for (let attempt = 0; attempt < 300; attempt++) {
+  const token = process.pid + '-' + randomBytes(4).toString('hex')
+  let acquired = false
+  for (let attempt = 0; attempt < 500; attempt++) {
     let fd
     try {
       fd = fs.openSync(lock, 'wx', 0o600)
-      fs.closeSync(fd)
+      try { fs.writeSync(fd, token) } finally { fs.closeSync(fd) }
+      acquired = true
       break
     } catch (error) {
       if (error.code !== 'EEXIST') throw error
+      let reclaim = false
       try {
-        if (Date.now() - fs.statSync(lock).mtimeMs > 10000) fs.rmSync(lock, { force: true })
+        const before = fs.statSync(lock)
+        const state = lockHolderState(lock)
+        const age = Date.now() - before.mtimeMs
+        if (state === 'dead') reclaim = true
+        else if (state === 'unknown' && (age > LOCK_UNKNOWN_GRACE_MS || age > 10000)) reclaim = true
+        // state === 'alive'：绝不回收（不因 mtime 过期而强拆存活持有者的锁）。
+        if (reclaim) {
+          const now = fs.statSync(lock)
+          if (now.ino === before.ino && now.mtimeMs === before.mtimeMs) fs.rmSync(lock, { force: true })
+          else reclaim = false
+        }
       } catch {}
-      if (attempt === 299) throw Object.assign(Error('任务存储锁超时'), { code: 'ELOCKED' })
+      if (reclaim) continue
+      if (attempt === 499) throw Object.assign(Error('任务存储锁超时'), { code: 'ELOCKED' })
       Atomics.wait(WAIT, 0, 0, 2)
     }
   }
-  try { return fn() } finally { try { fs.rmSync(lock, { force: true }) } catch {} }
+  if (!acquired) throw Object.assign(Error('任务存储锁超时'), { code: 'ELOCKED' })
+  try { return fn() } finally {
+    try {
+      // 只删除仍属于本次获取的锁；锁已被回收并被新持有者占用时不误删。
+      if (fs.readFileSync(lock, 'utf8').trim() === token) fs.rmSync(lock, { force: true })
+    } catch {}
+  }
 }
 function canonical(value) {
   if (Array.isArray(value)) return value.map(canonical)

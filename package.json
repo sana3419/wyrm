@@ -1,6 +1,6 @@
 {
   "name": "wyrm-workbench",
-  "version": "0.7.6",
+  "version": "1.0.0",
   "private": true,
   "type": "module",
   "description": "Wyrm local Agent workbench",
@@ -83,6 +83,8 @@
       "electron/**/*",
       "public/**/*",
       "extensions/**/*",
+      "schemas/project-settings.schema.json",
+      "examples/plugin-instructions-demo/**/*",
       "bridge/**/*",
       "scripts/build-bridge.mjs",
       "server.mjs",

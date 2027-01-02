@@ -1,0 +1,105 @@
+/* v1.0 第一波 · 本轮文件审阅 + 命名检查点面板（独立模块；沿用现有 token，雾紫仅作标识） */
+.rv-review, .rv-checkpoints { border: 1px solid var(--rule); border-radius: 10px; background: var(--surface); padding: 10px 12px; margin: 8px 0; font-size: 12.5px; min-width: 0; }
+.rv-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; min-width: 0; }
+.rv-head strong { color: var(--ink); font-size: 12.5px; font-weight: 600; }
+.rv-head small, .rv-note { color: var(--muted); font-size: 11.5px; }
+.rv-note { margin: 6px 0; line-height: 1.5; }
+.rv-warn { color: var(--fx-warn, #9a6a00); }
+:root[data-theme="dark"] .rv-warn { color: var(--fx-warn, #ffce8a); }
+.rv-scope { margin: 8px 0 0; color: var(--sub); font-size: 11px; line-height: 1.5; }
+.rv-unk { color: var(--muted); font-size: 11px; }
+.rv-head > .grow { flex: 1 1 0; }
+.rv-toggle { display: inline-flex; border: 1px solid var(--rule); border-radius: 7px; overflow: hidden; }
+.rv-mode { padding: 3px 9px; font-size: 11.5px; color: var(--muted); background: transparent; border: 0; }
+.rv-mode + .rv-mode { border-left: 1px solid var(--rule); }
+.rv-mode:hover { background: var(--ui-hover-bg, var(--soft)); color: var(--ink); }
+.rv-mode.active { color: var(--ui-mark, var(--accent)); background: var(--ui-selected-bg, var(--soft)); box-shadow: inset 0 0 0 1px var(--ui-selected-border, var(--rule)); }
+.rv-files { display: flex; gap: 4px; flex-wrap: wrap; margin-bottom: 8px; }
+.rv-file { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; padding: 3px 8px; border: 1px solid var(--rule); border-radius: 7px; background: var(--bg); color: var(--ink); font-size: 11.5px; }
+.rv-file:hover { border-color: var(--ui-hover-border, var(--rule)); background: var(--ui-hover-bg, transparent); }
+.rv-file.active { border-color: var(--ui-selected-border, var(--accent)); background: var(--ui-selected-bg, var(--soft)); }
+.rv-kind { flex: none; font-size: 10px; padding: 0 4px; border-radius: 4px; background: var(--ui-tag-bg, var(--soft)); color: var(--ui-tag-fg, var(--accent)); }
+.rv-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rv-stat { display: inline-flex; gap: 4px; font-size: 10.5px; font-variant-numeric: tabular-nums; }
+.rv-plus { color: var(--ok); font-weight: 600; }
+.rv-minus { color: var(--fx-bad, #c0394b); font-weight: 600; }
+.rv-diff { border: 1px solid var(--rule); border-radius: 8px; overflow: auto; max-height: 420px; background: var(--bg); }
+.rv-line { display: flex; align-items: flex-start; min-width: 0; }
+.rv-text { margin: 0; padding: 0 6px 0 0; font-family: ui-monospace, Consolas, monospace; font-size: 11.5px; line-height: 1.5; white-space: pre; flex: 1 1 auto; min-width: 0; }
+.rv-add { background: color-mix(in srgb, var(--ok) 12%, transparent); }
+.rv-del { background: color-mix(in srgb, var(--fx-bad, #c0394b) 11%, transparent); }
+.rv-split2 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); border: 1px solid var(--rule); border-radius: 8px; overflow: hidden; background: var(--bg); min-width: 0; }
+.rv-split-col { min-width: 0; display: flex; flex-direction: column; }
+.rv-split-col + .rv-split-col { border-left: 1px solid var(--rule); }
+.rv-col-head { flex: none; display: flex; align-items: baseline; gap: 6px; padding: 4px 8px; font-size: 11px; font-weight: 600; color: var(--ink); background: var(--surface); border-bottom: 1px solid var(--rule); }
+.rv-col-head small { color: var(--muted); font-weight: 400; font-size: 10.5px; }
+.rv-col-body { overflow: auto; max-height: 420px; min-width: 0; scrollbar-width: thin; outline: none; }
+.rv-col-body:focus-visible { box-shadow: inset var(--focus-ring); }
+.rv-sline { display: flex; align-items: flex-start; min-width: max-content; }
+.rv-ln { flex: none; width: 30px; text-align: right; padding-right: 6px; color: var(--sub); font-family: ui-monospace, Consolas, monospace; font-size: 11px; line-height: 1.5; user-select: none; }
+.rv-sline .rv-text { flex: 0 0 auto; padding-right: 12px; }
+.rv-sline.rv-add { background: color-mix(in srgb, var(--ok) 12%, transparent); }
+.rv-sline.rv-del { background: color-mix(in srgb, var(--fx-bad, #c0394b) 11%, transparent); }
+.rv-sline.rv-ph { background: color-mix(in srgb, var(--ink) 4%, transparent); }
+.rv-sline.rv-ph .rv-text { min-width: 40px; }
+#modal.review-wide .rv-col-body { max-height: none; }
+:root[data-ui-le760] .rv-split2 { grid-template-columns: minmax(0, 1fr); }
+:root[data-ui-le760] .rv-split-col + .rv-split-col { border-left: 0; border-top: 1px solid var(--rule); }
+.rv-empty { padding: 10px; color: var(--muted); font-size: 12px; border: 1px dashed var(--rule); border-radius: 8px; }
+.rv-cp-new { display: flex; gap: 6px; margin: 8px 0; min-width: 0; }
+.rv-cp-new input { flex: 1 1 auto; min-width: 0; padding: 4px 8px; border: 1px solid var(--rule); border-radius: 7px; background: var(--bg); color: var(--ink); font-size: 12px; }
+.rv-cp-new input:focus-visible { box-shadow: var(--focus-ring); outline: none; }
+.rv-cp-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.rv-cp { display: flex; align-items: flex-start; gap: 8px; flex-wrap: wrap; padding: 7px 8px; border: 1px solid var(--rule); border-radius: 8px; background: var(--bg); }
+.rv-cp-main { flex: 1 1 200px; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.rv-cp-main b { color: var(--ink); font-weight: 600; overflow-wrap: anywhere; }
+.rv-cp-main small { color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
+.rv-cp-actions { flex: none; display: flex; gap: 4px; flex-wrap: wrap; }
+.rv-cp-actions .outline:hover { background: var(--ui-hover-bg, var(--soft)); border-color: var(--ui-hover-border, var(--rule)); }
+.rv-cp-preview { margin-top: 8px; padding: 8px 10px; border: 1px solid var(--rule); border-radius: 8px; background: var(--bg); }
+.rv-pv-head { display: flex; gap: 8px; align-items: baseline; margin-bottom: 6px; }
+.rv-pv-files { list-style: none; margin: 0 0 6px; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.rv-pf { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12px; }
+.rv-pa { color: var(--muted); font-size: 11px; }
+.rv-pf code { font-size: 11.5px; overflow-wrap: anywhere; }
+.rv-pf.conflict { background: color-mix(in srgb, var(--fx-bad, #c0394b) 8%, transparent); border-radius: 6px; padding: 2px 4px; }
+.rv-conflict { color: var(--fx-bad, #c0394b); font-size: 11px; font-weight: 600; }
+.rv-pv-actions { display: flex; gap: 6px; margin-top: 6px; }
+
+/* ── 宽屏审阅布局（复用现有 #modal；A 在打开审阅/检查点面板时给 #modal 加 review-wide 并在关闭时移除）── */
+#modal.review-wide {
+  width: min(92vw, 1440px);
+  max-width: 92vw;
+  height: 86vh;
+  max-height: 86vh;
+  padding: 14px 18px;
+  overflow: hidden;
+}
+#modal.review-wide .review-root {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(280px, 320px);
+  gap: 12px;
+  height: calc(86vh - 92px);
+  min-height: 0;
+  overflow: hidden;
+}
+#modal.review-wide .review-root:not(:has(.rv-review)) { grid-template-columns: minmax(0, 460px); justify-content: center; }
+#modal.review-wide .rv-review { margin: 0; height: 100%; overflow: auto; min-height: 0; }
+#modal.review-wide .rv-checkpoints { margin: 0; height: 100%; overflow: auto; min-height: 0; }
+#modal.review-wide .rv-diff { max-height: none; overflow: auto; }
+#modal.review-wide .rv-files { flex-wrap: nowrap; overflow-x: auto; padding-bottom: 2px; }
+#modal.review-wide .rv-file { flex: none; max-width: 46%; }
+.rv-cp-fold > summary { cursor: pointer; list-style: none; display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.rv-cp-fold > summary::-webkit-details-marker { display: none; }
+.rv-cp-fold > summary::before { content: '▾'; color: var(--muted); font-size: 11px; margin-right: 2px; }
+.rv-cp-fold:not([open]) > summary::before { content: '▸'; }
+.rv-cp-fold > summary strong { color: var(--ink); font-size: 12.5px; font-weight: 600; }
+.rv-cp-fold > summary small { color: var(--muted); font-size: 11.5px; }
+.rv-cp-body { margin-top: 8px; }
+.rv-cp-new button, .rv-cp-actions .outline, .rv-pv-actions button { white-space: nowrap; flex: none; }
+.rv-cp-actions { flex-wrap: nowrap; }
+.rv-cp-new input { min-width: 0; }
+:root[data-ui-le980] #modal.review-wide .review-root { grid-template-columns: minmax(0, 1fr) 260px; }
+:root[data-ui-le760] #modal.review-wide { width: 96vw; max-width: 96vw; height: 92vh; max-height: 92vh; }
+:root[data-ui-le760] #modal.review-wide .review-root { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto; height: calc(92vh - 92px); }
+:root[data-ui-le760] #modal.review-wide .rv-checkpoints { max-height: 34vh; height: auto; }
