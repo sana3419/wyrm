@@ -15,3 +15,5 @@ bridge/wyrm-bridge
 .claude/worktrees/
 
 public/wyrm-version.js
+
+public/vendor/xterm/

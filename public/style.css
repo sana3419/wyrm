@@ -2150,38 +2150,17 @@ select {
 }
 .terminal-output {
   height: 42vh;
-  overflow: auto;
+  min-height: 180px;
+  overflow: hidden;
   background: #181a22;
   color: #d7daea;
-  padding: 10px;
   border-radius: 10px;
-  font: 12px/1.5 monospace;
-  white-space: pre-wrap;
-  word-break: break-all;
 }
-.terminal-input {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin-top: 8px;
-  border: 1px solid var(--rule);
-  border-radius: 8px;
-  padding: 6px 8px;
-}
-.terminal-input input {
-  border: 0;
-  outline: 0;
-  width: 100%;
-  background: transparent;
-  font: 12px monospace;
-}
+.terminal-xterm { padding: 0; }
+.terminal-xterm .xterm { height: 100%; }
+.terminal-xterm:focus-within { box-shadow: 0 0 0 2px var(--focus-ring); }
 .run-blocks {
   margin: 6px 0;
-}
-.terminal-keys {
-  display: flex;
-  gap: 4px;
-  margin-top: 6px;
 }
 .session-row {
   display: grid;
@@ -3605,8 +3584,6 @@ button.att-body:hover, .msg-att:hover { background: var(--soft) }
 .terminal-meta span { display: inline-flex; align-items: center; gap: 5px; min-width: 0 }
 .terminal-meta svg { width: 12px; height: 12px; flex: none }
 .terminal-meta span:last-child { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
-.terminal-keys { align-items: center }
-.terminal-keys .icon { margin-left: auto }
 /* 最大化：检查器扩为宽栏（保留会话可见），再次点击还原 */
 #layout.terminal-max { grid-template-columns: var(--nav-width) minmax(0, 1fr) min(62vw, 860px) }
 #layout.terminal-max.leftOff { grid-template-columns: 0 minmax(0, 1fr) min(62vw, 860px) }
