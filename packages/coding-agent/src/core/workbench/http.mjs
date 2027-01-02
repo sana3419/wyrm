@@ -140,14 +140,19 @@ if (!state) {
 }
 const { sessions, config, projects } = state
 // 前端待发送附件登记：必须在启动恢复 pendingEdits（下方 restoreEdit）之前初始化。
-const clientPending = new Map() // clientId → { ids: Set<string>, at: number }（前端待发送附件登记）
+const clientPending = new Map() // clientId → { ids: Set<string>, persisted: Set<string>, at: number }（前端待发送附件登记）
 const CLIENT_PENDING_TTL = 10 * 60 * 1000 // 前端每 2 分钟心跳续期；超时视为标签页已关闭/失联
+const PERSISTED_PENDING_GRACE = 7 * 24 * 60 * 60 * 1000 // 持久化草稿附件在标签页失联后的额外保护期
 const expiredPendingIds = new Set()
+const expiredPersisted = new Map() // 持久化草稿附件 id → 登记过期时间
 function pruneClientPending() {
   const now = Date.now()
   for (const [k, v] of clientPending) {
     if (now - v.at > CLIENT_PENDING_TTL) {
-      for (const id of v.ids) expiredPendingIds.add(id)
+      for (const id of v.ids) {
+        if (v.persisted?.has(id)) { if (!expiredPersisted.has(id)) expiredPersisted.set(id, now) }
+        else expiredPendingIds.add(id)
+      }
       clientPending.delete(k)
     }
   }
@@ -159,14 +164,24 @@ function clientPendingUnion() {
   for (const v of clientPending.values()) for (const id of v.ids) ids.add(id)
   return ids
 }
-// 处理过期登记（标签页关闭/失联）：其附件若无任何引用则打墓碑，交给 sweep 延迟回收。
+// 处理过期登记（标签页关闭/失联）：非持久化待发送附件立即判定墓碑；持久化草稿附件延长保护后再判定。
 function reapExpiredClientPending() {
-  const expired = pruneClientPending()
-  if (!expired.size) return
-  const ids = [...expired]
-  expiredPendingIds.clear()
+  pruneClientPending()
   const keep = clientPendingUnion()
-  for (const id of ids) removeAttachment(home, id, sessions, state.pendingEdits, keep)
+  for (const id of [...expiredPendingIds]) {
+    try {
+      removeAttachment(home, id, sessions, state.pendingEdits, keep)
+      expiredPendingIds.delete(id)
+    } catch {}
+  }
+  const now = Date.now()
+  for (const [id, at] of [...expiredPersisted]) {
+    if (now - at < PERSISTED_PENDING_GRACE) continue
+    try {
+      removeAttachment(home, id, sessions, state.pendingEdits, keep)
+      expiredPersisted.delete(id)
+    } catch {}
+  }
 }
 // Reopen the original SDK cursor if a replacement was interrupted by exit.
 for (const [id, edit] of Object.entries(state.pendingEdits || {})) {
@@ -2405,19 +2420,28 @@ async function action(p) {
     case 'pending_attachments': {
       check(typeof p.clientId === 'string' && p.clientId.length > 0 && p.clientId.length <= 80, '客户端标识无效')
       check(Array.isArray(p.ids), '附件列表格式无效')
-      const ids = new Set(p.ids.filter((x) => typeof x === 'string' && x.length > 0 && x.length <= 128).slice(0, 5000))
-      const prev = clientPending.get(p.clientId)?.ids || new Set()
-      clientPending.set(p.clientId, { ids, at: Date.now() })
+      const valid = (x) => typeof x === 'string' && x.length > 0 && x.length <= 128
+      const ids = new Set(p.ids.filter(valid).slice(0, 5000))
+      const persisted = new Set((Array.isArray(p.persisted) ? p.persisted : []).filter(valid).slice(0, 5000))
+      for (const id of persisted) if (ids.has(id)) expiredPersisted.delete(id)
+      const prevEntry = clientPending.get(p.clientId)
+      const prev = prevEntry?.ids || new Set()
+      clientPending.set(p.clientId, { ids, persisted, at: Date.now() })
       // 先清理过期登记并收集其附件 id，再计算本次丢弃集合。
       const expired = new Set(pruneClientPending())
       // 重新登记为待发送的附件清除墓碑，避免宽限期后被 sweep 回收。
       restoreAttachments(home, ids)
       // 本次不再持有（prev/过期）且不在当前 ids 中的附件，统一走墓碑判定。
       const droppedSet = new Set([...prev, ...expired].filter((id) => !ids.has(id)))
-      for (const id of expired) expiredPendingIds.delete(id)
       const keep = clientPendingUnion()
       // 客户端不再持有的附件：若已无会话/编辑/其他客户端引用则打墓碑（由 sweep 延迟回收）。
-      for (const id of droppedSet) removeAttachment(home, id, sessions, state.pendingEdits, keep)
+      for (const id of droppedSet) {
+        try {
+          removeAttachment(home, id, sessions, state.pendingEdits, keep)
+          expiredPendingIds.delete(id)
+          expiredPersisted.delete(id)
+        } catch {}
+      }
       return { ok: true }
     }
     case 'attachment_add': {

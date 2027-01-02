@@ -4688,6 +4688,9 @@ document.onclick = async (e) => {
       // 保存等待期间切去编辑另一供应商时不覆盖其草稿；modal 不是设置面板（确认框等）时不覆盖。
       if (settingsEditingProvider === editingId) {
         settingsEditingProvider = null
+        providerEditingModel = null
+        providerModelEditorDirty = false
+        providerModelEditorBaseline = null
         if (modal.open && modal.classList.contains('settings-modal')) renderSettingsPanel()
       } else if (settingsEditingProvider === null && modal.open && modal.classList.contains('settings-modal')) {
         renderSettingsPanel()

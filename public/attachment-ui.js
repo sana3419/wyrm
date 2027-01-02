@@ -33,12 +33,22 @@ function attPersist() {
 // 时保护跨标签页、草稿、编辑暂存里的引用；登记移除的 id 由服务端在无其他引用时打墓碑。
 // 每次页面加载生成唯一 clientId（不用 sessionStorage：复制标签页会共享并互相覆盖登记）。
 const attClientId = 'c-' + (typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2) + Date.now().toString(36))
+// 持久化草稿（localStorage 当前草稿 + 草稿暂存）里的附件：标签页关闭后仍应长期保护。
+function attPersistedIds() {
+  const ids = new Set()
+  try {
+    const stored = JSON.parse(localStorage.wyrmDraft || 'null')
+    if (Array.isArray(stored?.attachments)) for (const x of stored.attachments) if (x && x.id) ids.add(x.id)
+  } catch {}
+  if (typeof draftStash === 'function') for (const d of draftStash()) for (const x of d?.attachments || []) if (x && x.id) ids.add(x.id)
+  return [...ids]
+}
 function attSyncPending() {
   if (typeof api !== 'function' || typeof data === 'undefined' || !data) return
   const ids = attPendingIds()
-  api('pending_attachments', { clientId: attClientId, ids }).catch(() => {})
+  api('pending_attachments', { clientId: attClientId, ids, persisted: attPersistedIds() }).catch(() => {})
 }
-// 心跳续期（服务端登记 TTL 5 分钟）：页面可见/网络恢复/定时重新登记，服务重启后也能恢复登记。
+// 心跳续期（服务端登记 TTL 10 分钟）：页面可见/网络恢复/定时重新登记，服务重启后也能恢复登记。
 if (typeof window !== 'undefined' && typeof setInterval === 'function') {
   // 后台标签页也要续期（浏览器会节流但通常 ≥1 分钟一次，仍小于服务端 10 分钟 TTL）。
   setInterval(() => attSyncPending(), 2 * 60 * 1000)
