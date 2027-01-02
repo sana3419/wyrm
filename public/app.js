@@ -1246,6 +1246,7 @@ function inspector() {
     : ''
   localIcons($('#inspector'))
   localIcons($('#approval'))
+  updateApprovalFloat()
   restorePanelScroll()
   if (!draft && mode === 'chat' && panelMode !== 'overview') void loadInspectorPanel()
 }
@@ -1845,6 +1846,22 @@ function maybeMarkRead() {
   })
 }
 window.addEventListener('focus', maybeMarkRead)
+// 审批条在浏览/overlay/窄屏下可能不可见：用全局入口补足可见性，不改变聊天布局。
+function updateApprovalFloat() {
+  const box = $('#approvalFloat')
+  if (!box || !data) return
+  const pending = (data.pending || []).find((x) => x.session === id)
+  const bar = $('#approval .approval')
+  const barVisible = !!bar && bar.getClientRects().length > 0 && getComputedStyle(bar).visibility !== 'hidden'
+  box.hidden = !pending || barVisible
+  if (box.hidden) { box.innerHTML = ''; return }
+  const input = String(pending.input || '')
+  box.innerHTML = '<div class="grow"><b>等待审批 · ' + esc(pending.name) + '</b>' +
+    '<p>' + esc(envName(envIdOf(s))) + ' · ' + esc(s.cwd) + '</p>' +
+    '<pre>' + esc(input.length > 240 ? input.slice(0, 240) + '…' : input) + '</pre></div>' +
+    btn('deny', '拒绝', 'outline', pending.id) + btn('allow', '仅允许一次', 'primary', pending.id)
+  localIcons(box)
+}
 // Approval notifications: once per pending request, never for the session the
 // user is already looking at (its approval card is on screen).
 const notifiedApprovals = new Set()
@@ -1860,6 +1877,7 @@ function notifyApprovals() {
     }
   }
   for (const k of notifiedApprovals) if (!live.has(k)) notifiedApprovals.delete(k)
+  updateApprovalFloat()
 }
 async function loadGitInfo(force = false) {
   if (!s || s.cwd === data.scratchCwd) return

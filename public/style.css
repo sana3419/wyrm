@@ -1159,6 +1159,14 @@ select {
   color: var(--violet);
   background: var(--soft);
 }
+.approval-float { position: fixed; z-index: 1200; top: 18px; left: 50%; transform: translateX(-50%);
+  width: min(560px, calc(100vw - 32px)); display: flex; align-items: center; gap: 10px;
+  padding: 12px 14px; border: 1px solid var(--accent); border-radius: 12px;
+  background: var(--surface); color: var(--ink); box-shadow: 0 12px 40px #18102b35; }
+.approval-float[hidden] { display: none; }
+.approval-float p { margin: 3px 0; color: var(--muted); font-size: 12px; }
+.approval-float pre { max-height: 90px; overflow: auto; margin: 4px 0 0; font-size: 11px; white-space: pre-wrap; }
+.approval-float button { flex: none; }
 #toast {
   position: fixed;
   left: 50%;

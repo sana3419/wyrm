@@ -31,6 +31,8 @@ ok('动作注册表已接入公共入口', index.includes('/action-registry.js')
 ok('Flow 内联样式已迁移公共层', !flow.includes('function injectStyle') && css.includes('Flow canvas styles migrated'))
 ok('废弃连接器与文件夹动作已清理', !app.includes("case 'connectordetail'") && !app.includes("case 'changecwd'") && !app.includes("case 'addcwd'"))
 ok('前端版本由构建生成并加载', app.includes('window.WYRM_APP_VERSION') && index.includes('/wyrm-version.js'))
+ok('审批条不可见时有全局审批入口', app.includes('function updateApprovalFloat') && index.includes('approvalFloat') && css.includes('.approval-float'))
+
 ok('前端版本文件与 package 一致', versionFile.includes(JSON.stringify(pkg.version)))
 console.log(`\n结果: ${pass} 通过 / ${fail} 失败`)
 process.exit(fail ? 1 : 0)
