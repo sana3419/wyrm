@@ -7,6 +7,8 @@ const flow = fs.readFileSync(new URL('../public/flow-ui.js', import.meta.url), '
 const index = fs.readFileSync(new URL('../public/index.html', import.meta.url), 'utf8')
 const update = fs.readFileSync(new URL('../public/update-ui.js', import.meta.url), 'utf8')
 const preview = fs.readFileSync(new URL('../public/preview-ui.js', import.meta.url), 'utf8')
+const agentPresetsUi = fs.readFileSync(new URL('../public/agent-presets-ui.js', import.meta.url), 'utf8')
+const runtimeTools = fs.readFileSync(new URL('../packages/agent/src/runtime/tools.ts', import.meta.url), 'utf8')
 const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
 const versionFile = fs.existsSync(new URL('../public/wyrm-version.js', import.meta.url)) ? fs.readFileSync(new URL('../public/wyrm-version.js', import.meta.url), 'utf8') : ''
 const registry = fs.readFileSync(new URL('../public/action-registry.js', import.meta.url), 'utf8')
@@ -38,6 +40,10 @@ ok('更新说明使用安全 Markdown 渲染', update.includes('rich(state.notes
 ok('内嵌预览工作区已接入当前页面', index.includes('previewDialog') && index.includes('/preview-ui.js') && css.includes('.preview-dialog'))
 ok('文件与 Flow 产物复用预览工作区', app.includes('window.PreviewWorkspace?.open(preview)') && app.includes('window.wyrmPreviewArtifact') && flow.includes('window.PreviewWorkspace?.open(payload)'))
 ok('预览工作区具备工具栏、Outline 与文件树', preview.includes('data-pv-mode') && preview.includes('data-pv-outline') && preview.includes('data-pv-file'))
+ok('Agent 预设设置页与编辑器已接入', settings.includes('Agent 预设') && settings.includes('agentPresetsHtml') && index.includes('agentPresetDialog') && index.includes('/agent-presets-ui.js'))
+ok('主会话可通过 UI、斜杠命令和工具调用预设', app.includes('function openChildDialog') && app.includes('window.wyrmUseAgentPreset') && app.includes("case 'childpreset'") && runtimeTools.includes('list_agent_presets') && runtimeTools.includes('presetId'))
+ok('预设编辑器支持模型、权限、提示词与输出格式', agentPresetsUi.includes('agent_preset_save') && agentPresetsUi.includes('systemPrompt') && agentPresetsUi.includes('outputFormat'))
+
 
 
 

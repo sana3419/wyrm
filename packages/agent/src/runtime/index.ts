@@ -186,7 +186,7 @@ export class AgentRuntime {
         if (this.closed || signal?.aborted)
             return false;
         if (this.options.policy?.mode === 'plan' && !this.planApproved()) {
-            if (['read', 'ls', 'find', 'grep', 'search_workflows', 'list_peers', 'read_messages', 'send_message', 'update_plan', 'review_workspace'].includes(name))
+            if (['read', 'ls', 'find', 'grep', 'search_workflows', 'list_peers', 'read_messages', 'send_message', 'update_plan', 'review_workspace', 'list_agent_presets'].includes(name))
                 return true;
             return false;
         }
@@ -269,9 +269,16 @@ export class AgentRuntime {
     signal(other) {
         return other ? AbortSignal.any([this.lifetime.signal, other]) : this.lifetime.signal;
     }
-    async review(task, stepId, signal, { name, permission = 'inherit' } = {}) {
+    async review(task, stepId, signal, { name, permission = 'inherit', presetId, presetSnapshot } = {}) {
         check(!name || (typeof name === 'string' && name.trim().length <= 32), '名称最多 32 个字符');
-        const child = await this.dispatch(task, stepId, signal, { name, permission });
+        // UI/斜杠命令会带快照；主 Agent 工具只传 presetId，由运行时统一解析。
+        if (presetId && !presetSnapshot && this.options.resolvePresetSnapshot) {
+            const resolved = this.options.resolvePresetSnapshot(presetId, permission);
+            presetId = resolved.presetId;
+            permission = resolved.permission;
+            presetSnapshot = resolved.presetSnapshot;
+        }
+        const child = await this.dispatch(task, stepId, signal, { name, permission, presetId, presetSnapshot });
         return '子代理「' + child.name + '」任务结果（' + child.id + '）\n' + child.log;
     }
     async dispatch(task, stepId, signal, opts = {}) {
@@ -318,6 +325,10 @@ export class AgentRuntime {
             controller,
             permission: effective,
         }));
+        if (opts.presetSnapshot) {
+            child.presetId = opts.presetSnapshot.id;
+            child.preset = opts.presetSnapshot;
+        }
         // Reserve may have queued for a while: re-read the latest plan and merge
         // only this child's step, so parallel dispatches never overwrite siblings.
         const persistStep = (finishing = false) => {
@@ -350,6 +361,8 @@ export class AgentRuntime {
                 web: opts.web,
                 name: child.name,
                 permission: child.permission,
+                presetId: opts.presetId,
+                presetSnapshot: opts.presetSnapshot,
                 report: (fields) => {
                     Object.assign(child, fields);
                     this.emit('subagent_updated', child);

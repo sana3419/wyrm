@@ -31,6 +31,15 @@ import { engine, branchSession, branchBefore, prepareConversationRewind, turnChe
 import { blank, example } from './sample.mjs'
 
 import { providerProtocols } from './provider-catalog.mjs'
+import {
+  BUILTIN_AGENT_PRESETS,
+  normalizeAgentPreset,
+  resolveAgentPreset,
+  clampPresetPermission,
+  composePresetTask,
+  snapshotAgentPreset,
+  publicAgentPreset,
+} from './agent-presets.mjs'
 import { resourceCatalog } from './catalog.mjs'
 import { gitChanges } from './git-changes.mjs'
 import { withFileHistory, prepareRewind, releaseHistory, restoreFiles } from '../tools/file-history.mjs'
@@ -198,6 +207,7 @@ state.sections ||= []
 state.ui ||= { groupBy: 'workspace', sortBy: 'activity', showTime: false, showModel: false, showBranch: false, showStatus: true, showArchived: false, showEmpty: false }
 state.settings ||= { outputStyle: '', concurrency: 0, maxDepth: 3, autoTitle: true, defaultModel: '', defaultThinking: 'medium', notifications: { completion: true, approval: true, failure: true }, modelDefaults: Object.fromEntries(MODEL_PURPOSES.map((purpose) => [purpose, ''])) }
 state.settings.modelDefaults ||= Object.fromEntries(MODEL_PURPOSES.map((purpose) => [purpose, '']))
+state.settings.agentPresets ||= structuredClone(BUILTIN_AGENT_PRESETS)
 for (const purpose of MODEL_PURPOSES) if (!Object.hasOwn(state.settings.modelDefaults, purpose)) state.settings.modelDefaults[purpose] = ''
 if (!state.settings.modelDefaults.chat && state.settings.defaultModel) state.settings.modelDefaults.chat = state.settings.defaultModel
 state.workspacePreferences ||= {}
@@ -1083,6 +1093,20 @@ function bindings(s, job) {
     onEvent: (e) => projectEvent(s, job, e),
     environments,
     management,
+    agentPresets: () => state.settings.agentPresets || [],
+    resolvePresetSnapshot: (presetId, requestedPermission = 'inherit') => {
+      const preset = resolveAgentPreset(state.settings, presetId)
+      const permission = clampPresetPermission(preset, resolveSessionOptions(s, config).mode, requestedPermission)
+      return {
+        presetId: preset.id,
+        permission,
+        presetSnapshot: snapshotAgentPreset(preset, {
+          model: preset.model || s.model,
+          effort: preset.effort || effectiveEffort(s),
+          permission,
+        }),
+      }
+    },
     listBranches: () => sessions.filter((x) => x.parent && conversationRoot(x, sessions) === conversationRoot(s, sessions) && !x.deletedAt).map(branchView),
     waitBranch: (ids, mode, timeoutMs) => waitBranches(ids, mode, timeoutMs),
     stopBranch: (id) => { const t = sessions.find((x) => x.id === id); check(t && t.parent && conversationRoot(t, sessions) === conversationRoot(s, sessions), '只能停止本会话树委派的分支'); stop(t, { scope: 'session' }); return { stopped: id } },
@@ -1108,6 +1132,8 @@ function localRuntime(s, job, cwdOverride, provider) {
     parentAgent: s.parentAgent,
     home,
     cwd,
+    agentPresets: opts.agentPresets,
+    resolvePresetSnapshot: opts.resolvePresetSnapshot,
     policy: opts.config,
     ask: opts.ask,
     scheduler: jobs,
@@ -1126,11 +1152,12 @@ function localRuntime(s, job, cwdOverride, provider) {
       ? async (task, signal, delta, info) => {
           const parentMode = resolveSessionOptions(s, config).mode
           const { writable, mode } = childExecution(info.permission, parentMode, info.web)
+          const preset = info.presetSnapshot || null
           const childS = {
             id: info.id,
             cwd,
             environmentId: envIdOf(s),
-            model: s.model,
+            model: preset?.model || s.model,
             parentAgent: s.id,
             plan: [],
             children: [],
@@ -1140,12 +1167,12 @@ function localRuntime(s, job, cwdOverride, provider) {
           }
           const childBindings = {
             ...bindings(s, job),
-            config: { ...resolveSessionOptions(s, config), mode, thinkingLevel: effectiveEffort(s) },
+            config: { ...resolveSessionOptions(s, config), mode, thinkingLevel: preset?.effort || effectiveEffort(s) },
             // Route the child's approvals back to the owning session, labelled.
             ask: (e, sig) => (job.controller.signal.aborted ? false : ask(s, { ...e, childName: info.name }, sig)),
           }
           const agent = await backend.open(childS, childBindings, info.web ? 'web' : !writable)
-          return executeChildTask(agent, task, signal, delta, info.report, s.model, !!info.web)
+          return executeChildTask(agent, composePresetTask(preset, task), signal, delta, info.report, childS.model, !!info.web)
         }
       : undefined,
   })
@@ -1227,9 +1254,30 @@ async function run(s, input, delegated = false, reviewOptions = {}, woken = fals
     } else if (cmd === '/review') {
       if (s.model) job.agent = await backend.open(s, bindings(s, job))
       const runtime = job.agent?.runtime ?? (job.offline = localRuntime(s, job))
+      let reviewTask = arg || '检查工作区结构'
+      let options = { ...reviewOptions }
+      // 主会话斜杠命令支持 /review --preset <id> 任务 与 /review @<id> 任务。
+      if (!options.presetId) {
+        const match = reviewTask.match(/^(?:--preset\s+([^\s]+)|@([^\s]+))\s+([\s\S]+)$/)
+        if (match) { options.presetId = match[1] || match[2]; reviewTask = match[3] }
+      }
+      if (options.presetId && !options.presetSnapshot) {
+        const preset = resolveAgentPreset(state.settings, options.presetId)
+        const permission = clampPresetPermission(preset, resolveSessionOptions(s, config).mode, options.permission || 'inherit')
+        options = {
+          ...options,
+          presetId: preset.id,
+          permission,
+          presetSnapshot: snapshotAgentPreset(preset, {
+            model: preset.model || s.model,
+            effort: preset.effort || effectiveEffort(s),
+            permission,
+          }),
+        }
+      }
       // Manual subagent launches record their file writes into this turn's
       // history too, so rewind covers them exactly like model-driven turns.
-      await withFileHistory(home, turnMessage, () => runtime.review(arg || '检查工作区结构', undefined, signal, reviewOptions), await historyProvider(s))
+      await withFileHistory(home, turnMessage, () => runtime.review(reviewTask, undefined, signal, options), await historyProvider(s))
       message(s, '「' + runtime.children.at(-1).name + '」已完成，可在会话消息或右栏查看结果。', 'assistant', turnId)
     } else {
       check(s.model, '尚未连接模型。请在设置中添加模型，或输入 /scan 检查项目、/read 文件名 查看文件。')
@@ -1456,6 +1504,7 @@ const GLOBAL_ACTIONS = new Set([
   'attachment_add', 'attachment_list', 'attachment_read', 'attachment_remove', 'attachment_materialize', 'pending_attachments',
   'list_branches', 'inspect_branch', 'wait_branch', 'stop_branch',
   'settings_get', 'workspace_settings_get', 'session_settings_get', 'model_restore_auto', 'app_update_check',
+  'agent_preset_list', 'agent_preset_save', 'agent_preset_delete', 'agent_preset_duplicate', 'agent_preset_restore_builtin',
   'capability_search', 'capability_describe', 'capability_invoke', 'flow_list', 'flow_run_list', 'flow_run_get', 'flow_versions', 'flow_version_get', 'flow_restore', 'flow_save', 'flow_validate', 'flow_run', 'flow_resume', 'flow_debug', 'flow_human_resolve', 'flow_publish', 'resource_list', 'resource_read', 'resource_transfer', 'resource_release', 'task_list', 'task_get', 'task_poll', 'task_cancel', 'task_reconcile', 'media_image', 'media_video', 'media_tts', 'media_asr', 'preset_save', 'preset_list', 'preset_test', 'preset_delete', 'plugin_list', 'plugin_inspect', 'plugin_install', 'plugin_enable', 'plugin_disable', 'plugin_rollback', 'plugin_uninstall', 'plugin_index', 'runtime_discover', 'runtime_prepare', 'runtime_install', 'runtime_cleanup', 'runtime_scripts',
 ])
 // The capability contract the frontend checks against. Every name here must
@@ -1817,6 +1866,9 @@ function registeredSkill(name) {
   const dir = fs.realpathSync(path.join(home, 'skills'))
   check(file.startsWith(dir + path.sep) && fs.statSync(file).isFile(), '技能位于技能目录以外，不能直接编辑')
   return file
+}
+function failPresetNotFound() {
+  throw Object.assign(Error('Agent 预设不存在'), { code: 'PRESET_NOT_FOUND' })
 }
 async function action(p) {
   check(SERVER_ACTIONS.has(p.action), '未知操作')
@@ -2395,6 +2447,46 @@ async function action(p) {
       }
       await dst.fs.rename(tmp, to)
       return { size: st.size, to }
+    }
+    case 'agent_preset_list':
+      return { items: (state.settings.agentPresets || []).map(publicAgentPreset) }
+    case 'agent_preset_save': {
+      const list = state.settings.agentPresets ||= []
+      const input = p.preset || {}
+      const targetId = input.id
+      const current = targetId ? list.find((x) => x.id === targetId) || null : null
+      const preset = normalizeAgentPreset(input, current)
+      if (preset.model) check(backend.models.some((m) => m.key === preset.model), '预设模型不存在或不可用')
+      const index = list.findIndex((x) => x.id === preset.id)
+      if (index >= 0) list[index] = preset
+      else list.push(preset)
+      changed('settings_updated')
+      return publicAgentPreset(preset)
+    }
+    case 'agent_preset_delete': {
+      const list = state.settings.agentPresets || []
+      const index = list.findIndex((x) => x.id === p.id)
+      if (index < 0) failPresetNotFound()
+      list.splice(index, 1)
+      changed('settings_updated')
+      return { ok: true }
+    }
+    case 'agent_preset_duplicate': {
+      const list = state.settings.agentPresets ||= []
+      const source = list.find((x) => x.id === p.id)
+      if (!source) failPresetNotFound()
+      const preset = normalizeAgentPreset({ ...source, id: source.id + '-copy-' + Date.now().toString(36), name: source.name + ' 副本' }, null)
+      list.push(preset)
+      changed('settings_updated')
+      return publicAgentPreset(preset)
+    }
+    case 'agent_preset_restore_builtin': {
+      const list = state.settings.agentPresets ||= []
+      for (const builtin of BUILTIN_AGENT_PRESETS) {
+        if (!list.some((x) => x.id === builtin.id)) list.push(structuredClone(builtin))
+      }
+      changed('settings_updated')
+      return { items: list.map(publicAgentPreset) }
     }
     case 'settings_get':
       return { settings: state.settings, config, ui: state.ui }
@@ -3048,7 +3140,19 @@ async function action(p) {
           const task = s.model ? p.task?.trim() : '检查工作区结构'
           check(task && task.length <= 32000, '请输入任务，最多 32000 个字符')
           check(typeof p.name === 'string' && p.name.trim().length <= 32, '名称最多 32 个字符')
-          void run(s, '/review ' + task, false, { name: p.name.trim(), permission: p.permission })
+          const preset = resolveAgentPreset(state.settings, p.presetId)
+          const permission = clampPresetPermission(preset, resolveSessionOptions(s, config).mode, p.permission || 'inherit')
+          const presetSnapshot = preset ? snapshotAgentPreset(preset, {
+            model: preset.model || s.model,
+            effort: preset.effort || effectiveEffort(s),
+            permission,
+          }) : null
+          void run(s, '/review ' + task, false, {
+            name: p.name.trim(),
+            permission,
+            presetId: preset?.id || '',
+            presetSnapshot,
+          })
           return
         }
         case 'prompt':

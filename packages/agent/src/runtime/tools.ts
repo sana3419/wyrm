@@ -96,15 +96,27 @@ export function nativeTools(host) {
     }, {
         name: 'review_workspace',
         label: '新建子代理',
-        description: '仅在需要新建独立任务时使用。请按职责取短名。默认继承当前权限，可收紧为只读或询问。向已有分支或子代理发消息用 send_message。',
+        description: '仅在需要新建独立任务时使用。请按职责取短名。默认继承当前权限，可收紧为只读或询问。需要角色化审查时，先用 list_agent_presets 查看可用预设，再传 presetId。向已有分支或子代理发消息用 send_message。',
         parameters: Type.Object({
             task: Type.String({ minLength: 1 }),
             name: Type.Optional(Type.String({ maxLength: 32 })),
             permission: Type.Optional(Type.Union(['inherit', 'read', 'ask', 'full'].map((v) => Type.Literal(v)))),
+            presetId: Type.Optional(Type.String({ maxLength: 64 })),
             stepId: Type.Optional(Type.String()),
         }),
         async execute(_, p, signal) {
             return answer(await host.review(p.task, p.stepId, signal, p));
+        },
+    }, {
+        name: 'list_agent_presets',
+        label: '列出 Agent 预设',
+        description: '列出当前可用的 Agent 角色预设（id、名称、说明、模型、权限）。需要按角色创建子代理时先调用本工具。',
+        parameters: Type.Object({}),
+        async execute() {
+            const presets = (host.options.agentPresets?.() || []).filter((p) => p.enabled).map((p) => ({
+                id: p.id, name: p.name, description: p.description, model: p.model || '', permission: p.permission,
+            }));
+            return answer(JSON.stringify(presets));
         },
     }, {
         name: 'save_workflow',

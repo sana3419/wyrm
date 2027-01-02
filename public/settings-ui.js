@@ -52,7 +52,7 @@ function restoreSettingsForm() {
 }
 const settingsCategories = [
   ['general', '常规', 'settings-2'], ['appearance', '外观', 'palette'], ['models', '模型与供应商', 'cpu'],
-  ['media', '媒体预设', 'image'], ['agent', 'Agent', 'bot'], ['permissions', '权限与安全', 'shield-check'], ['search', '联网搜索', 'globe'],
+  ['media', '媒体预设', 'image'], ['agent', 'Agent 预设', 'bot'], ['permissions', '权限与安全', 'shield-check'], ['search', '联网搜索', 'globe'],
   ['workspace', '工作区与 Git', 'folder-git'], ['environments', '运行环境', 'server'],
   ['notifications', '通知', 'bell'], ['hooks', 'Hooks', 'webhook'],
   ['data', '数据管理', 'database'], ['about', '关于 Wyrm', 'info'],
@@ -207,11 +207,7 @@ function settingsCategoryContent() {
       (!data.providers?.length ? '<p class="hint">尚未配置供应商。添加后可选择多个模型。</p>' : '')
   }
   if (settingsCategory === 'media') return mediaPresetsHtml()
-  if (settingsCategory === 'agent') return '<h3>Agent 默认行为</h3>' +
-    settingsRow('默认输出风格', '<input name="outputStyle" value="' + esc(st.outputStyle || '') + '" placeholder="例如：简洁、先结论后证据">') +
-    settingsRow('子代理并发上限', '<input type="number" name="concurrency" min="0" value="' + (st.concurrency || 0) + '">', '0 表示不限制') +
-    settingsRow('子代理最大深度', '<input type="number" name="maxDepth" min="1" max="10" value="' + (st.maxDepth || 3) + '">') +
-    settingsRow('工作流重试', '<input type="number" name="retry" min="0" max="5" value="' + (st.retry ?? 2) + '">')
+  if (settingsCategory === 'agent') return agentPresetsHtml(st)
   if (settingsCategory === 'permissions') return '<h3>权限与安全</h3>' +
     settingsRow('默认权限模式', settingsSelect('mode', cfg.mode, [['ask', '按需审批'], ['read', '只读'], ['plan', '先批准计划'], ['full', '完全访问']])) +
     '<div class="approval-options">' +
@@ -257,6 +253,36 @@ function settingsCategoryContent() {
     '<p>独立 Agent 工作台 · Node.js · SQLite · HTTP/SSE</p><p>Fork 自 Pi v1.12.0，保留 MIT 许可与上游署名。</p>' +
     wyrmUpdatePanelHtml() + '<p class="hint">诊断信息：' + esc(data.home) + '</p></div>'
 }
+// ── Agent 预设设置页 ────────────────────────────────────────────────
+function agentPresetsHtml(st) {
+  const presets = data.settings?.agentPresets || []
+  const rows = presets.map((p) => `<div class="agent-preset-row">
+    <div class="agent-preset-icon">${icon('bot')}</div>
+    <div class="grow"><div><b>${esc(p.name)}</b> <small class="sub">${esc(p.id)}</small>${p.builtin ? ' <span class="tag gray">内置</span>' : ''}</div>
+      <p class="hint">${esc(p.description || '')}</p>
+      <div class="agent-preset-tags"><span class="tag">${esc(p.model || '跟随会话')}</span><span class="tag gray">${{ inherit: '跟随会话', read: '只读', ask: '询问', full: '完全访问' }[p.permission] || p.permission}</span><span class="tag ${p.enabled ? 'ok' : 'gray'}">${p.enabled ? '已启用' : '已停用'}</span></div>
+    </div>
+    <div class="agent-preset-ops">
+      ${btn('agentpresetuse', icon('play') + '使用', 'outline tiny', p.id)}
+      ${ib('agentpresetedit', 'pencil', '编辑预设', p.id, 'tiny')}
+      ${ib('agentpresetduplicate', 'copy', '复制预设', p.id, 'tiny')}
+      ${ib('agentpresetdelete', 'trash-2', '删除预设', p.id, 'tiny')}
+      ${btn('agentpresettoggle', p.enabled ? '停用' : '启用', 'outline tiny', p.id)}
+    </div>
+  </div>`).join('')
+  return `<details class="provider-block agent-defaults"><summary><span class="grow"><b>默认行为</b><small>沿用现有设置</small></span></summary>
+      ${settingsRow('默认输出风格', '<input name="outputStyle" value="' + esc(st.outputStyle || '') + '" placeholder="例如：简洁、先结论后证据">')}
+      ${settingsRow('子代理并发上限', '<input type="number" name="concurrency" min="0" value="' + (st.concurrency || 0) + '">', '0 表示不限制')}
+      ${settingsRow('子代理最大深度', '<input type="number" name="maxDepth" min="1" max="10" value="' + (st.maxDepth || 3) + '">')}
+      ${settingsRow('工作流重试', '<input type="number" name="retry" min="0" max="5" value="' + (st.retry ?? 2) + '">')}
+    </details>
+    <div class="agent-preset-head"><h3>预设库 <span class="tag gray">${presets.length}</span></h3><div class="row">
+      ${btn('agentpresetrestore', icon('history') + '恢复内置', 'outline tiny')}
+      ${btn('agentpresetnew', icon('plus') + '添加预设', 'primary tiny')}
+    </div></div>
+    <div class="agent-preset-list">${rows || '<div class="empty-state"><p>还没有 Agent 预设</p><small>添加预设，或恢复内置模板。</small></div>'}</div>`
+}
+
 // ── 媒体预设设置页 ────────────────────────────────────────────────────────
 function mediaPresetsHtml() {
   if (mediaPresetDraft) return mediaPresetForm()

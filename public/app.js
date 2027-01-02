@@ -152,6 +152,7 @@ const REQUIRED_ACTIONS = [
   'approve_plan', 'reject_plan', 'session_settings', 'list_peers', 'send_message', 'mail_seen',
   'mark_read', 'cancel_queued', 'export_session', 'search_sessions', 'terminal_open', 'git_changes',
   'attachment_add', 'attachment_list', 'attachment_read', 'attachment_remove',
+  'agent_preset_list', 'agent_preset_save', 'agent_preset_delete', 'agent_preset_duplicate', 'agent_preset_restore_builtin',
 ]
 let compatWarned = false, recoveryShown = false, modelsRefreshSeq = 0, providersRefreshSeq = 0, snapshotSeq = 0, stateReloadSeq = 0
 const restoreAutoSeq = new Map() // providerId/modelId → 最近一次恢复自动识别序号
@@ -1467,7 +1468,7 @@ function childName(child) {
   return child.name || (child.runId && child.role ? child.role : '子代理') + ' · ' + child.id.slice(0, 6)
 }
 function childInfo(child) {
-  return (permissionNames[child.permission || 'read'] || '只读') + ' · ' + label[child.status]
+  return (child.preset?.name ? '预设 · ' + child.preset.name + ' · ' : '') + (permissionNames[child.permission || 'read'] || '只读') + ' · ' + label[child.status]
 }
 function childTree() {
   const idx = childIndexes()
@@ -2317,7 +2318,7 @@ function render() {
   sticky = false
   inspector()
   $('#actions').innerHTML =
-    ib('plus', 'plus', '添加与快捷操作') + '<span class="grow"></span>' +
+    ib('childpreset', 'bot', 'Agent 预设') + ib('plus', 'plus', '添加与快捷操作') + '<span class="grow"></span>' +
     btn('models', modelControl(), 'toolbar-btn model-btn', '', '选择模型与思考强度') +
     (s.model ? btn('context', contextRing(), 'toolbar-btn context-btn', '', '上下文用量') : '') +
     (busy
@@ -3125,6 +3126,48 @@ function releasePurgedSessionAttachments(ids) {
     if (edit?.previousAttachments?.length) attReleaseEntries(edit.previousAttachments)
   }
 }
+function openChildDialog(presetId = '') {
+  const mode = sessionConfig().mode
+  const locked = !s.model || mode === 'read' || (mode === 'plan' && s.planApproval?.state !== 'approved')
+  const presets = (data.settings?.agentPresets || []).filter((p) => p.enabled)
+  const selected = presets.find((p) => p.id === presetId)
+  show(
+    '启动子代理',
+    '<label for="child-preset">Agent 预设</label><select id="child-preset" name="presetId"><option value="">无预设（旧行为）</option>' +
+      presets.map((p) => '<option value="' + esc(p.id) + '">' + esc(p.name) + '</option>').join('') + '</select>' +
+    '<label for="child-name">名称</label><input id="child-name" name="name" maxlength="32" placeholder="留空自动编号">' +
+    (s.model ? '<label for="child-task">任务</label><textarea required id="child-task" name="task" maxlength="32000" placeholder="描述要交给这个子代理的任务"></textarea>'
+      : '<p>本地工具模式会扫描项目目录并统计文件类型。</p>') +
+    '<label for="child-permission">权限</label><select id="child-permission" name="permission">' +
+    (locked ? '' : '<option value="inherit">跟随会话 · ' + (mode === 'full' ? '完全访问' : '询问') + '</option>') +
+    '<option value="read">只读</option>' + (mode === 'full' ? '<option value="ask">询问</option>' : '') +
+    '</select>' + (locked && s.model ? '<small>当前会话仅允许只读任务。</small>' : ''),
+    '启动',
+    (p) => api('start_child', p),
+  )
+  const select = modal.querySelector('[name="presetId"]')
+  const nameInput = modal.querySelector('[name="name"]')
+  const permission = modal.querySelector('[name="permission"]')
+  const task = modal.querySelector('[name="task"]')
+  const applyPreset = () => {
+    const preset = presets.find((p) => p.id === select.value)
+    if (!preset) {
+      if (task) task.placeholder = '描述要交给这个子代理的任务'
+      return
+    }
+    if (!nameInput.value) nameInput.value = preset.name
+    if (task) task.placeholder = preset.description || '描述要交给这个预设 Agent 的任务'
+    if (!locked && preset.permission !== 'inherit') permission.value = preset.permission === 'full' && mode !== 'full' ? 'ask' : preset.permission
+  }
+  select.value = selected?.id || ''
+  applyPreset()
+  select.onchange = applyPreset
+}
+window.wyrmUseAgentPreset = (id) => {
+  if (modal.open && modal.classList.contains('settings-modal')) modal.close()
+  openChildDialog(id)
+}
+
 document.onclick = async (e) => {
   const b = e.target.closest('[data-a]') ||
     e.target.closest('#sidebar .session-row')?.querySelector('[data-a="switch"]')
@@ -4011,23 +4054,53 @@ document.onclick = async (e) => {
       inspector()
       draw()
       break
-    case 'review': {
-      const mode = sessionConfig().mode
-      const locked = !s.model || mode === 'read' || (mode === 'plan' && s.planApproval?.state !== 'approved')
-      show(
-        '启动子代理',
-        '<label for="child-name">名称</label><input id="child-name" name="name" maxlength="32" placeholder="留空自动编号">' +
-        (s.model ? '<label for="child-task">任务</label><textarea required id="child-task" name="task" maxlength="32000" placeholder="描述要交给这个子代理的任务"></textarea>'
-          : '<p>本地工具模式会扫描项目目录并统计文件类型。</p>') +
-        '<label for="child-permission">权限</label><select id="child-permission" name="permission">' +
-        (locked ? '' : '<option value="inherit">跟随会话 · ' + (mode === 'full' ? '完全访问' : '询问') + '</option>') +
-        '<option value="read">只读</option>' + (mode === 'full' ? '<option value="ask">询问</option>' : '') +
-        '</select>' + (locked && s.model ? '<small>当前会话仅允许只读任务。</small>' : ''),
-        '启动',
-        (p) => api('start_child', p),
-      )
+    case 'agentpresetnew':
+      window.AgentPresetsUI?.openEditor()
+      break
+    case 'agentpresetedit': {
+      const preset = (data.settings?.agentPresets || []).find((p) => p.id === v)
+      window.AgentPresetsUI?.openEditor(preset)
       break
     }
+    case 'agentpresetduplicate':
+      await api('agent_preset_duplicate', { id: v })
+      await reloadSettingsData()
+      if (modal.open && modal.classList.contains('settings-modal')) renderSettingsPanel()
+      toast('预设已复制')
+      break
+    case 'agentpresetdelete':
+      if (!confirm('删除预设「' + ((data.settings?.agentPresets || []).find((p) => p.id === v)?.name || v) + '」？')) break
+      await api('agent_preset_delete', { id: v })
+      await reloadSettingsData()
+      if (modal.open && modal.classList.contains('settings-modal')) renderSettingsPanel()
+      toast('预设已删除')
+      break
+    case 'agentpresettoggle': {
+      const preset = (data.settings?.agentPresets || []).find((p) => p.id === v)
+      if (!preset) break
+      await api('agent_preset_save', { preset: { ...preset, enabled: !preset.enabled } })
+      await reloadSettingsData()
+      if (modal.open && modal.classList.contains('settings-modal')) renderSettingsPanel()
+      break
+    }
+    case 'agentpresetrestore':
+      await api('agent_preset_restore_builtin')
+      await reloadSettingsData()
+      if (modal.open && modal.classList.contains('settings-modal')) renderSettingsPanel()
+      toast('已恢复内置预设')
+      break
+    case 'agentpresetuse':
+      window.wyrmUseAgentPreset?.(v)
+      break
+    case 'childpreset': {
+      const presets = (data.settings?.agentPresets || []).filter((p) => p.enabled)
+      if (!presets.length) return toast('请先在设置 → Agent 预设中添加预设')
+      openMenu(presets.map((p) => ({ label: p.name, icon: 'bot', action: 'agentpresetuse', value: p.id })), b)
+      break
+    }
+    case 'review':
+      openChildDialog()
+      break
     case 'log': {
       const c = s.children.find((x) => x.id === v)
       const dur = insDuration(c)

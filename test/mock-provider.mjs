@@ -7,6 +7,7 @@ export function startMockProvider({ port = 0 } = {}) {
   let mode = 'text' // text | tool | error | timeout
   let reply = 'MOCK_REPLY'
   let toolCallOnce = false
+  let toolName = 'read', toolArgs = { path: 'a.txt' }
   const server = http.createServer(async (req, res) => {
     let body = ''
     for await (const c of req) body += c
@@ -30,8 +31,8 @@ export function startMockProvider({ port = 0 } = {}) {
       if (anthropic) {
         if (wantTool) {
           send({ type: 'message_start', message: { id: 'm1', model: json.model, role: 'assistant', content: [] } })
-          send({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'tu1', name: 'read', input: {} } })
-          send({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"path":"a.txt"}' } })
+          send({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'tu1', name: toolName, input: toolArgs } })
+          send({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: JSON.stringify(toolArgs) } })
           send({ type: 'content_block_stop', index: 0 })
           send({ type: 'message_delta', delta: { stop_reason: 'tool_use' } })
           send({ type: 'message_stop' })
@@ -45,7 +46,7 @@ export function startMockProvider({ port = 0 } = {}) {
         }
       } else {
         if (wantTool) {
-          send({ id: 'c1', object: 'chat.completion.chunk', model: json.model, choices: [{ index: 0, delta: { role: 'assistant', tool_calls: [{ index: 0, id: 'tu1', type: 'function', function: { name: 'read', arguments: '{"path":"a.txt"}' } }] }, finish_reason: null }] })
+          send({ id: 'c1', object: 'chat.completion.chunk', model: json.model, choices: [{ index: 0, delta: { role: 'assistant', tool_calls: [{ index: 0, id: 'tu1', type: 'function', function: { name: toolName, arguments: JSON.stringify(toolArgs) } }] }, finish_reason: null }] })
           send({ id: 'c1', object: 'chat.completion.chunk', model: json.model, choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] })
         } else {
           send({ id: 'c1', object: 'chat.completion.chunk', model: json.model, choices: [{ index: 0, delta: { role: 'assistant', content: '' }, finish_reason: null }] })
@@ -64,6 +65,7 @@ export function startMockProvider({ port = 0 } = {}) {
         port: server.address().port,
         requests,
         setMode: (m) => { mode = m; toolCallOnce = false },
+        setToolCall: (name, args = {}) => { mode = 'tool'; toolCallOnce = false; toolName = name; toolArgs = args || {} },
         setReply: (text) => { reply = String(text) },
         close: () => new Promise((r) => server.close(r)),
       })

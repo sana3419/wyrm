@@ -4,7 +4,7 @@ export function risk(name, input, config) {
   // Fully trusted sessions delegate to the OS account. Read-only child
   // runtimes always supply their own read policy before reaching this point.
   if (config.mode === 'full') return false
-  if (['read', 'ls', 'find', 'grep', 'search_workflows', 'list_peers', 'read_messages', 'send_message', 'update_plan', 'review_workspace'].includes(name))
+  if (['read', 'ls', 'find', 'grep', 'search_workflows', 'list_peers', 'read_messages', 'send_message', 'update_plan', 'review_workspace', 'list_agent_presets'].includes(name))
     return false
   // The open read-only web contract stays available to research subagents in
   // read mode; interactive sessions approve it unless config.web opts out.
