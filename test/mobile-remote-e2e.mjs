@@ -333,13 +333,28 @@ try {
     }
     document.querySelector('#remoteDock [data-a="remotereject"]').click()
     for (let i = 0; i < 80 && !/模拟网络失败/.test(window.RemoteUI.state().error || ''); i++) await new Promise((r) => setTimeout(r, 50))
-    const out = { error: window.RemoteUI.state().error, busyAction: window.RemoteUI.state().busyAction, hasButton: !!document.querySelector('#remoteDock [data-a="remotereject"]') }
+    const out = { error: window.RemoteUI.state().error, busyAction: window.RemoteUI.state().busyAction, hasButton: !!document.querySelector('#remoteDock [data-a="remotereject"]'), refreshSeq: window.RemoteUI.state().refreshSeq }
     window.api = orig
     return out
   })()`)
   ok('桌面决定失败后显示错误并清 busyAction，可立即重试', /模拟网络失败/.test(failedOnce.error || '') && failedOnce.busyAction === '' && failedOnce.hasButton === true, JSON.stringify(failedOnce))
+  const persistedError = await page.evaluate(`(async () => {
+    const before = window.RemoteUI.state()
+    window.RemoteUI.onServerUpdate({ enabled: true, sessionId: ${JSON.stringify(s1)}, port: ${remotePort}, paired: true, expiresAt: before.status?.expiresAt || Date.now() + 3600000, hasPending: true })
+    for (let i = 0; i < 80; i++) {
+      const current = window.RemoteUI.state()
+      if (current.refreshSeq > before.refreshSeq && current.refreshInFlight === 0) break
+      await new Promise((r) => setTimeout(r, 50))
+    }
+    const state = window.RemoteUI.state()
+    return { error: state.error, refreshSeq: state.refreshSeq, refreshInFlight: state.refreshInFlight, pending: state.status?.pending?.requestId }
+  })()`)
+  ok('后台 SSE/轮询刷新不抹掉动作错误，待下一次显式操作清理', persistedError.error === failedOnce.error && persistedError.refreshSeq > failedOnce.refreshSeq && persistedError.refreshInFlight === 0 && persistedError.pending === 'req-reject', JSON.stringify({ failedOnce, persistedError }))
   await page.shot('02-pending-dock')
   await page.click('#remoteDock [data-a="remotereject"]')
+  await waitFor(() => page.evaluate(`(() => { const s = window.RemoteUI.state(); return s.busyAction === '' && s.status?.pending === null && s.refreshInFlight === 0 })()`), 4000)
+  const afterRetry = await page.evaluate('window.RemoteUI.state()')
+  ok('下一次显式拒绝成功后清理旧错误', afterRetry.error === '' && afterRetry.busyAction === '' && afterRetry.status?.pending === null && afterRetry.refreshInFlight === 0, JSON.stringify({ error: afterRetry.error, busyAction: afterRetry.busyAction, pending: afterRetry.status?.pending }))
   await waitFor(() => page.evaluate(`!document.querySelector('#remoteDock [data-a="remotereject"]')`), 4000)
   ok('桌面拒绝后不启动任务、手机不出现该消息、重复同 requestId 被拒', (await api('remote_status', { id: s1 })).pending === null && stub.requests.length === beforeReject && !JSON.stringify(await phone('GET', '/v1/session', { token })).includes('PHONE_APPROVED') && (await phone('POST', '/v1/prompt', { token, body: { text: 'PHONE_APPROVED', requestId: 'req-reject' } })).status === 409)
 

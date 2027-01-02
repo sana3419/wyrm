@@ -82,6 +82,7 @@
     remoteState.pairingExpiresAt = null
     remoteState.busyAction = ''
     remoteState.loading = false
+    remoteState.error = ''
   }
   function applyStatus(result, requestedId = '') {
     if (!result || typeof result !== 'object') return
@@ -501,6 +502,7 @@
       busyAction: remoteState.busyAction,
       actionSeq: remoteState.actionSeq,
       refreshSeq: remoteState.refreshSeq,
+      refreshInFlight: remoteState.refreshInFlight,
       polling: !!remoteState.pollTimer,
     }),
   }

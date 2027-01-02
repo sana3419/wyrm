@@ -98,7 +98,7 @@ final class RemoteClient {
         throw new ApiException("仅支持 HTTPS 私网地址或回环 http://127.0.0.1:4319", 0, false);
     }
 
-    private static String readLimited(InputStream in) throws Exception {
+    private static String readLimited(InputStream in) throws ApiException, java.io.IOException {
         if (in == null) return "";
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         byte[] buf = new byte[8192];
