@@ -133,7 +133,7 @@ function insEnvironmentGroup() {
   const busyConn = envBusy(envId)
   const envRow = '<div class="ins-row ins-connector">' + icon(envIcon(env?.type || (envId === 'local' ? 'local' : undefined))) +
     '<span class="grow ellipsis" title="' + esc(envName(envId)) + '">' + esc(envName(envId)) + '</span>' +
-    btn('envmanage', icon('settings-2') + '管理环境', 'outline tiny') +
+    ib('envmanage', 'settings-2', '管理环境', '', 'tiny') +
     '<span class="ins-env-status">' +
     (envId === 'local' ? '' : '<small>' + esc(envConnectionNames[state] || state) + '</small>') +
     envDot(envId) + '</span></div>'

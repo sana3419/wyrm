@@ -44,6 +44,7 @@ ok('文件与 Flow 产物复用预览工作区', app.includes('window.PreviewWor
 ok('预览工作区具备工具栏、Outline 与文件树', preview.includes('data-pv-mode') && preview.includes('data-pv-outline') && preview.includes('data-pv-file'))
 ok('预览下载始终读取完整源文件', preview.indexOf("if (current.path && typeof api === 'function')") < preview.indexOf("} else if (isText()) blob"))
 ok('文件正文不再有内层固定高度', !css.includes('.file-markdown { max-height') && !css.includes('.file-preview {\n  max-height') && css.includes('.file-html, .file-pdf { width: 100%; height: 100%;'))
+ok('关闭预览恢复所在目录', app.includes('function previewParentPath') && (app.match(/filePath = previewParentPath\(previewData\)/g) || []).length >= 3)
 ok('Flow 运行携带主会话目录并回写运行记录', app.includes('window.wyrmFlowContext') && flow.includes('window.wyrmFlowContext') && flow.includes('cwd: context.cwd'))
 ok('Flow 资源预览添加到对话前读取完整内容', preview.includes("api('resource_read'") && preview.includes("meta: { encoding: 'base64'"))
 ok('Agent 预设设置页与编辑器已接入', settings.includes('Agent 预设') && settings.includes('agentPresetsHtml') && index.includes('agentPresetDialog') && index.includes('/agent-presets-ui.js'))
@@ -60,7 +61,7 @@ ok('工作流具备发布归档恢复删除入口', ['flowpublish', 'flowarchive
 ok('底部分支任务栏已移除', !app.includes('data-branch-task-input') && !app.includes('branchTaskDrafts') && !inspector.includes('branch-task-block'))
 ok('分支任务状态进入前端会话映射', app.includes("'worktree', 'task', 'failed'"))
 ok('空工作流目录仍可进入归档管理', app.includes("btn('flowarchived', icon('history') + '已归档工作流'"))
-ok('环境管理入口收敛到环境与连接器行', inspector.includes("btn('envmanage', icon('settings-2') + '管理环境'") && !app.includes("{ label: '管理运行环境…'"))
+ok('环境管理入口收敛为环境行纯图标', inspector.includes("ib('envmanage', 'settings-2', '管理环境', '', 'tiny')") && !app.includes("{ label: '管理运行环境…'"))
 ok('执行计划创建改为区域内联编辑', inspector.includes('plan-inline-editor') && inspector.includes('bindInlinePlanEditor') && app.includes('startInlinePlanEdit') && app.includes("case 'plansaveinline'") && !app.includes("show('编辑执行计划'"))
 ok('计划步骤采用紧凑卡片与悬浮操作', inspector.includes('plan-step-index') && inspector.includes('plan-step-actions') && css.includes('.plan-edit-row:focus-within') && css.includes('.plan-step-actions button:hover'))
 
