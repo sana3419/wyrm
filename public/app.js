@@ -1232,6 +1232,8 @@ function refreshFileScope() {
 }
 function inspector() {
   if (previewData && panelMode !== 'files') {
+    if (previewData.path) filePath = previewParentPath(previewData)
+    fileItems = null
     previewData = null
     filePreview = null
     if (terminalMax) { terminalMax = false; applyTerminalMax() }
@@ -1366,6 +1368,13 @@ function filePreviewHtml(preview) {
   if (preview.binary) return '<p class="hint">二进制文件 · ' + esc(preview.mime) + ' · ' + preview.size + ' bytes</p>'
   return textPreview(preview.content || '', preview.mime, preview.path)
 }
+function previewParentPath(data) {
+  const value = String(data?.path || '')
+  const cut = Math.max(value.lastIndexOf('/'), value.lastIndexOf('\\'))
+  if (cut === 0) return '/'
+  if (cut === 2 && /^[A-Za-z]:/.test(value)) return value.slice(0, 3)
+  return cut > 0 ? value.slice(0, cut) : '.'
+}
 window.wyrmShowPreview = (data) => {
   if (!data) return
   inspectedScope = fileViewScope()
@@ -1389,6 +1398,8 @@ window.wyrmTogglePreviewMax = () => {
 }
 window.wyrmClosePreview = () => {
   window.PreviewWorkspace?.clear()
+  if (previewData?.path) filePath = previewParentPath(previewData)
+  fileItems = null
   previewData = null
   filePreview = null
   if (terminalMax) { terminalMax = false; applyTerminalMax() }
@@ -3354,7 +3365,12 @@ document.onclick = async (e) => {
       panelMemory.set(id, next)
       panelMode = next
       if (next === 'files') restoreFileView(id)
-      else if (previewData) { previewData = null; filePreview = null }
+      else if (previewData) {
+        if (previewData.path) filePath = previewParentPath(previewData)
+        fileItems = null
+        previewData = null
+        filePreview = null
+      }
       if (next !== 'terminal' && !(next === 'files' && previewData) && terminalMax) { terminalMax = false; applyTerminalMax() }
       inspector()
       break
