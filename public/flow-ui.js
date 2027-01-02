@@ -8,7 +8,7 @@
   'use strict'
 
   // —— 节点卡片尺寸（端口坐标依赖常量，CSS 同步固定） ——
-  const NW = 180, NH = 88
+  const NW = 240, NH = 132
   const GROUPS = ['逻辑', '模型', '工具', '代码', '插件']
 
   // 字段描述：text/area/num/sel/json/code；json 宽松解析（JSON 或 {{表达式}}）。
@@ -279,7 +279,7 @@
     }
     for (const [l, list] of rows) {
       list.sort((a, b) => posOf(a.id).y - posOf(b.id).y)
-      list.forEach((n, i) => setPos(n.id, 60 + l * 250, 60 + i * 118))
+      list.forEach((n, i) => setPos(n.id, 60 + l * (NW + 80), 60 + i * (NH + 48)))
     }
     renderWorld()
     fitView()
@@ -316,7 +316,7 @@
       if (!rows.has(l)) rows.set(l, [])
       rows.get(l).push(n)
     }
-    for (const [l, list] of rows) list.forEach((n, i) => setPos(n.id, 60 + l * 250, 60 + i * 118))
+    for (const [l, list] of rows) list.forEach((n, i) => setPos(n.id, 60 + l * (NW + 80), 60 + i * (NH + 48)))
   }
   function applyView() {
     const world = q('.fx-world'), stage = q('.fx-stage')
@@ -435,8 +435,8 @@
   }
   function summaryOf(n) {
     const p = n.params || {}
-    const pick = { code: p.code ? String(p.code).split('\n')[0] : p.language, if: p.cond, switch: p.value, search: p.query, fetch: p.url, http: (p.method || 'GET') + ' ' + (p.url || ''), model: p.prompt, image: p.prompt, video: p.prompt, tts: p.text, asr: p.audio, wait: p.ms != null ? p.ms + ' ms' : '', subflow: p.workflow, foreach: p.items, set: p.value, output: p.value, end: p.value, human: p.prompt, loop: p.max != null ? '≤ ' + p.max + ' 次' : '', while: p.until, for: p.max != null ? '≤ ' + p.max + ' 次' : '' }[n.kind]
-    let s = pick == null ? '' : cut(jstr(pick), 44)
+    const pick = { start: '工作流入口', input: '读取运行参数', artifact: p.name, code: p.code ? String(p.code).split('\n')[0] : p.language, if: p.cond, switch: p.value, search: p.query, fetch: p.url, http: (p.method || 'GET') + ' ' + (p.url || ''), model: p.prompt, image: p.prompt, video: p.prompt, tts: p.text, asr: p.audio, wait: p.ms != null ? p.ms + ' ms' : '', subflow: p.workflow, foreach: p.items, set: p.value, output: p.value, end: p.value, human: p.prompt, loop: p.max != null ? '≤ ' + p.max + ' 次' : '', while: p.until, for: p.max != null ? '≤ ' + p.max + ' 次' : '' }[n.kind]
+    let s = pick == null ? '' : cut(jstr(pick), 90)
     const kids = (n.body?.nodes?.length || 0) + (n.branches ? Object.values(n.branches).reduce((a, b) => a + (b.nodes?.length || 0), 0) : 0)
     if (kids) s = (s ? s + ' · ' : '') + kids + ' 子节点'
     return s
@@ -448,10 +448,33 @@
     if (running) return { cls: 'fx-st-run', icon: 'loader-circle', text: '运行中' }
     if (runInfo) {
       const done = runInfo.debugId ? runInfo.debugId === id : Object.hasOwn(runInfo.scope?.nodes || {}, id)
-      if (done) return { cls: 'fx-st-ok', icon: 'circle-check', text: '已执行' }
+      if (done) return { cls: 'fx-st-ok', icon: 'circle-check', text: '已通过' }
       if (!runInfo.debugId) return { cls: 'fx-st-idle', icon: 'minus-circle', text: '未执行' }
     }
     return null
+  }
+  function typeTagOf(n) {
+    const p = n.params || {}
+    if (n.kind === 'model') return p.purpose || 'model'
+    if (n.kind === 'code') return p.language || 'code'
+    if (n.kind === 'http') return p.method || 'GET'
+    if (n.kind === 'artifact') return String(p.mimeType || 'artifact').split('/').pop()
+    return n.kind
+  }
+  function modelTagOf(n) {
+    const p = n.params || {}
+    if (n.kind === 'model') return p.model || ''
+    if (['image', 'video', 'tts', 'asr'].includes(n.kind)) return p.preset || ''
+    return ''
+  }
+  function metricsOf(n) {
+    const out = runInfo?.scope?.nodes?.[n.id]?.outputs
+    if (!out || typeof out !== 'object') return ''
+    const usage = out.usage || out.metadata?.usage || {}
+    const tokens = usage.total_tokens ?? usage.totalTokens ?? out.tokens
+    const ms = out.ms ?? out.durationMs
+    const cost = usage.cost ?? out.cost
+    return [tokens != null ? tokens + ' tok' : '', ms != null ? ms + ' ms' : '', cost != null ? '$' + cost : ''].filter(Boolean).join(' · ')
   }
   function nodeHtml(n) {
     const m = metaOf(n.kind), p = posOf(n.id)
@@ -462,13 +485,26 @@
     if (running) cls.push('fx-running')
     if (pending && (pending.from === n.id || pending.to === n.id)) cls.push('fx-armed-node')
     const tip = ne.length ? ne.map((e) => e.message).join('\n') : m.label + ' · ' + n.id
+    const modelTag = modelTagOf(n), metrics = metricsOf(n)
     return `<div class="${cls.join(' ')}" data-node="${esc(n.id)}" style="left:${p.x}px;top:${p.y}px" title="${esc(tip)}">
       ${m.noIn ? '' : `<span class="fx-port fx-in ${pending?.to === n.id ? 'fx-armed' : ''}" data-port="in" data-node="${esc(n.id)}" title="输入端口：点击连线"></span>`}
       <div class="fx-card">
-        <div class="fx-nhead">${icon(m.icon)}<b class="grow fx-ellipsis">${esc(n.title || m.label)}</b><button type="button" class="fx-ndel" data-a="fc-del" data-v="${esc(n.id)}" title="删除节点">${icon('x')}</button></div>
-        <div class="fx-nsub fx-ellipsis">${esc(m.label)} · ${esc(n.id)}</div>
-        <div class="fx-nsum fx-ellipsis">${esc(summaryOf(n))}</div>
-        <div class="fx-nstat">${ne.length ? `<span class="fx-st-bad">${icon('triangle-alert')}${ne.length} 个问题</span>` : st ? `<span class="${st.cls}">${icon(st.icon)}${esc(st.text)}</span>` : '<span class="fx-st-none"></span>'}</div>
+        <div class="fx-nhead">
+          <span class="fx-node-icon">${icon(m.icon)}</span>
+          <b class="grow fx-ellipsis">${esc(n.title || m.label)}</b>
+          ${st ? `<span class="fx-node-status ${st.cls}">${icon(st.icon)}<span>${esc(st.text)}</span></span>` : ''}
+          <button type="button" class="fx-ndel" data-a="fc-del" data-v="${esc(n.id)}" title="删除节点">${icon('x')}</button>
+        </div>
+        <div class="fx-tags"><span class="fx-tag">${esc(typeTagOf(n))}</span>${modelTag ? `<span class="fx-tag fx-tag-model">${esc(modelTag)}</span>` : ''}</div>
+        <div class="fx-nsum">${esc(summaryOf(n))}</div>
+        <div class="fx-nfoot">
+          <span class="fx-nstat">${ne.length ? `<span class="fx-st-bad">${icon('triangle-alert')}${ne.length} 个问题</span>` : metrics ? `<span class="fx-metrics">${esc(metrics)}</span>` : ''}</span>
+          <div class="fx-actions">
+            <button type="button" class="fx-nodeact" data-a="fc-node-open" data-v="${esc(n.id)}" title="展开节点属性">${icon('maximize-2')}</button>
+            <button type="button" class="fx-nodeact" data-a="fc-node-run" data-v="${esc(n.id)}" title="单跑此节点">${icon('play')}单跑</button>
+            <button type="button" class="fx-nodeact" data-a="fc-node-resume" data-v="${esc(n.id)}" title="继续等待或中断的运行">${icon('rotate-cw')}续跑</button>
+          </div>
+        </div>
       </div>
       ${m.noOut ? '' : `<span class="fx-port fx-out ${pending?.from === n.id ? 'fx-armed' : ''}" data-port="out" data-node="${esc(n.id)}" title="输出端口：点击后再点目标输入端口"></span>`}
     </div>`
@@ -1337,6 +1373,9 @@
       case 'fc-save': save(); break
       case 'fc-run': openRunPanel(null); break
       case 'fc-debug': openRunPanel(sel); break
+      case 'fc-node-open': sel = v; renderProps(true); renderWorld(); break
+      case 'fc-node-run': sel = v; openRunPanel(v); break
+      case 'fc-node-resume': openRecovery(); break
       case 'fc-more': toggleMenu(); break
       case 'fc-versions': openVersions(); break
       case 'fc-lib-mode': {
