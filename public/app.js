@@ -13,6 +13,15 @@ const WYRM_PATH = 'M3 20Q15 23 20 34L31 64 43 34Q45 29 50 29Q55 29 57 34L68 64 7
 const brand =
   '<svg class="logo brand-wyrm" viewBox="0 0 100 100" width="32" height="32" role="img" aria-label="Wyrm"><path fill="#6951df" fill-rule="evenodd" d="' + WYRM_PATH + '"/></svg><span class="name">Wyrm</span>'
 const icon = (name, cl = '') => '<i data-lucide="' + name + '" class="' + cl + '"></i>'
+// Electron 托盘动作复用当前工作台入口，不另起窗口或页面。
+window.wyrmTrayAction = (action) => {
+  if (action === 'new') document.querySelector('[data-a="new"]')?.click()
+  else if (action === 'settings') document.querySelector('[data-a="settings"]')?.click()
+  else if (action === 'terminal') {
+    document.querySelector('[data-a="panel"][data-v="terminal"]')?.click()
+    setTimeout(() => { if (!terminalId) document.querySelector('[data-a="terminalnew"]')?.click() }, 180)
+  }
+}
 const btn = (a, txt, cl = '', v = '', title = '') => {
   window.UIActionRegistry?.register(a, { source: 'helper', title })
   return '<button type="button" class="btn ' +
@@ -1260,7 +1269,7 @@ async function loadInspectorPanel() {
       if (filePreview) {
         box.innerHTML =
           '<div class="row">' + ib('fileback', 'arrow-left', '返回目录') + '<span class="ellipsis grow">' + esc(filePreview.path) + '</span>' + ib('downloadfile', 'download', '下载此文件', filePreview.path) + '</div>' +
-          (filePreview.image ? '<div class="file-image-wrap"><img class="file-image" src="' + filePreview.image + '" alt="' + esc(filePreview.path) + '"></div>' + '<p class="hint">' + esc(filePreview.mime) + ' · ' + filePreview.size + ' bytes</p>' : filePreview.binary ? '<p class="hint">二进制文件 · ' + esc(filePreview.mime) + ' · ' + filePreview.size + ' bytes</p>' : '<pre class="output file-preview">' + esc(filePreview.content) + '</pre>') +
+          filePreviewHtml(filePreview) +
           (filePreview.truncated ? '<p class="hint">内容已截断</p>' : '') +
           ib('attachref', 'paperclip', '添加到对话（作为附件）', filePreview.path, 'outline wide')
       } else {
@@ -1316,6 +1325,43 @@ async function loadInspectorPanel() {
       ib('panelretry', 'rotate-cw', '重试', '', 'tiny') + '</div>'
     localIcons(box)
   }
+}
+function filePreviewHtml(preview) {
+  if (preview.image) return '<div class="file-image-wrap"><img class="file-image" src="' + preview.image + '" alt="' + esc(preview.path) + '"></div><p class="hint">' + esc(preview.mime) + ' · ' + preview.size + ' bytes</p>'
+  if (preview.previewData) {
+    if (preview.mime === 'application/pdf') return pdfPreview(preview.previewData)
+    if (preview.mime?.startsWith('audio/') || preview.mime?.startsWith('video/')) return mediaPreview(preview.previewData, preview.mime)
+  }
+  if (preview.binary) return '<p class="hint">二进制文件 · ' + esc(preview.mime) + ' · ' + preview.size + ' bytes</p>'
+  return textPreview(preview.content || '', preview.mime, preview.path)
+}
+window.wyrmOpenFilePreview = async (relativePath) => {
+  try {
+    const preview = await api('preview_file', { relativePath })
+    filePreview = preview
+    await loadInspectorPanel()
+    window.PreviewWorkspace?.open(preview)
+  } catch (error) { toast('打开预览失败：' + error.message) }
+}
+window.wyrmPreviewArtifact = (artifact) => {
+  if (!artifact) return
+  const mime = artifactMime(artifact)
+  const payload = { name: artifact.meta?.name || artifactName(artifact), mime, artifact }
+  if (artifact.meta?.encoding === 'base64') {
+    if (/^(text\/|application\/(json|javascript|xml|yaml|toml))/.test(mime)) {
+      payload.content = artifact.content
+      payload.encoding = 'base64'
+      payload.binary = false
+    } else {
+      payload.previewData = 'data:' + mime + ';base64,' + artifact.content
+      payload.binary = true
+      if (mime.startsWith('image/')) payload.image = payload.previewData
+    }
+  } else {
+    payload.content = artifactText(artifact)
+    payload.binary = false
+  }
+  window.PreviewWorkspace?.open(payload)
 }
 function drawTerminal(key) {
   if (terminalId !== key) return
@@ -3266,6 +3312,7 @@ document.onclick = async (e) => {
         const preview = await api('preview_file', { relativePath: v })
         if (scope !== fileScope() || filePath !== v) return
         filePreview = preview
+        window.PreviewWorkspace?.open(preview)
       } catch {
         if (scope !== fileScope() || filePath !== v) return
         const result = await api('list_files', { relativePath: v })
@@ -3341,6 +3388,18 @@ document.onclick = async (e) => {
     case 'attdownload':
       await attDownload(v)
       break
+    case 'artifactpreview': {
+      const art =
+        typeof v === 'string' && v.startsWith('art:')
+          ? panelArtifacts[Number(v.slice(4))]
+          : v === 'node'
+            ? (history || s.lastRun)?.nodes.find((n) => n.id === nodeId)?.artifact
+            : typeof v === 'string' && v.startsWith('tl-')
+              ? (currentRun() || s.lastRun)?.nodes.find((n) => n.id === v.slice(3))?.artifact
+              : m.artifact
+      window.wyrmPreviewArtifact?.(art)
+      break
+    }
     case 'attachart': {
       const art =
         typeof v === 'string' && v.startsWith('art:')

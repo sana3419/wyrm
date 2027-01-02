@@ -42,12 +42,66 @@ function artifactName(a) {
 function plainArtifact(a) {
   return '<pre class="output">' + esc(artifactText(a)) + '</pre>'
 }
+function csvTable(text) {
+  const rows = []
+  let row = [], cell = '', quoted = false
+  const input = String(text || '').slice(0, 500000)
+  for (let i = 0; i < input.length && rows.length < 201; i++) {
+    const ch = input[i]
+    if (quoted) {
+      if (ch === '"' && input[i + 1] === '"') { cell += '"'; i++ }
+      else if (ch === '"') quoted = false
+      else cell += ch
+    } else if (ch === '"' && cell === '') quoted = true
+    else if (ch === ',') { row.push(cell); cell = '' }
+    else if (ch === '\n') { row.push(cell); rows.push(row); row = []; cell = '' }
+    else if (ch !== '\r') cell += ch
+  }
+  if (cell || row.length) { row.push(cell); rows.push(row) }
+  if (!rows.length) return '<p class="hint">空表格</p>'
+  const cols = Math.min(50, Math.max(...rows.map((r) => r.length)))
+  const head = rows[0].slice(0, cols).map((v) => '<th>' + esc(v) + '</th>').join('')
+  const body = rows.slice(1, 201).map((r) => '<tr>' + r.slice(0, cols).map((v) => '<td>' + esc(v) + '</td>').join('') + '</tr>').join('')
+  return '<div class="file-table-wrap"><table class="file-table"><thead><tr>' + head + '</tr></thead><tbody>' + body + '</tbody></table></div>'
+}
+function htmlPreview(content) {
+  const doc = '<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data:"></head><body>' + String(content || '') + '</body></html>'
+  return '<iframe class="file-html" sandbox="" srcdoc="' + esc(doc) + '"></iframe>'
+}
+function pdfPreview(dataUri) {
+  return '<iframe class="file-pdf" src="' + esc(dataUri) + '"></iframe>'
+}
+function mediaPreview(dataUri, mime) {
+  return mime.startsWith('audio/')
+    ? '<audio class="file-media" controls src="' + esc(dataUri) + '"></audio>'
+    : '<video class="file-media" controls src="' + esc(dataUri) + '"></video>'
+}
+function textPreview(content, mime, name) {
+  const text = String(content ?? '')
+  const ext = fileType(name || '')
+  if (mime === 'text/markdown' || ext === 'md' || ext === 'markdown')
+    return '<div class="md file-markdown">' + (typeof rich === 'function' ? rich(text) : esc(text)) + '</div>'
+  if (mime === 'text/html' || ext === 'html' || ext === 'htm') return htmlPreview(text)
+  if (mime === 'text/csv' || ext === 'csv' || ext === 'tsv') return csvTable(text)
+  if (mime === 'application/json' || ext === 'json') {
+    try { return '<pre class="output file-preview">' + esc(JSON.stringify(JSON.parse(text), null, 2)) + '</pre>' } catch {}
+  }
+  if (['js', 'jsx', 'mjs', 'cjs', 'ts', 'tsx', 'py', 'go', 'rs', 'c', 'cpp', 'h', 'java', 'sql', 'sh', 'bash', 'json', 'yaml', 'yml', 'toml'].includes(ext))
+    return '<pre class="output file-preview code-preview">' + text.split('\n').map((line) => syntax(line, ext)).join('\n') + '</pre>'
+  return '<pre class="output file-preview">' + esc(text) + '</pre>'
+}
 registerArtifactView('text/markdown', (a) => '<div class="md">' + rich(artifactText(a)) + '</div>')
 registerArtifactView('application/json', (a) => {
   const value = typeof a.content === 'string' ? JSON.parse(a.content) : a.content
   return '<pre class="output">' + esc(JSON.stringify(value, null, 2)) + '</pre>'
 })
 registerArtifactView('text/*', plainArtifact)
+registerArtifactView('text/plain', (a) => textPreview(artifactText(a), 'text/plain', a.meta?.name || artifactName(a)))
+registerArtifactView('text/html', (a) => htmlPreview(artifactText(a)))
+registerArtifactView('text/csv', (a) => csvTable(artifactText(a)))
+registerArtifactView('application/pdf', (a) => a.content && a.meta?.encoding === 'base64'
+  ? pdfPreview('data:application/pdf;base64,' + a.content)
+  : '<p class="hint">PDF 产物请下载查看。</p>')
 // Open research provenance: numbered source cards keyed to inline [n] citations.
 function sourceCards(sources) {
   if (!Array.isArray(sources) || !sources.length) return '<p class="hint">没有来源记录</p>'
@@ -152,6 +206,7 @@ function artifactCard(a, i) {
     (report ? ib('exportreport', 'file-down', '导出报告+来源合并 Markdown', i) : '') +
     (reference ? ib('copyuri', 'copy', '复制文件引用', i) : ib('download', 'download', '下载产物', i)) +
     (reference ? '' : ib('attachart', 'paperclip', '添加到对话（作为附件）', i)) +
+    ib('artifactpreview', 'maximize-2', '打开预览工作区', i) +
     '</summary>' +
     artifactPreview(a) +
     '</details>'

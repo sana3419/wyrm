@@ -5,6 +5,8 @@ const settings = fs.readFileSync(new URL('../public/settings-ui.js', import.meta
 const inspector = fs.readFileSync(new URL('../public/inspector-ui.js', import.meta.url), 'utf8')
 const flow = fs.readFileSync(new URL('../public/flow-ui.js', import.meta.url), 'utf8')
 const index = fs.readFileSync(new URL('../public/index.html', import.meta.url), 'utf8')
+const update = fs.readFileSync(new URL('../public/update-ui.js', import.meta.url), 'utf8')
+const preview = fs.readFileSync(new URL('../public/preview-ui.js', import.meta.url), 'utf8')
 const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
 const versionFile = fs.existsSync(new URL('../public/wyrm-version.js', import.meta.url)) ? fs.readFileSync(new URL('../public/wyrm-version.js', import.meta.url), 'utf8') : ''
 const registry = fs.readFileSync(new URL('../public/action-registry.js', import.meta.url), 'utf8')
@@ -32,6 +34,12 @@ ok('Flow 内联样式已迁移公共层', !flow.includes('function injectStyle')
 ok('废弃连接器与文件夹动作已清理', !app.includes("case 'connectordetail'") && !app.includes("case 'changecwd'") && !app.includes("case 'addcwd'"))
 ok('前端版本由构建生成并加载', app.includes('window.WYRM_APP_VERSION') && index.includes('/wyrm-version.js'))
 ok('审批条不可见时有全局审批入口', app.includes('function updateApprovalFloat') && index.includes('approvalFloat') && css.includes('.approval-float'))
+ok('更新说明使用安全 Markdown 渲染', update.includes('rich(state.notes)') && update.includes('update-notes-body'))
+ok('内嵌预览工作区已接入当前页面', index.includes('previewDialog') && index.includes('/preview-ui.js') && css.includes('.preview-dialog'))
+ok('文件与 Flow 产物复用预览工作区', app.includes('window.PreviewWorkspace?.open(preview)') && app.includes('window.wyrmPreviewArtifact') && flow.includes('window.PreviewWorkspace?.open(payload)'))
+ok('预览工作区具备工具栏、Outline 与文件树', preview.includes('data-pv-mode') && preview.includes('data-pv-outline') && preview.includes('data-pv-file'))
+
+
 
 ok('前端版本文件与 package 一致', versionFile.includes(JSON.stringify(pkg.version)))
 console.log(`\n结果: ${pass} 通过 / ${fail} 失败`)

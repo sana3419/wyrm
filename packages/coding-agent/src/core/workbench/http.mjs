@@ -2289,8 +2289,7 @@ async function action(p) {
       }
       const buffer = Buffer.concat(chunks)
       const hasNull = buffer.includes(0)
-      // 光栅图片直接返回 data URI 供前端显示（远端图片无需先下载）；SVG 按文本预览（防主动内容）。
-      if (/^image\/(png|jpeg|gif|webp|bmp)$/.test(mime) && stat.size <= 8 * 1024 * 1024) {
+      const readFull = async () => {
         const full = []
         let off = 0
         while (off < stat.size) {
@@ -2299,7 +2298,15 @@ async function action(p) {
           full.push(r.data); off += r.data.length
           if (r.eof) break
         }
-        return { path: p.relativePath, mime, size: stat.size, binary: true, image: 'data:' + mime + ';base64,' + Buffer.concat(full).toString('base64') }
+        return Buffer.concat(full)
+      }
+      // 光栅图片直接返回 data URI 供前端显示（远端图片无需先下载）；SVG 按文本预览（防主动内容）。
+      if (/^image\/(png|jpeg|gif|webp|bmp)$/.test(mime) && stat.size <= 8 * 1024 * 1024) {
+        return { path: p.relativePath, mime, size: stat.size, binary: true, image: 'data:' + mime + ';base64,' + (await readFull()).toString('base64') }
+      }
+      // PDF/音频/视频在大小上限内返回 data URI，供前端内嵌预览；超出上限仍走下载。
+      if ((mime === 'application/pdf' || mime.startsWith('audio/') || mime.startsWith('video/')) && stat.size <= 20 * 1024 * 1024) {
+        return { path: p.relativePath, mime, size: stat.size, binary: true, previewData: 'data:' + mime + ';base64,' + (await readFull()).toString('base64') }
       }
       if (explicitlyBinary || hasNull) return { path: p.relativePath, mime, size: stat.size, binary: true }
       if (mime === 'application/octet-stream') mime = 'text/plain'

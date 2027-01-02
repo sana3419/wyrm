@@ -34,4 +34,7 @@ ok('前端入口加载更新模块', index.includes('/update-ui.js'))
 ok('Windows 图标由项目品牌资源生成', pkg.devDependencies['@resvg/resvg-js'] && fs.existsSync(new URL('../scripts/render-icon.mjs', import.meta.url)))
 
 ok('前端版本由构建注入', build.includes('wyrm-version.js') && app.includes('window.WYRM_APP_VERSION') && index.includes('/wyrm-version.js'))
+ok('启动窗口先于 sidecar 显示', main.indexOf('createWindow()') < main.indexOf('await startServer()') && main.includes('正在启动后台服务'))
+ok('系统托盘与关闭到托盘已实现', main.includes('new Tray(') && main.includes("mainWindow.hide()") && main.includes('isQuitting') && fs.existsSync(new URL('../electron/assets/wyrm.ico', import.meta.url)))
+ok('托盘动作复用工作台入口', main.includes('window.wyrmTrayAction') && app.includes('window.wyrmTrayAction'))
 console.log(`\n结果: ${pass} 通过 / 0 失败`)

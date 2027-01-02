@@ -1609,6 +1609,19 @@
         api('resource_read', { id: v, maxBytes: 8 * 1024 * 1024 })
           .then((r) => {
             resCache.set(v, { data: r.data, truncated: r.truncated })
+            const artifact = collectResources().find((x) => x.id === v)
+            const mime = artifact?.mimeType || 'application/octet-stream'
+            const payload = { name: artifact?.name || v, mime, size: artifact?.size, artifact, truncated: r.truncated }
+            if (/^(text\/|application\/(json|javascript|xml|yaml|toml))/.test(mime)) {
+              payload.content = r.data
+              payload.encoding = 'base64'
+              payload.binary = false
+            } else {
+              payload.previewData = 'data:' + mime + ';base64,' + r.data
+              payload.binary = true
+              if (mime.startsWith('image/')) payload.image = payload.previewData
+            }
+            window.PreviewWorkspace?.open(payload)
             if (bottomOpen && activeTab === 'art') renderBottom()
           })
           .catch((e) => notify('读取资源失败：' + e.message))
