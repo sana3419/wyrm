@@ -9,6 +9,7 @@ const update = read('public/update-ui.js')
 const settings = read('public/settings-ui.js')
 const app = read('public/app.js')
 const index = read('public/index.html')
+const build = read('scripts/build.mjs')
 let pass = 0
 const ok = (name, condition) => {
   assert.ok(condition, name)
@@ -32,4 +33,5 @@ ok('更新按钮覆盖检查、下载、安装与 Release 跳转', ['checkupdate
 ok('前端入口加载更新模块', index.includes('/update-ui.js'))
 ok('Windows 图标由项目品牌资源生成', pkg.devDependencies['@resvg/resvg-js'] && fs.existsSync(new URL('../scripts/render-icon.mjs', import.meta.url)))
 
+ok('前端版本由构建注入', build.includes('wyrm-version.js') && app.includes('window.WYRM_APP_VERSION') && index.includes('/wyrm-version.js'))
 console.log(`\n结果: ${pass} 通过 / 0 失败`)

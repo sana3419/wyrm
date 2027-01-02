@@ -17,6 +17,10 @@ try {
 } catch (error) {
   startupError = error
 }
+function log(message) {
+  try { fs.appendFileSync(path.join(home, 'desktop.log'), new Date().toISOString() + ' ' + message + '\n') } catch {}
+}
+log('Wyrm ' + app.getVersion() + ' starting; packaged=' + app.isPackaged + '; portable=' + isPortable + '; home=' + home)
 
 let mainWindow = null
 let serverProcess = null
@@ -166,11 +170,13 @@ function startServer() {
         windowsHide: true,
       })
       const started = Date.now()
+      log('sidecar spawned pid=' + serverProcess.pid)
       const timeout = setTimeout(() => reject(new Error('Wyrm 服务启动超时')), 60000)
       serverProcess.stdout.on('data', (chunk) => {
         serverOutput = (serverOutput + chunk.toString()).slice(-65536)
         if (/Wyrm\s+http:\/\/127\.0\.0\.1:\d+/.test(serverOutput)) {
           clearTimeout(timeout)
+          log('sidecar reported ready')
           resolve(serverPort)
         }
       })
@@ -180,10 +186,12 @@ function startServer() {
       })
       serverProcess.once('error', (error) => {
         clearTimeout(timeout)
+        log('sidecar error: ' + updateMessage(error))
         reject(error)
       })
       serverProcess.once('exit', (code, signal) => {
         clearTimeout(timeout)
+        log('sidecar exited: ' + (signal || code))
         if (Date.now() - started < 30000) reject(new Error('Wyrm 服务提前退出：' + (signal || code)))
       })
     } catch (error) {
@@ -201,8 +209,16 @@ function stopServer() {
   }
 }
 
+function showMainWindow() {
+  if (!mainWindow || mainWindow.isDestroyed()) return
+  if (mainWindow.isMinimized()) mainWindow.restore()
+  mainWindow.show()
+  mainWindow.focus()
+}
+
 function createWindow() {
   const bounds = readWindowBounds()
+  log('creating window; bounds=' + JSON.stringify(bounds || {}))
   mainWindow = new BrowserWindow({
     ...(bounds || {}),
     width: bounds?.width || 1440,
@@ -221,7 +237,7 @@ function createWindow() {
       spellcheck: true,
     },
   })
-  mainWindow.once('ready-to-show', () => mainWindow.show())
+  mainWindow.once('ready-to-show', () => { log('window ready'); showMainWindow() })
   mainWindow.on('resize', scheduleSaveBounds)
   mainWindow.on('move', scheduleSaveBounds)
   mainWindow.on('close', saveWindowBounds)
@@ -239,7 +255,14 @@ function createWindow() {
       if (target.protocol === 'http:' || target.protocol === 'https:') shell.openExternal(target.href)
     }
   })
+  mainWindow.webContents.on('did-fail-load', (_event, code, description, url, isMainFrame) => {
+    if (!isMainFrame) return
+    log('window load failed: ' + code + ' ' + description + ' ' + url)
+    const { dialog } = require('electron')
+    dialog.showErrorBox('Wyrm 界面加载失败', description + '\n\n' + url)
+  })
   mainWindow.webContents.on('did-finish-load', () => {
+    log('window loaded')
     sendUpdate(lastUpdate)
     if (app.isPackaged && !isPortable) setTimeout(() => {
       autoUpdater.checkForUpdates().catch(() => {})
@@ -252,10 +275,10 @@ if (!app.requestSingleInstanceLock()) {
   app.quit()
 } else {
   app.on('second-instance', () => {
-    if (!mainWindow) return
-    if (mainWindow.isMinimized()) mainWindow.restore()
-    mainWindow.focus()
+    log('second-instance received')
+    showMainWindow()
   })
+  app.on('activate', showMainWindow)
   app.whenReady().then(async () => {
     if (startupError) {
       const { dialog } = require('electron')
@@ -265,14 +288,17 @@ if (!app.requestSingleInstanceLock()) {
     }
     if (app.isPackaged) Menu.setApplicationMenu(null)
     try {
+      log('starting sidecar')
       await startServer()
+      log('sidecar ready on ' + serverPort)
       createWindow()
     } catch (error) {
       const { dialog } = require('electron')
+      log('startup failed: ' + updateMessage(error))
       dialog.showErrorBox('Wyrm 启动失败', updateMessage(error) + '\n\n' + serverOutput.slice(-4000))
       app.quit()
     }
   })
-  app.on('window-all-closed', () => app.quit())
-  app.on('before-quit', stopServer)
+  app.on('window-all-closed', () => { log('all windows closed'); app.quit() })
+  app.on('before-quit', () => { log('quitting'); stopServer() })
 }
