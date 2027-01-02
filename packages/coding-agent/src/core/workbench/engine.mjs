@@ -543,7 +543,7 @@ export async function engine(home, workflows, registry) {
       measured: estimate.lastUsageIndex !== null,
       afterCompaction: estimate.lastUsageIndex === null && !!sdk.getLatestCompactionEntry(branch) }
   }
-  async function open(s, { changed, ask, config, scheduler, onEvent, hooks, turnMessage, mailbox, createBranch, environments, management, listBranches, waitBranch, stopBranch }, readonly = false) {
+  async function open(s, { changed, ask, config, scheduler, onEvent, hooks, turnMessage, mailbox, createBranch, environments, management, listBranches, waitBranch, stopBranch, agentPresets, resolvePresetSnapshot }, readonly = false) {
     const cwd = s.cwd
     // 'web' keeps the session read-only but adds the open web research contract.
     const web = readonly === 'web'
@@ -635,6 +635,8 @@ export async function engine(home, workflows, registry) {
         hooks,
         sessionId: s.id,
         parentAgent: s.parentAgent,
+        agentPresets,
+        resolvePresetSnapshot,
       },
       cwd,
       agentDir: home,

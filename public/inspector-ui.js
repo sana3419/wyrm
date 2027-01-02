@@ -133,9 +133,10 @@ function insEnvironmentGroup() {
   const busyConn = envBusy(envId)
   const envRow = '<div class="ins-row ins-connector">' + icon(envIcon(env?.type || (envId === 'local' ? 'local' : undefined))) +
     '<span class="grow ellipsis" title="' + esc(envName(envId)) + '">' + esc(envName(envId)) + '</span>' +
+    ib('envmanage', 'settings-2', '管理运行环境', '', 'tiny ins-hover') +
+    '<span class="ins-env-status">' +
     (envId === 'local' ? '' : '<small>' + esc(envConnectionNames[state] || state) + '</small>') +
-    envDot(envId) +
-    ib('envmanage', 'settings-2', '管理运行环境', '', 'tiny ins-hover') + '</div>'
+    envDot(envId) + '</span></div>'
   const envNotice = envId === 'local' || state === 'connected' ? '' :
     '<div class="ins-notice' + (state === 'error' || state === 'disconnected' ? ' warn' : '') + '">' +
     icon(busyConn ? 'loader-circle' : 'wifi-off') +
