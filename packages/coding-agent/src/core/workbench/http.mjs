@@ -1780,8 +1780,15 @@ async function rewind(s, p, editing = false) {
 }
 function forkAtMessage(s, p) {
   check(!jobs.has(s.id) && !runQueue.get(s.id)?.length, '请先等待本轮和排队任务结束')
-  const index = s.messages.findIndex((m) => m.role === 'user' && !m.steering && m.id === p.messageId)
-  check(index >= 0, '原消息已不存在')
+  // 用户消息与助手回复都可作为分叉点：助手回复归入它所属的用户轮次，
+  // 分支保留该轮完整回复，截止到下一个用户消息之前。
+  const targetIndex = s.messages.findIndex((m) =>
+    !m.steering && m.id === p.messageId && (m.role === 'user' || m.role === 'assistant'))
+  check(targetIndex >= 0, '原消息已不存在')
+  const index = s.messages[targetIndex].role === 'assistant'
+    ? s.messages.findLastIndex((m, i) => i <= targetIndex && m.role === 'user' && !m.steering)
+    : targetIndex
+  check(index >= 0, '找不到对应的用户消息')
   check(p.position === 'after', '请选择有效的分支位置')
   const next = s.messages.findIndex((m, i) => i > index && m.role === 'user' && !m.steering)
   const cut = next < 0 ? s.messages.length : next

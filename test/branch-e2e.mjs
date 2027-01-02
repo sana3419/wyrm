@@ -58,6 +58,21 @@ try {
   console.log('— 共享分支不继承 worktree 所有权 —')
   const sh = await api('create_branch_advanced', { id: sid, mode: 'blank', workspace: { mode: 'shared' } })
   ok('共享分支 cwd=源', sh.cwd === repo && !sh.isolated)
+
+  console.log('— 从指定消息分叉 —')
+  const beforeFork = (await (await fetch('http://127.0.0.1:4395/state')).json()).payload
+  const source = beforeFork.sessions.find((x) => x.id === sid)
+  const userMsg = source.messages.find((m) => m.role === 'user' && !m.steering && m.id)
+  const assistantMsg = source.messages.find((m) => m.role === 'assistant' && !m.steering && m.id)
+  ok('用户与助手消息均有 ID', !!userMsg && !!assistantMsg)
+  const replyBranchId = await api('fork_at', { id: sid, messageId: assistantMsg.id, position: 'after' })
+  const afterFork = (await (await fetch('http://127.0.0.1:4395/state')).json()).payload
+  const replyBranch = afterFork.sessions.find((x) => x.id === replyBranchId)
+  ok('助手回复可作为分叉点', !!replyBranch && replyBranch.messages.some((m) => m.id === assistantMsg.id))
+  ok('助手分叉保留来源会话', replyBranch?.parent === sid)
+  const userBranchId = await api('fork_at', { id: sid, messageId: userMsg.id, position: 'after' })
+  const afterUserFork = (await (await fetch('http://127.0.0.1:4395/state')).json()).payload
+  ok('用户消息分叉仍可用', !!afterUserFork.sessions.find((x) => x.id === userBranchId))
 } catch (e) {
   fail++; console.log('  ✗ 异常:', e.stack || e.message)
 } finally {
