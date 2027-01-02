@@ -232,10 +232,15 @@ try {
     }
   })()`)
   const runningActions = menu.rows.filter((r) => r.action && !r.disabled)
+  const expectedRunning = ['renamesession', 'pinsession', 'copysessionid', 'exportsession', 'remoteshare']
+  const runningNames = runningActions.map((r) => r.action)
   ok('运行中会话菜单：归档/清空/回收站/删除保持可见但禁用并说明原因，删除标 danger 且有分隔线',
     menu.blocked.length === 4 && menu.blocked.every((r) => r.disabled && r.ariaDisabled && r.target === s1 && r.detail === '会话运行中，暂不可操作') &&
     menu.blocked.find((r) => r.label === '永久删除…')?.danger === true && menu.sep >= 2 && menu.focus === 'renamesession' &&
-    runningActions.length === 4 && runningActions.every((r) => r.value === s1), JSON.stringify({ blocked: menu.blocked, runningActions, sep: menu.sep, focus: menu.focus }))
+    runningActions.length === expectedRunning.length && new Set(runningNames).size === runningNames.length &&
+    expectedRunning.every((a) => runningNames.includes(a)) && runningNames.every((a) => expectedRunning.includes(a)) &&
+    runningActions.every((r) => r.value === s1 && !r.disabled) &&
+    runningActions.find((r) => r.action === 'remoteshare')?.label === '分享到手机…', JSON.stringify({ blocked: menu.blocked, runningActions, sep: menu.sep, focus: menu.focus }))
   ok('运行中会话菜单：无重复归档/删除入口，分支与分区为子菜单入口，可用项仍可操作',
     menu.archiveCount === 1 && menu.delCount === 1 && menu.hasFork && menu.hasSection &&
     ['renamesession', 'pinsession', 'copysessionid', 'exportsession'].every((a) => menu.items.includes(a)) &&
